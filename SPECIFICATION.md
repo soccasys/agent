@@ -35,17 +35,20 @@ Running a local coding or shell-capable LLM agent against a self-hosted vLLM ser
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Idle : Startup & model resolved
-    Idle --> StreamingLLM : User submits prompt
-    StreamingLLM --> ExecutingTool : Model emits bash tool call(s)
-    StreamingLLM --> Idle : Final assistant message complete
-    StreamingLLM --> Error : Network / HTTP / stream error
-    ExecutingTool --> StreamingLLM : Tool result appended (turns < max)
-    ExecutingTool --> Idle : Max agentic turns reached
-    StreamingLLM --> Cancelling : User presses Esc / Ctrl+C
-    ExecutingTool --> Cancelling : User presses Esc / Ctrl+C
-    Cancelling --> Idle : Request aborted / container killed
-    Error --> Idle : Error displayed inline; session stays active
+    [*] --> Idle : startup
+    Idle --> StreamingLLM : submit prompt
+    StreamingLLM --> ExecutingTool : tool call
+    StreamingLLM --> AwaitingQuestion : question tool
+    StreamingLLM --> Idle : final answer
+    StreamingLLM --> Error : transport error
+    ExecutingTool --> StreamingLLM : tool result
+    ExecutingTool --> Idle : max turns reached
+    AwaitingQuestion --> StreamingLLM : user answers or dismisses
+    StreamingLLM --> Cancelling : Esc or Ctrl+C
+    ExecutingTool --> Cancelling : Esc or Ctrl+C
+    AwaitingQuestion --> Cancelling : Ctrl+C
+    Cancelling --> Idle : aborted cleanly
+    Error --> Idle : inline error shown
 ```
 
 - **FR-5 (Ephemeral In-Memory Session):** Conversation history (system prompt, user turns, assistant reasoning, assistant content, tool calls, and tool outputs) is maintained exclusively in memory for the lifetime of the running TUI process and discarded upon exit.
