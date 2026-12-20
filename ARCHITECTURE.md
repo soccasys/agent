@@ -4,77 +4,86 @@
 
 ## Document Overview
 
-- **1. High-Level Layered Architecture:** Primary boundaries, dependency direction, and process layout.
-- **2. Core Standards, Conventions & Units:** Approved crate boundaries, canonical units, Unicode width rules, and error/async conventions.
-- **3. Async Runtime & Event Flow:** Concurrency topology separating TUI rendering, LLM streaming, and sandbox execution.
-- **4. LLM Transport & Agentic Loop Pipeline:** OpenAI-compatible SSE decoding, reasoning extraction, tool-call assembly, and cancellation-safe history invariants.
-- **5. Native Linux Sandbox (`bash` Tool):** Single-threaded self-re-exec worker, namespace setup, `pivot_root` filesystem layout, bounded I/O, and atomic process-tree teardown.
-- **6. Streaming Markdown & TUI Rendering Pipeline:** `pulldown-cmark` + `syntect` conversion, incomplete-fence stabilization, width-keyed block caching, and OSC 52 clipboard output.
-- **7. Configuration & Wire Schemas:** Layered precedence, TOML schema, environment variables, CLI surface, and `bash` tool JSON contract.
+- **1. High-Level Layered Architecture:** Primary boundaries, dependency direction, and module responsibilities.
+- **2. Core Standards, Conventions & Units:** Approved single-purpose crates, canonical units, Unicode width rules, and error/terminal conventions.
+- **3. Async Runtime & Event Flow:** Concurrency topology separating TUI rendering, LLM streaming, interactive `question` suspension, and tool execution.
+- **4. LLM Transport, Compaction & Loop Protection:** Model/context-length discovery, SSE/reasoning/tool-call decoding, deduplication, auto/manual compaction, and repetition guards.
+- **5. Native Linux Sandbox (`bash` Tool & RO Explore Mode):** Pre-Tokio self-re-exec worker, namespace setup, `pivot_root` layout, `read_only_work`, `ro_bind_targets` (`/skills/<id>`), and atomic cleanup.
+- **6. Workspace File/Search Tools, `webfetch`, `explore` Subagent & Skills:** Path-jailing against symlink escapes, multi-hop redirect SSRF protection, read-only subagent lifecycle, and skill discovery.
+- **7. Streaming Markdown & TUI Rendering Pipeline:** `pulldown-cmark` + `syntect` block-cached rendering, diff/explore/question panels, minimalist theme, mouse text selection, and dual clipboard output.
+- **8. Configuration & Tool Schemas:** Precedence order, TOML schema, environment variables, and `bash` tool JSON contract.
 
 ---
 
 ## 1. High-Level Layered Architecture
 
-The target architecture enforces a strict separation between **pure domain/presentation logic** and **I/O / OS side effects**. The `agent` orchestration loop and TUI state transitions depend on abstract traits rather than concrete HTTP sockets, Linux syscalls, or terminal devices—making nearly every subsystem deterministically testable without a live TTY or vLLM server.
+The architecture enforces a strict separation between **pure domain/presentation logic** and **I/O / OS side effects**. The `agent` orchestration loop and TUI state transitions depend on abstract traits (`LlmClient`, `ToolExecutor`, `WebFetcher`, `QuestionPrompter`) rather than concrete sockets, Linux syscalls, or terminal devices—making every subsystem deterministically testable without a live TTY or vLLM server.
 
 ```mermaid
 flowchart TD
-    Main["CLI Bootstrap & Worker Dispatch"] --> Config["Config Loader<br/>(CLI > Env > TOML > Defaults)"]
-    Main -->|"__sandbox_worker<br/>(pre-Tokio, single-threaded)"| Worker["Linux Namespace Worker<br/>(nix syscalls + pivot_root)"]
-    Main -->|"normal launch"| TUI["TUI Shell<br/>(ratatui + crossterm + OSC 52)"]
+    Main["src/main.rs<br/>Bootstrap & Worker Dispatch"] --> Config["src/config.rs<br/>CLI > Env > TOML > Defaults"]
+    Main -->|"__sandbox_worker<br/>(pre-Tokio, single-threaded)"| Worker["src/sandbox/worker.rs<br/>nix namespaces + pivot_root"]
+    Main -->|"normal launch"| TUI["src/tui/<br/>ratatui + crossterm + selection"]
 
-    TUI --> Markdown["Markdown & Highlight Engine<br/>(pulldown-cmark + syntect + cache)"]
-    TUI <-->|"mpsc commands / events"| Agent["Agent Orchestration Core<br/>(Turn Loop & History State)"]
+    TUI --> Markdown["src/markdown.rs & src/theme.rs<br/>pulldown-cmark + syntect + cache"]
+    TUI <-->|"mpsc cmds/events + oneshot question"| Agent["src/agent.rs & src/compaction.rs<br/>Turn Loop, Compaction, Loop Guards"]
 
-    Agent -->|"LlmClient trait"| LLM["OpenAI-Compatible SSE Client<br/>(reqwest)"]
-    Agent -->|"ToolExecutor trait"| SandboxHost["Sandbox Host Runner<br/>(spawn /proc/self/exe + limits)"]
+    Agent -->|"LlmClient"| LLM["src/llm.rs<br/>OpenAI SSE + ModelInfo"]
+    Agent -->|"ToolExecutor (RW / RO)"| SandboxHost["src/sandbox/mod.rs<br/>Bounded Runner + Limits"]
+    Agent --> FsTools["src/fs_tools.rs & src/skills.rs<br/>Jailed FS/Search + Skills"]
+    Agent -->|"WebFetcher"| WebFetch["src/webfetch.rs<br/>SSRF + Allowlist + Proxy"]
+    Agent --> Explore["src/explore.rs<br/>Read-Only Subagent"]
 
-    SandboxHost -.->|"pipe JSON spec + SIGKILL"| Worker
+    Explore --> LLM
+    Explore --> FsTools
+    Explore -->|"RO ToolExecutor"| SandboxHost
+    SandboxHost -.->|"stdin JSON spec + SIGKILL"| Worker
 ```
 
 ### Module Responsibilities
 
 | Module Path | Responsibility | Forbidden Dependencies |
 | :--- | :--- | :--- |
-| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; otherwise load config, resolve model, install terminal panic hook, start TUI + agent tasks. | Must not initialize threads or Tokio before worker dispatch. |
-| `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
-| `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` and streaming `POST /v1/chat/completions`, `SseFramer`, `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
-| `src/agent.rs` | Conversation history, turn state machine, streaming delta/reasoning/tool-call orchestration (`bash` + `question`), turn-limit and cancellation-safe atomic history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
-| `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting for the LLM. | No TUI, no HTTP, no sandbox. |
-| `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file listing), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
-| `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded process runner, and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
-| `src/markdown.rs` | Pure conversion from Markdown text + terminal width into cached `ratatui::text::Line<'static>` with `syntect` highlighting, incomplete-fence stabilization, and table wrapping. | No async runtime, no I/O, no terminal control. |
-| `src/tui/` (`mod.rs`, `app.rs`, `render.rs`) | `AppState`, `ratatui` widget rendering, virtualized scroll viewport with smart auto-follow, multi-line composer, slash commands, terminal RAII restoration, and OSC 52 clipboard emission. | No direct HTTP or Linux container syscalls. |
+| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; otherwise load config, discover skills, resolve model/context length, wire `AgentToolbox`, and launch TUI. | Must not initialize threads or Tokio before worker dispatch. |
+| `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults; expand `~/`; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
+| `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` (`ModelInfo` including `max_model_len`) and streaming `POST /v1/chat/completions`, `SseFramer`, 3-state `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
+| `src/agent.rs` | Conversation history, turn state machine, unified `AgentToolbox` dispatch (`bash`, `read_file`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), auto/manual compaction, loop guards, and atomic cancellation-safe history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/compaction.rs` | Pure read-only tool output deduplication, streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
+| `src/fs_tools.rs` | Workspace-jailed `read_file` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no syscalls. |
+| `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, and optional external proxy. | No TUI, no sandbox syscalls. |
+| `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, and loop guards. | No TUI, no direct syscalls. |
+| `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting. | No TUI, no HTTP, no sandbox. |
+| `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
+| `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
+| `src/markdown.rs` & `src/theme.rs` | Shared minimalist dark true-color palette (`theme.rs`) and pure Markdown-to-`ratatui::Line` conversion (`pulldown-cmark` + `syntect`) with incomplete-fence stabilization, minimalist tables, and `BlockRenderCache`. | No async runtime, no I/O, no terminal control. |
+| `src/tui/` (`mod.rs`, `app.rs`, `render.rs`) | `AppState`, `QuestionPromptState`, virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question panels, slash commands, terminal RAII restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
 
 ---
 
 ## 2. Core Standards, Conventions & Units
 
-Pinning down cross-module technical conventions prevents subtle integration bugs:
-
 - **Single-Purpose Crate Boundaries:**
-  - Async runtime & cancellation: `tokio`, `tokio-util` (`CancellationToken`).
-  - HTTP & SSE: `reqwest` (streaming byte chunks parsed by an internal minimal SSE framer rather than a rigid vendor SDK, ensuring lossless access to non-standard vLLM fields such as `reasoning_content`).
+  - Async runtime, cancellation & traits: `tokio`, `tokio-util` (`CancellationToken`), `futures-util`, `async-trait`.
+  - HTTP, SSE & HTML conversion: `reqwest` (`rustls-tls`, streaming chunks parsed by internal `SseFramer`), `html2text`.
   - Serialization & config: `serde`, `serde_json`, `toml`.
   - CLI parsing: `clap` (derive API).
-  - Terminal UI: `ratatui`, `crossterm`.
-  - Markdown & syntax highlighting: `pulldown-cmark`, `syntect` (with bundled default syntax/theme sets), `unicode-width`.
-  - Linux kernel APIs: `nix` (idiomatic safe wrappers around `unshare`, `mount`, `umount2`, `pivot_root`, `sethostname`, `prctl`, `fork`, `waitpid`, `execve`).
+  - Workspace search & diffs: `ignore`, `globset`, `regex`, `similar`.
+  - Terminal UI, Markdown & clipboard: `ratatui`, `crossterm`, `pulldown-cmark`, `syntect` (`default-fancy`, pure-Rust regex), `unicode-width`, `base64`.
+  - Linux kernel APIs & temp mountpoints: `nix`, `libc`, `tempfile`.
   - Error handling: `thiserror` for typed module errors; `anyhow` strictly at the top-level binary boundary.
 - **Canonical Units:**
-  - Timeouts and durations are stored internally as `std::time::Duration`; serialized config keys use explicit integer seconds (e.g., `timeout_secs`).
+  - Durations are stored internally as `std::time::Duration`; serialized config keys use explicit integer seconds (`timeout_secs`).
   - Byte caps use `usize` in binary IEC units (`256 * 1024` = 256 KiB).
-  - Terminal column widths and wrapping **must** use `unicode-width` cell widths—never UTF-8 byte lengths (`str::len`) or scalar counts (`chars().count()`).
+  - Terminal column widths, wrapping, and mouse selection slicing **must** use `unicode-width` cell widths—never UTF-8 `.len()` or `.chars().count()`.
 - **Encoding & Resilience:**
-  - Arbitrary `bash` stdout/stderr bytes are decoded with `String::from_utf8_lossy` after byte-cap enforcement; binary output must never trigger UTF-8 panics.
-  - All panics in TUI mode pass through a custom panic hook that restores terminal raw mode, alternate screen, mouse capture, and bracketed paste before printing the panic payload.
+  - Arbitrary `bash` stdout/stderr bytes are decoded via `String::from_utf8_lossy` after byte-cap enforcement.
+  - All TUI panics pass through an installed panic hook that restores raw mode, alternate screen, mouse capture, and bracketed paste before printing the panic payload.
 
 ---
 
 ## 3. Async Runtime & Event Flow
 
-To guarantee `< 50 ms` UI responsiveness (NFR-2) while streaming tokens or executing CPU-heavy sandbox commands, the TUI event loop never blocks on network or subprocess I/O.
+To guarantee `< 50 ms` UI responsiveness (`NFR-2`) while streaming tokens, executing sandbox commands, or running `explore` subagents, the TUI event loop never blocks on network or subprocess I/O.
 
 ```mermaid
 sequenceDiagram
@@ -82,7 +91,7 @@ sequenceDiagram
     participant TUI as TUI Loop (ratatui)
     participant Agent as Agent Task (tokio)
     participant vLLM as vLLM HTTP/SSE
-    participant Box as Sandbox Process
+    participant Tool as Tool / Subagent
 
     User->>TUI: Submit prompt (Enter)
     TUI->>Agent: UiCommand::SubmitPrompt(text)
@@ -92,75 +101,64 @@ sequenceDiagram
         Agent-->>TUI: AgentEvent::ReasoningDelta / ContentDelta
         Note over TUI: Coalesce deltas; redraw at <= 33ms tick
     end
-    Agent-->>TUI: AgentEvent::ToolStarted { id, command }
-    Agent->>Box: Spawn /proc/self/exe __sandbox_worker
-    Box-->>Agent: Bounded stdout/stderr + exit status
-    Agent-->>TUI: AgentEvent::ToolFinished { id, status, duration, preview }
+    Agent->>Tool: Execute bash / fs / webfetch / explore / question
+    Tool-->>Agent: Progress / Result (or oneshot QuestionResponse)
+    Agent-->>TUI: ToolFinished / ToolActivity / Explore* / QuestionAnswered
     Agent->>vLLM: Follow-up POST with tool result
     vLLM-->>Agent: Final content deltas + usage
-    Agent-->>TUI: AgentEvent::TurnCompleted { usage, elapsed }
+    Agent-->>TUI: AgentEvent::TurnUsage + TurnFinished
 ```
 
 ### Channel & Cancellation Contract
 
-- **`UiCommand` (TUI -> Agent, bounded `mpsc`):** `SubmitPrompt(String)`, `CancelTurn`, `ClearHistory`, `Shutdown`.
-- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted { call_id, command }`, `ToolFinished { call_id, status, exit_code, duration, output_preview, truncated }`, `TurnUsage { prompt_tokens, completion_tokens, duration }`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`.
-- **Render Coalescing:** Incoming `ReasoningDelta` / `ContentDelta` events append to the active transcript block and flip a `dirty` flag. A frame timer (~30–60 FPS, e.g., 33 ms tick) triggers layout + `Terminal::draw` only when `dirty` is set or user input/resize arrived, preventing CPU thrashing when a local vLLM server streams >150 tokens/sec.
-- **Cooperative Cancellation:** Each active user turn owns a fresh `CancellationToken`. Pressing `Esc` or `Ctrl+C` during an active turn sends `UiCommand::CancelTurn` (and directly triggers the shared token) so both `reqwest` stream polling and the sandbox process supervisor abort immediately without waiting for network timeouts.
+- **`UiCommand` (TUI -> Agent, bounded `mpsc`):** `SubmitPrompt(String)`, `Compact`, `ClearHistory`, `Shutdown`.
+- **`PendingQuestion` (Agent -> TUI, bounded `mpsc` + `oneshot`):** Sent by `TuiQuestionPrompter::ask(...)`; suspends the agent loop until the TUI sends back `QuestionResponse` (`Answered`, `Dismissed`, or `Cancelled`) or the turn's `CancellationToken` fires.
+- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `AssistantStepStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted`, `ToolFinished`, `ToolActivity { call_id, tool_name, summary, diff_preview, is_error }`, `ExploreStarted`, `ExploreProgress`, `ExploreFinished`, `QuestionAnswered`, `SkillLoaded`, `ContextCompacted`, `LoopGuardWarning(String)`, `TurnUsage`, `MaxTurnsReached(usize)`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`.
+- **Render Coalescing:** Incoming delta bursts drain eagerly and flip `state.dirty = true`; a 33 ms frame timer triggers redraws while user keyboard/paste/mouse/resize events redraw immediately.
+- **Immediate Cancellation:** The active turn's `CancellationToken` lives in an `Arc<Mutex<Option<CancellationToken>>>` shared between the TUI loop and the agent worker. Pressing `Esc` or `Ctrl+C` while busy cancels that token directly—without waiting behind queued `UiCommand` messages—immediately aborting `reqwest` streams, `webfetch`, `explore` subagents, `question` waits, and sandbox PID-1 trees.
 
 ---
 
-## 4. LLM Transport & Agentic Loop Pipeline
+## 4. LLM Transport, Compaction & Loop Protection
 
-### 4.1 Model Discovery (`GET /v1/models`)
+### 4.1 Model & Context-Length Discovery (`GET /v1/models`)
 
-When `model` is unset in CLI/env/TOML:
-1. Issue `GET <base_url>/models` (with optional `Authorization: Bearer <api_key>` header and short startup timeout, e.g., 10 s).
-2. Parse `{ "data": [{ "id": "..." }] }`.
-3. If `data.len() == 1`, adopt `data[0].id`.
-4. If `data.is_empty()` or `data.len() > 1`, fail before entering TUI alternate screen with an actionable message listing the discovered IDs and showing `--model <id>`.
+`resolve_model_info` queries `GET <base_url>/models` to parse `{ "data": [{ "id": "...", "max_model_len": 262144 }] }`:
+- When `model` is omitted: auto-selects if `data.len() == 1`; fails cleanly before entering alternate screen if `0` or `> 1` models exist.
+- When `model` is explicit: performs a best-effort metadata lookup to learn `max_model_len` for automatic compaction thresholds and status-bar context `%` display unless `agent.max_context_tokens` is configured explicitly.
 
 ### 4.2 Streaming SSE, Reasoning & Tool-Call Decoding
 
-vLLM endpoints may emit reasoning either via structured delta fields (`delta.reasoning_content` or `delta.reasoning`) or inline inside `delta.content` wrapped in `<think>...</think>` tags. The stream decoder normalizes both into distinct `ReasoningDelta` and `ContentDelta` events:
-
-1. **SSE Line Framer:** Incrementally buffers raw UTF-8 bytes from `reqwest::Response::bytes_stream()`, splits on `\n` / `\r\n`, ignores comments (`:`) and empty keep-alives, strips `data: `, terminates cleanly on `[DONE]`, and parses JSON chunks.
-2. **Reasoning Splitter State Machine:**
-   - If `delta.reasoning_content` or `delta.reasoning` is present, emit `ReasoningDelta` directly and disable inline `<think>` parsing for the remainder of the stream.
-   - Otherwise on `delta.content`, run a 3-state streaming tag matcher (`Start` -> `InThink` -> `ContentOnly`): `<think>` is only recognized at the start of assistant content (ignoring leading whitespace) and transitions permanently to `ContentOnly` once `</think>` closes or once any non-tag content begins. This handles split tags across arbitrary token boundaries (e.g., `"<thi"` + `"nk>"`) while ensuring literal `<think>` mentions inside Markdown prose or code blocks are never misrouted into reasoning. On stream end, flush any buffered prefix.
-3. **Tool-Call Assembler:** OpenAI streaming sends tool calls incrementally keyed by `delta.tool_calls[i].index` (`id`, `function.name`, and partial `function.arguments` fragments). The assembler accumulates fragments per index into `Vec<ToolCall>` and validates JSON arguments only once `finish_reason == "tool_calls"` (or stream end).
-   - If a tool call has malformed JSON arguments or an unknown tool name, the agent does **not** crash; it records a structured error tool result for that `tool_call_id` so the model can self-correct on the next turn.
-4. **Usage Telemetry:** Requests set `"stream_options": { "include_usage": true }` so vLLM emits a final usage chunk (`prompt_tokens`, `completion_tokens`). Throughput is computed as:
+1. **SSE Line Framer (`SseFramer`):** Buffers raw bytes from `reqwest::Response::bytes_stream()`, handles arbitrary single-byte and mid-UTF-8 splits, ignores `:` keep-alives, strips `data: `, and terminates on `[DONE]`.
+2. **3-State Reasoning Splitter (`ThinkTagSplitter`):**
+   - If structured `delta.reasoning_content` or `delta.reasoning` arrives, emit `StreamDelta::Reasoning` and call `think_splitter.disable()` so the remainder of the stream stays permanently in `ContentOnly`.
+   - Otherwise, run `Start` -> `InThink` -> `ContentOnly`: `<think>` is recognized **only** at the very start of assistant content (ignoring leading whitespace). Once `</think>` closes or non-tag content starts, the splitter locks permanently into `ContentOnly` so literal `<think>` mentions inside Markdown prose or code blocks are never misrouted into reasoning.
+3. **Tool-Call Assembler (`ToolCallAssembler`):** Accumulates streamed `delta.tool_calls[i]` fragments (`id`, `function.name`, partial JSON `arguments`) keyed by index into ordered `Vec<ToolCall>`. Malformed JSON or unknown tool names produce structured `role: "tool"` errors rather than crashing.
+4. **Usage Telemetry:** Requests set `"stream_options": { "include_usage": true }`. Throughput is computed as:
    $$\text{tokens/sec} = \frac{\text{completion\_tokens}}{\Delta t_{\text{stream}}}$$
-   where $\Delta t_{\text{stream}}$ is elapsed wall time from first token received (or request start if single chunk) to stream completion.
 
-### 4.3 History Consistency & Cancellation Semantics
+### 4.3 Compaction, Deduplication & Loop Guardrails (`src/compaction.rs`)
 
-OpenAI Chat Completions APIs reject conversation histories where an assistant message contains `tool_calls` without matching subsequent `role: "tool"` messages (or trailing corrupted turns).
+Both `Agent` and `ExploreRunner` enforce four layered stability mechanisms:
 
-- **Atomic Turn Commit:** Before invoking `bash`, the assistant message (including its `tool_calls`) is staged alongside pending tool results.
-- **On Normal Completion:** Assistant message + all matching `role: "tool"` results are committed in order, and the loop increments `iteration += 1` (stopping cleanly if `iteration >= max_turns`).
-- **On Cancellation (`Esc` / `Ctrl+C`) or Transport Error:**
-  - If cancelled during `StreamingLLM`: discard partial `tool_calls`; retain any already-streamed visible text in the TUI with a `[Cancelled]` marker (and either omit the aborted incomplete turn from future LLM context or commit a clean assistant message with no dangling `tool_calls`).
-  - If cancelled during `ExecutingTool`: synthesize a `"Command cancelled by user"` tool result for the aborted call and any remaining unexecuted `tool_calls` from that same assistant turn—or roll back the uncompleted assistant tool-call turn cleanly—guaranteeing the conversation array sent on the next user prompt always satisfies OpenAI's message-pairing rules.
-  - **Chosen strategy:** Roll back uncommitted in-flight `tool_calls` from the LLM message array while keeping the visual transcript entry marked `[Cancelled]` in the TUI. That prevents confusing the model with half-finished tool trajectories while preserving full user visibility.
+1. **Read-Only Tool Deduplication:** Before every LLM call, `deduplicate_read_only_tool_outputs` scans history for duplicate `(tool_name, args)` pairs across pure read-only tools (`read_file`, `glob`, `grep`, `webfetch`) and replaces superseded older tool results with `[Output truncated: superseded by later identical call to <tool>]`. Stateful tools (`bash`, `edit_file`, `write_file`, `question`, `skill`, `explore`) are never deduplicated.
+2. **Deterministic Context Compaction:** Triggered automatically when `last_prompt_tokens >= max_context_tokens * compact_threshold_ratio` (default `0.75`) or manually via `/compact`. Issues a single **tool-free** (`tools: []`, `temperature: 0.0`) summarization request using `COMPACTION_SYSTEM_INSTRUCTION`, then resets `messages` to `[system, user(compaction_handoff)]` via `build_compacted_history`—preserving Core Invariant #6 cleanly.
+3. **Streaming Repetition Detection:** `detect_streaming_repetition` inspects at most the trailing 1,600 bytes on a valid char boundary for consecutive repeating patterns (length 16–40 repeated ≥ 6×, or length 41–200 repeated ≥ 4×), ignoring benign whitespace/table-divider characters (`-`, `=`, `─`, `|`). On trigger, aborts the stream and injects a corrective user warning.
+4. **Consecutive Tool-Loop Detection (`ToolLoopDetector`):** Tracks canonical `(tool_name, args)` signatures per iteration; 3 identical consecutive batches intercept execution and inject a corrective warning without committing broken `tool_calls`.
+
+### 4.4 History Consistency Under Cancellation
+
+Before executing tool calls, the assistant message (`tool_calls`) and its tool results are staged locally and committed atomically to `self.messages` only after every tool in that batch finishes. If cancelled mid-stream or mid-tool-call, uncommitted `tool_calls` are rolled back so `is_history_structurally_valid` always holds (zero dangling assistant `tool_calls` lacking matching `role: "tool"` messages).
 
 ---
 
-## 5. Native Linux Sandbox (`bash` Tool)
+## 5. Native Linux Sandbox (`bash` Tool & RO Explore Mode)
 
-The sandbox implements `FR-11` through `FR-15` using native Linux kernel namespaces with zero external runtime dependencies.
+The sandbox implements `FR-11`–`FR-15` and read-only `explore` isolation using native Linux kernel namespaces with zero external runtime dependencies.
 
-### 5.1 Why Pre-Tokio Single-Threaded Self-Re-Exec?
+### 5.1 Pre-Tokio Single-Threaded Self-Re-Exec
 
-On Linux, `unshare(CLONE_NEWUSER)` fails with `EINVAL` if the calling process has more than one OS thread (which is always true once Tokio initializes its thread pool). Furthermore, `unshare(CLONE_NEWPID)` does not move the calling process into the new PID namespace—only its **first forked child** becomes PID 1 inside that namespace.
-
-To handle both constraints cleanly and safely:
-1. The host `SandboxHost` spawns `/proc/self/exe __sandbox_worker` using `tokio::process::Command`.
-2. In `main()`—**before** building any Tokio runtime or spawning background threads—the binary checks `std::env::args_os().nth(1) == Some("__sandbox_worker")`. If matched, it enters the synchronous, strictly single-threaded `sandbox::worker::run()` path and never returns to TUI code.
-3. The worker configuration (`SandboxSpec` JSON: workspace path, command string, read-only binds, network flag, extra `PATH`, extra env, temp root path) is written by the parent into a dedicated pipe (stdin before redirection), avoiding `/proc/<pid>/cmdline` exposure and Linux `MAX_ARG_STRLEN` (128 KiB) limits on long scripts.
-
-### 5.2 Worker Isolation Sequence
+On Linux, `unshare(CLONE_NEWUSER)` fails with `EINVAL` in multi-threaded processes, and `unshare(CLONE_NEWPID)` places only the **first forked child** at PID 1 of the new PID namespace. `src/main.rs` intercepts `argv[1] == "__sandbox_worker"` **before** building the Tokio runtime, reads `SandboxSpec` JSON from stdin (avoiding `/proc/<pid>/cmdline` exposure and `MAX_ARG_STRLEN` limits), sets `PR_SET_PDEATHSIG(SIGKILL)`, calls `unshare(...)`, maps UID/GID `0 -> host_uid/gid` (with `/proc/self/setgroups = deny`), and forks into PID 1.
 
 ```mermaid
 flowchart TD
@@ -168,91 +166,114 @@ flowchart TD
     B --> C["unshare(CLONE_NEWUSER | CLONE_NEWNS |<br/>CLONE_NEWPID | CLONE_NEWUTS | [CLONE_NEWNET])"]
     C --> D["Write /proc/self/setgroups='deny'<br/>uid_map='0 host_uid 1', gid_map='0 host_gid 1'"]
     D --> E["fork()"]
-    E -->|"Parent (Supervisor)"| F["waitpid(pid1)<br/>Forward SIGTERM/SIGKILL to PID 1<br/>Propagate exit code"]
-    E -->|"Child (PID 1 in new PID ns)"| G["PR_SET_PDEATHSIG(SIGKILL)<br/>sethostname('agent-sandbox')<br/>mount(MS_PRIVATE | MS_REC) on /"]
-    G --> H["Mount tmpfs on new_root<br/>Bind RO: /bin,/lib,/lib64,/usr,/etc + extra RO binds<br/>Bind RW: workspace -> /work<br/>Mount tmpfs /tmp, proc /proc, minimal /dev"]
-    H --> I["pivot_root(new_root, .old_root)<br/>chdir('/work')<br/>umount2('/.old_root', MNT_DETACH) + rmdir<br/>Remount / read-only"]
+    E -->|"Supervisor"| F["waitpid(pid1)<br/>Propagate exit code"]
+    E -->|"PID 1 in new PID ns"| G["PR_SET_PDEATHSIG(SIGKILL)<br/>sethostname('agent-sandbox')<br/>mount(MS_PRIVATE | MS_REC) on /"]
+    G --> H["Mount tmpfs new_root + /tmp<br/>Bind RO: system dirs, ro_binds, /skills/id<br/>Bind /work (RW or RO if read_only_work)<br/>Mount /proc and minimal /dev"]
+    H --> I["pivot_root(new_root, .old_root)<br/>chdir('/work'), umount2('/.old_root', MNT_DETACH)<br/>Remount / strictly read-only"]
     I --> J["Redirect stdin -> /dev/null<br/>Sanitize env (HOME=/tmp, PATH)<br/>execve('/bin/bash', ['bash', '-c', cmd])"]
 ```
 
-### 5.3 Filesystem & Mount Hardening Details
+### 5.2 Mount Hardening, `ro_bind_targets` & `read_only_work`
 
-- **Read-Only Bind Remounting in Unprivileged User Namespaces:** On modern Linux kernels, remounting a bind mount read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`) fails with `EPERM` if locked mount flags from the host mount (such as `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, `MS_NOATIME`, `MS_RELATIME`) are stripped. The worker inspects existing mount flags via `statvfs` (`f_flag`) and preserves them when adding `MS_RDONLY`.
-- **Container Root Lockdown:** After `pivot_root` and detaching `/.old_root`, the container root `/` itself is remounted `MS_REMOUNT | MS_RDONLY`. Thus **only** `/work` (project root, RW) and `/tmp` (ephemeral `tmpfs`, size-capped e.g. `size=256M,nosuid,nodev`) accept writes; attempts to write anywhere else (`/etc`, `/usr`, `/root`, `/`) fail with `EROFS`.
-- **Minimal `/dev`:** Instead of exposing host `/dev` (which reveals block devices and host TTYs), the worker mounts a small `tmpfs` on `/dev` (`mode=0755,size=64k`) and bind-mounts only safe device nodes (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`), plus symlinks `/dev/fd -> /proc/self/fd`, `/dev/stdin -> /proc/self/fd/0`, `/dev/stdout -> /proc/self/fd/1`, `/dev/stderr -> /proc/self/fd/2`.
-- **Optional Read-Only Host Mounts:** Configured `ro_binds` (e.g., `~/.cargo` or `~/.rustup`) are canonicalized on the host, validated to exist, bind-mounted at matching paths inside `new_root`, and remounted strictly read-only. They are never mounted over `/work`.
-- **Network Isolation:** Unless `allow_network = true`, `CLONE_NEWNET` creates a fresh network namespace with no external interfaces—every outbound socket attempt fails immediately with `ENETUNREACH`.
-- **Atomic Process-Tree & TempDir Cleanup:**
-  - Because the bash process runs as **PID 1** of a private PID namespace, sending `SIGKILL` to PID 1 causes the Linux kernel to **atomically terminate every descendant process and background subshell** in that namespace—guaranteeing zero orphan processes on timeout, byte-cap breach, or `Esc`/`Ctrl+C`.
-  - Because `new_root` lives inside a private mount namespace, its `tmpfs` vanishes automatically when the namespace exits, and the host parent's RAII `TempDir` removes the empty host mountpoint directory on drop—guaranteeing zero `/tmp` leaks.
-
-### 5.4 Bounded Output Capture & Truncation
-
-- **Host-Side Bounded Reader:** The parent reads merged stdout/stderr asynchronously into a `Vec<u8>` capped strictly at `output_limit` bytes (default `262_144` / 256 KiB; configurable hard ceiling e.g. 1 MiB). As soon as incoming bytes exceed `output_limit`, the parent kills the worker process immediately, stops reading, decodes lossy UTF-8, and truncates to the first 50 lines with an explicit `OUTPUT LIMIT EXCEEDED` diagnostic for the LLM.
-- **Line-Count Middle Truncation:** If total bytes stay within `output_limit` but line count $N > \text{max\_lines}$ (default `1000`), output is middle-truncated by keeping the leading $\max(0, \text{max\_lines} - 50)$ lines and the trailing `50` lines separated by `\n\n... [ TRUNCATED (N - max_lines) LINES ] ...\n\n`.
+- **Locked Flag Preservation:** `remount_readonly` reads host mount flags via `libc::statvfs` (`ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`, `ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`) so `MS_BIND | MS_REMOUNT | MS_RDONLY` succeeds in unprivileged user namespaces.
+- **Mount Ordering:** Ephemeral `/tmp` (`tmpfs`, `size=256m,mode=1777`) is mounted **before** `ro_binds` and `ro_bind_targets` so host directories under `/tmp` are never shadowed.
+- **Merged-`/usr` Symlinks & DNS:** System entries (`/usr`, `/etc`, `/bin`, `/lib`, `/lib64`) preserve symlinks on merged-`/usr` distros; when `allow_network = true`, resolved `/etc/resolv.conf` contents are captured on the host before `pivot_root` and bind-mounted read-only so `systemd-resolved` symlinks into unmounted `/run` still resolve DNS.
+- **Skill Mounts (`ro_bind_targets`):** Discovered skill host directories bind-mount strictly read-only at `/skills/<id>` (rejecting `..` and `/work` targets), exposing companion files while keeping `$HOME` hidden.
+- **Read-Only Explore Mode (`read_only_work`):** `SandboxHost::into_readonly()` sets `read_only_work = true`, bind-mounting `/work` read-only for the `explore` subagent.
+- **Minimal `/dev`, Container Root Lockdown & Atomic Cleanup:** `/dev` is a minimal `tmpfs` with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, `fd/std*` symlinks, and `/dev/shm`. Container `/` is remounted `MS_RDONLY` after `pivot_root`. Killing PID 1 atomically destroys every descendant in the PID namespace, and the host parent's RAII `TempDir` removes the empty mountpoint on drop.
+- **Bounded Output Capture:** Host reads merged stdout/stderr asynchronously up to `output_limit` bytes (default 256 KiB; hard ceiling 1 MiB); overflow kills the worker immediately and keeps the leading 50 lines. Outputs within the byte cap exceeding `max_lines` (default 1,000) are middle-truncated keeping leading `max_lines - 50` and trailing `50` lines.
 
 ---
 
-## 6. Streaming Markdown & TUI Rendering Pipeline
+## 6. Workspace Tools, `webfetch`, `explore` Subagent & Skills
 
-### 6.1 Incremental Markdown + Syntax Highlighting
+### 6.1 Workspace-Jailed File & Search Tools (`src/fs_tools.rs`)
 
-Re-parsing and syntax-highlighting the entire conversation on every token would scale poorly ($O(T \cdot L)$). Instead, the transcript is modeled as an ordered list of discrete `TranscriptBlock` entries (`UserPrompt`, `Reasoning`, `AssistantMarkdown`, `ToolCall`, `SystemNotice`), each owning a width-keyed render cache:
+- **Path Confinement (`resolve_writable_path` / `resolve_readable_path`):**
+  - Accepts relative paths or container-style `/work/...` paths transparently.
+  - Rejects empty paths, NUL bytes, and lexical `..` escapes (`lexical_normalize`).
+  - For existing targets: `fs::canonicalize` must start with canonicalized `workspace` (defeating symlink escapes).
+  - For new files (`allow_missing = true`): walks upward to the deepest existing ancestor, canonicalizes it, and verifies containment inside `workspace` before re-appending new path segments.
+  - `read_file` additionally maps `/skills/<id>/<rel>` strictly read-only inside that skill's canonical `host_dir`.
+- **Operations:** `read_file` rejects NUL-containing binary files and returns 1-based numbered slices; `edit_file` requires exact unique matches (unless `replace_all: true`) and computes unified diffs via `similar::TextDiff`; `glob` and `grep` walk via `ignore::WalkBuilder` (respecting `.gitignore`, skipping `.git` and binary/oversized files).
+
+### 6.2 Safe `webfetch` (`src/webfetch.rs`)
+
+- Uses a `reqwest::Client` with `redirect::Policy::none()` and manually follows up to 5 HTTP redirect hops so every hop passes full validation:
+  1. Scheme must be `http` or `https`.
+  2. If `webfetch.allowed_domains` is non-empty, host must match an exact entry (`docs.rs`) or wildcard/subdomain entry (`*.rust-lang.org`, `.rust-lang.org`).
+  3. Unless `allow_private_ips = true`, IP literals (always) and DNS-resolved `SocketAddr`s (when no external proxy is set) are rejected if loopback, RFC1918 private, link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, or IPv6 ULA (`fc00::/7`).
+- Optional `webfetch.proxy` routes via `reqwest::Proxy::all(...)`. Response bodies stream into a buffer strictly bounded by `max_bytes` (default 256 KiB); HTML responses convert via `html2text::from_read` into clean Markdown capped at 32,000 chars.
+
+### 6.3 Read-Only `explore` Subagent (`src/explore.rs`)
+
+- Spawns an isolated child turn loop sharing `LlmClient`, `WorkspaceFsTools`, and `ro_bash` (`SandboxHost::into_readonly()`), advertising only `read_file`, `glob`, `grep`, read-only `bash`, and `report_findings` (no write tools and no recursive `explore`).
+- Runs with unlimited turns by default (relying on `report_findings`, plain-text exit, loop/repetition guards, compaction, and user abort), with an optional `subagent_max_turns` cap when tighter bounds are desired; also enforces read-only tool deduplication, auto-compaction, streaming repetition detection, and 3× tool-loop breaking.
+- Emits non-blocking `ExploreProgress` updates into the parent TUI card on each tool call and terminates immediately on `report_findings` (falling back to final assistant text if omitted) or parent `CancellationToken` abort.
+
+### 6.4 Skills Discovery & Injection (`src/skills.rs`)
+
+- `SkillRegistry::discover` scans ascending precedence roots (later wins on ID collision):
+  1. `$XDG_CONFIG_HOME/agent/skills` (or `~/.config/agent/skills`)
+  2. Configured extra dirs (`skills.paths` -> `AGENT_SKILLS_DIRS` -> `--skills-dir`)
+  3. `<workspace>/.agent/skills` (highest priority)
+- Validates safe ASCII skill IDs (`[A-Za-z0-9_-]`), parses YAML frontmatter (`name`, required `description`, including multi-line `>`/`|` scalars), enumerates up to 50 companion files, and records non-fatal warnings for malformed skills.
+- Exposes skills both via the `skill({ id })` tool (with JSON Schema `enum` constrained to discovered IDs) and via TUI `/<skill-id> [prompt]` direct injection into `<skill_content>` blocks referencing `Base directory: /skills/<id>`.
+
+---
+
+## 7. Streaming Markdown & TUI Rendering Pipeline
+
+### 7.1 Incremental Markdown, Theme & Block Cache
+
+The transcript is an ordered `Vec<TranscriptBlock>` (`User`, `Reasoning`, `AssistantMarkdown`, `ToolCall`, `ToolActivity`, `ExploreCard`, `QuestionSummary`, `SkillLoaded`, `Notice`), each owning a `BlockRenderCache` keyed by `(width, collapsed/streaming, version)`:
 
 ```mermaid
 flowchart LR
     Raw["Raw Markdown Buffer"] --> Pre["Streaming Stabilizer<br/>(auto-close open code fences)"]
     Pre --> Parse["pulldown-cmark Event Stream<br/>(Tables, Strikethrough, Lists, Code)"]
     Parse --> Highlight["syntect Highlighter<br/>(lazy SyntaxSet / ThemeSet)"]
-    Highlight --> Layout["Unicode-Width Line Wrapper<br/>& Table Column Formatter"]
-    Layout --> Cache["BlockRenderCache<br/>(keyed by width + collapsed state)"]
+    Highlight --> Layout["Unicode-Width Line Wrapper<br/>& Minimalist Table Formatter"]
+    Layout --> Cache["BlockRenderCache<br/>(keyed by width + state + version)"]
     Cache --> Slice["Viewport Virtualizer<br/>O(H) slice draw in ratatui"]
 ```
 
-- **Complexity Bounds:**
-  - Completed blocks: $O(1)$ cache hit per frame; invalidated only on terminal resize (`width` change) or collapse/expand toggle.
-  - Active streaming block: re-rendered at most once per frame tick (coalesced at ~30–60 FPS), scanning only the active block rather than the full session history.
-  - Frame draw: $O(H)$ where $H$ is visible viewport height, slicing only visible `Line`s from the virtualized line index.
-- **Incomplete Markdown Stabilization:** Before passing an actively streaming Markdown buffer to `pulldown-cmark`, a lightweight scanner counts unmatched fenced code delimiters (`` ``` `` or `~~~`). If a fence is currently open, a synthetic closing fence is appended to a temporary view so `pulldown-cmark` + `syntect` highlight the code block cleanly in real time instead of dumping raw backticks.
-- **Tables & Wrapping:** Table cells are collected per table, column widths are computed using `unicode_width::UnicodeWidthStr::width` and shrunk proportionally when total width exceeds `viewport_width`, and cell contents wrap onto multiple visual lines with minimalist header rules (`─┼─`) and light vertical column separators (`│`).
-- **Palette & Visual Hierarchy (`src/theme.rs`):** Calm obsidian canvas (`BG_CANVAS`) with 2-column horizontal breathing margins, borderless elevated charcoal surfaces (`BG_SURFACE`) with vertical left accent bars (`┃` / `▎`) for user prompts, `bash` tool cards (showing tail output with `(N earlier lines)`), fenced code blocks (no right-side border for clean mouse copying), and the composer box; violet headings, mint-green borderless inline code, warm amber bold emphasis, and subtle per-turn assistant footer telemetry.
-- **Reasoning Blocks:** Rendered with a muted italic style and thin left accent bar (`▎`). Collapsed state displays a compact single-line summary (`▸ Thought · 1.8s · 42 lines (Ctrl+T)`); expanded state renders the muted wrapped text beneath `▾ Thought`.
+- **Complexity Bounds:** Completed blocks hit cache in $O(1)$ per frame; only the active streaming block re-renders at <= 33 ms cadence; `draw_transcript` renders $O(H)$ visible lines.
+- **Minimalist Theme (`src/theme.rs`):** Calm obsidian canvas (`BG_CANVAS`) with 2-column horizontal margins, borderless elevated charcoal surfaces (`BG_SURFACE`) with vertical left accent bars (`┃`/`▎`) for user prompts, `bash` cards (tail output + `(N earlier lines)`), colored unified diff cards (`DIFF_ADD_*`/`DIFF_DEL_*`), `explore` cards, fenced code blocks (no right-side border for clean mouse copy), composer box, and violet-accented interactive `question` panel; violet headings, borderless mint-green inline code, warm amber bold emphasis, minimalist `─┼─` tables, and per-turn assistant footer telemetry.
 
-### 6.2 Layout, Scroll & Clipboard
+### 7.2 Interactive Panels, Scroll, Selection & Clipboard
 
-- **TUI Layout (vertical stack):**
-  1. **Transcript Viewport** (`Min(3)`): Virtualized scrollable list of rendered block lines, with subtle scrollbar indicator.
-  2. **Composer Box** (`Length(3..=8)` dynamically growing with input lines): Multi-line text area with cursor, bracketed paste support, and mode placeholder.
-  3. **Status Bar** (`Length(1)`): Model ID, state badge (`IDLE` / `THINKING` / `STREAMING` / `BASH`), sandbox badge (`OFFLINE` / `NET`), and latest turn telemetry (`tokens`, `tok/s`, `elapsed`).
-- **Smart Auto-Follow:** Tracks `follow_bottom: bool` (default `true`). Any upward scroll (`Up`, `PageUp`, mouse wheel up) sets `follow_bottom = false`. Scrolling down to `max_scroll` or pressing `End` re-enables `follow_bottom = true`.
-- **Minimum Terminal Size Guard:** If terminal dimensions drop below a usable floor (e.g., `width < 40 || height < 10`), render a clean centered resize notice instead of panicking on underflowed `Rect` areas.
-- **Transcript Text Selection & Clipboard (`FR-23`):** Mouse press/drag/release and double-click events inside the transcript `Rect` map screen coordinates into logical transcript coordinates (`TranscriptPos { line, col }`), highlight the selected range directly on the `ratatui` cell buffer, extract Unicode-width-aligned text with trailing whitespace trimmed, and auto-copy on release (also re-copyable via `Ctrl+Y` and cleared via `Esc` or typing). Clipboard writes emit terminal OSC 52 (`\x1b]52;c;<base64>\x07`) for SSH/modern terminals and additionally invoke local desktop clipboard tools (`wl-copy`, `xclip -selection clipboard`, or `xsel --clipboard --input`) asynchronously on a background thread when `WAYLAND_DISPLAY` / `DISPLAY` is present, requiring zero native X11/Wayland build dependencies.
+- **TUI Vertical Stack:** 1-row top margin, virtualized transcript viewport (`Min(3)`), 1-row gap, bottom panel (borderless composer OR interactive `QuestionPromptState` panel when `active_question` is `Some`, capped at 65% height), and 1-row bottom status strip (shortened workspace path on left; token total, context `%`, `tok/s`, or toast + `/help` hint on right).
+- **Smart Auto-Follow & Resize Guard:** Auto-follow pauses on upward scroll and resumes at bottom (`Ctrl+End`); viewports smaller than `40×10` render a centered resize notice without panicking.
+- **Mouse Selection & Dual Clipboard (`FR-23`):** Left click-drag (with edge auto-scroll) and double-click word selection map screen cells to `TranscriptPos { line, col }`, highlight cells directly in `frame.buffer_mut()`, trim trailing padding spaces, and auto-copy on release (`Ctrl+Y` copies active selection or latest response; `Esc`/typing clears). Clipboard writes emit **OSC 52** (`\x1b]52;c;<base64>\x07`) and additionally pipe asynchronously (with null stdout/stderr) into `wl-copy`, `xclip -selection clipboard`, or `xsel --clipboard --input` on local desktop sessions.
 
 ---
 
-## 7. Configuration & Wire Schemas
+## 8. Configuration & Tool Schemas
 
-### 7.1 Precedence Order
+### 8.1 Precedence Order
 
-Settings resolve strictly from highest to lowest priority:
-1. **CLI flags** (e.g., `--base-url`, `--model`, `--workspace`, `--allow-network`, `--config`)
-2. **Environment variables** (`AGENT_*`, plus standard `OPENAI_API_KEY` fallback for `api_key`)
-3. **Optional TOML configuration file** (`--config <path>`, else `$XDG_CONFIG_HOME/agent/config.toml`, else `~/.config/agent/config.toml`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`)
+2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
+3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
 
-### 7.2 Planned TOML Configuration Schema
+### 8.2 TOML Configuration Schema (`src/config.rs`, `deny_unknown_fields`)
 
 ```toml
 [llm]
-base_url = "http://192.168.1.8:8000/v1" # Required if not set via CLI/env
+base_url = "http://192.168.1.8:8000/v1" # Default: http://localhost:8000/v1
 api_key = ""                            # Optional bearer token
 model = ""                              # Empty => auto-discover via GET /v1/models
-system_prompt = ""                      # Empty => built-in concise sandbox-aware prompt
+system_prompt = ""                      # Empty => built-in tool-aware system prompt
 temperature = 0.2                       # Optional float [0.0, 2.0]
 max_tokens = 8192                       # Optional completion cap
 
 [agent]
-max_turns = 20                          # Max consecutive tool-call loops per user prompt
+max_turns = 20                          # Max consecutive tool-call loops per prompt
+# max_context_tokens = 262144           # Optional override; defaults to vLLM max_model_len
+compact_threshold_ratio = 0.75          # Auto-compact trigger ratio [0.2, 0.95]
+# subagent_max_turns = 15               # Optional cap for explore subagent (unlimited when omitted)
 
 [sandbox]
 allow_network = false                   # false => CLONE_NEWNET offline sandbox
@@ -261,63 +282,49 @@ max_timeout_secs = 600                  # Hard ceiling on model-requested timeou
 default_max_lines = 1000                # Default line truncation cap
 default_output_bytes = 262144           # 256 KiB default output cap
 max_output_bytes = 1048576              # 1 MiB hard ceiling on model-requested cap
-ro_binds = []                           # Optional host paths mounted read-only (e.g. ["~/.cargo", "~/.rustup"])
-extra_paths = []                        # Optional PATH prefixes inside container (e.g. ["/home/user/.cargo/bin"])
+ro_binds = []                           # Optional host paths mounted RO (e.g. ["~/.cargo", "~/.rustup"])
+extra_paths = []                        # Optional PATH prefixes inside container
 extra_envs = []                         # Optional "KEY=VALUE" entries injected into container env
 
+[webfetch]
+enabled = true                          # Set false to disable host webfetch tool
+# proxy = "http://127.0.0.1:8080"       # Optional external HTTP/HTTPS proxy
+allowed_domains = []                    # Empty => any public domain; e.g. ["docs.rs", "*.rust-lang.org"]
+allow_private_ips = false               # SSRF guard blocks loopback/LAN IPs by default
+timeout_secs = 20                       # Request timeout in seconds
+max_bytes = 262144                      # 256 KiB response body cap
+
 [skills]
-paths = []                              # Optional extra skill directories (e.g. ["~/.config/opencode/skills"])
+paths = []                              # Optional extra skill dirs (e.g. ["~/.config/opencode/skills"])
 
 [ui]
 reasoning_expanded = false              # Initial expand/collapse state for reasoning blocks
 ```
 
-### 7.3 Planned Environment Variables
+### 8.3 Environment Variables
 
 | Variable | Maps To | Notes |
 | :--- | :--- | :--- |
-| `AGENT_CONFIG` | Config file path | Overridden by `--config` |
+| `AGENT_CONFIG` | Config file path | Overridden by `--config`; errors if missing |
 | `AGENT_BASE_URL` | `llm.base_url` | OpenAI-compatible base URL |
 | `AGENT_API_KEY` | `llm.api_key` | Falls back to `OPENAI_API_KEY` if unset |
-| `AGENT_MODEL` | `llm.model` | Explicit model ID (bypasses auto-discovery) |
-| `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking inside sandbox |
+| `AGENT_MODEL` | `llm.model` | Explicit model ID |
+| `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking in `bash` |
 | `AGENT_MAX_TURNS` | `agent.max_turns` | Positive integer |
+| `AGENT_WEBFETCH_PROXY` | `webfetch.proxy` | External HTTP/HTTPS proxy URL |
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
 
-### 7.4 `bash` Tool JSON Schema (Sent to vLLM)
+### 8.4 Built-In Tool Surface (Sent to vLLM)
 
-```json
-{
-  "type": "function",
-  "function": {
-    "name": "bash",
-    "description": "Execute a non-interactive /bin/bash command inside an isolated Linux container with the project directory mounted read-write at /work and everything else read-only.",
-    "parameters": {
-      "type": "object",
-      "required": ["command"],
-      "properties": {
-        "command": {
-          "type": "string",
-          "description": "Non-interactive bash command to execute in /work."
-        },
-        "timeout": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Optional execution timeout in seconds."
-        },
-        "max_lines": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Optional maximum output lines returned before middle truncation."
-        },
-        "output_limit": {
-          "type": "integer",
-          "minimum": 1024,
-          "description": "Optional maximum captured output bytes."
-        }
-      },
-      "additionalProperties": false
-    }
-  }
-}
-```
+| Tool | Module | Mutates Workspace? | Notes |
+| :--- | :--- | :--- | :--- |
+| `read_file` | `src/fs_tools.rs` | No | 1-based line ranges; also reads `/skills/<id>/...` |
+| `edit_file` | `src/fs_tools.rs` | Yes | Exact-match replacement + unified diff preview |
+| `write_file` | `src/fs_tools.rs` | Yes | Create/overwrite file + unified diff preview |
+| `glob` | `src/fs_tools.rs` | No | `.gitignore`-aware glob path discovery |
+| `grep` | `src/fs_tools.rs` | No | `.gitignore`-aware regex/literal content search |
+| `bash` | `src/sandbox/` | Yes (`/work` RW; RO in `explore`) | Fresh unprivileged Linux container per call |
+| `webfetch` | `src/webfetch.rs` | No | Host read-only HTTP/HTTPS -> Markdown with SSRF + allowlist + proxy |
+| `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `glob`, `grep`, RO `bash`, `report_findings` |
+| `question` | `src/question.rs` | No | Interactive TUI single/multi-select + custom answer prompt (TUI sessions only) |
+| `skill` | `src/skills.rs` | No | On-demand `<skill_content>` loader (registered when >= 1 skill discovered) |

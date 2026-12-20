@@ -18,7 +18,7 @@ Running a local coding or shell-capable LLM agent against a self-hosted vLLM ser
 2. **Safe Autonomy Over Prompt Fatigue:** Instead of interrupting the user to approve every command, the sandbox enforces tight filesystem, network, time, and output boundaries so the agent can iterate freely while the user retains instant abort control.
 3. **Calm, High-Fidelity Streaming TUI:** The terminal interface must stay responsive and flicker-free under rapid token streams and long-running commands, visually separating reasoning traces, Markdown answers, and tool executions.
 4. **Local-First, OpenAI-Compatible Simplicity:** Optimize ergonomics for a local vLLM server (including automatic model discovery and thinking-token support) while staying compatible with standard OpenAI Chat Completions streaming APIs.
-5. **Strict v1 Scope Discipline:** Keep v1 intentionally focused—ephemeral in-memory sessions, one hardened `bash` tool, and transparent layered configuration—so every boundary is straightforward to audit and verify.
+5. **Strict Scope Discipline:** Keep v1 intentionally focused—ephemeral in-memory sessions, a lean auditable set of built-in workspace/sandbox/UX tools (zero MCP or LSP bloat), and transparent layered configuration—so every boundary is straightforward to audit and verify.
 
 ## 3. Functional Requirements
 
@@ -62,7 +62,7 @@ stateDiagram-v2
 
 ### 3.3 Native Sandboxed `bash` Tool
 
-- **FR-11 (Tool Contract):** v1 exposes a single built-in tool named `bash` for executing non-interactive `/bin/bash` commands. It accepts:
+- **FR-11 (Tool Contract):** `agent` exposes a built-in `bash` tool for executing non-interactive `/bin/bash` commands inside the Linux container (complementing workspace-jailed file/search tools in `FR-27`). It accepts:
   - `command` (required string): shell command to execute.
   - `timeout` (optional integer, seconds): overrides the default execution timeout up to a configured hard maximum.
   - `max_lines` (optional integer): overrides the default output line truncation limit.
@@ -97,7 +97,7 @@ stateDiagram-v2
   - *The "Why":* Reasoning models (such as Qwen3-family models served on vLLM) often produce hundreds or thousands of thinking tokens per turn; mixing them with the final answer degrades readability, while hiding them completely removes visibility into what the model is doing.
   - *The "What":* Reasoning blocks clearly indicate active thinking while streaming (with elapsed thinking time or line count) and can be expanded or collapsed via a dedicated keybind without altering underlying conversation history.
 - **FR-19 (Tool Execution Visibility):** Each `bash` invocation must render as a distinct transcript block showing the exact command string, a live execution status indicator while running, exit status and duration upon completion, and a concise/collapsible preview of captured output.
-- **FR-20 (Status Bar & Turn Telemetry):** The TUI must display a persistent status bar showing the active model name, endpoint connectivity state, sandbox network mode (`offline` or `network`), current agent state (`idle`, `thinking`, `streaming`, `running bash`), and per-turn/session telemetry (elapsed duration, prompt/completion token counts when reported by the server, and streaming throughput in tokens/sec).
+- **FR-20 (Status Bar & Turn Telemetry):** The TUI must display persistent status and composer telemetry showing the active workspace path, model name, sandbox network mode (`offline` or `net`), current agent state (`idle`, `thinking`, `streaming`, `running bash`, `exploring`, `compacting`, `awaiting question`), and per-turn/session metrics (elapsed duration, token count, context window percentage when `max_context_tokens` / `max_model_len` is known, and streaming throughput in tokens/sec).
 
 ### 3.5 TUI Interaction, Navigation & Commands
 
@@ -106,6 +106,9 @@ stateDiagram-v2
 - **FR-23 (Transcript Text Selection & Clipboard Copy):** Users must be able to click-and-drag (including multi-line and reverse drag) or double-click a word directly in the transcript viewport to highlight text and automatically copy it to the system clipboard on release, in addition to an explicit keybind (`Ctrl+Y`) and `/copy` command for copying the active selection or latest assistant Markdown response (with visual status confirmation).
 - **FR-24 (Slash Commands):** The input composer must recognize built-in slash commands:
   - `/help`: Display available slash commands and keyboard shortcuts.
+  - `/skills`: List all discovered skills (`/<id>`, name, description).
+  - `/<skill-id> [prompt]`: Inject the matching skill directly into the turn alongside an optional prompt.
+  - `/compact`: Manually summarize and compact in-memory conversation history.
   - `/clear`: Reset in-memory conversation history and clear the transcript viewport.
   - `/copy`: Copy the latest assistant response to the system clipboard.
   - `/quit` (or `/exit`): Terminate any active work cleanly and exit the TUI.
@@ -115,6 +118,10 @@ stateDiagram-v2
 - **FR-26 (Skills Discovery, Invocation & Read-Only Sandbox Mounting):** `agent` discovers reusable `<id>/SKILL.md` skills (YAML frontmatter `name` and required `description`, plus Markdown instructions and optional companion files) from `~/.config/agent/skills` (or `$XDG_CONFIG_HOME/agent/skills`), optional user-configured extra directories (`skills.paths`, `AGENT_SKILLS_DIRS`, `--skills-dir`), and `<workspace>/.agent/skills` (workspace overrides on ID collision).
   - *The "Why":* Skills keep the base system prompt lean while giving the agent reusable domain workflows and companion reference files without exposing `$HOME` inside the sandbox.
   - *The "What":* When skills exist, a lightweight `<available_skills>` catalog is appended to the system prompt, the `skill({ id })` tool loads full instructions on demand, `/skills` lists discovered skills, `/<skill-id> [prompt]` injects a skill directly into a user turn, and each discovered skill directory is automatically bind-mounted strictly read-only at `/skills/<id>` inside the `bash` container. Malformed skills emit non-fatal startup warnings.
+- **FR-27 (Workspace-Jailed File & Search Tools):** Provide fast pure-Rust `read_file` (1-based line numbers, also supports read-only `/skills/<id>/...`), `edit_file` (exact-match uniqueness enforcement + colored unified diff card in the TUI), `write_file`, and `.gitignore`-aware `glob` and `grep` strictly confined to the canonicalized workspace root (rejecting `..` and symlink escapes).
+- **FR-28 (Safe `webfetch` With Proxy & Domain Allowlist):** Provide a host-side read-only `webfetch` tool converting HTML to clean Markdown/text with timeout and byte caps while keeping `bash` offline. Block loopback, link-local, and RFC1918/ULA private IPs across all redirect hops by default (`webfetch.allow_private_ips = false`), and support an optional external proxy (`webfetch.proxy` / `AGENT_WEBFETCH_PROXY` / `--webfetch-proxy`) plus a built-in domain allowlist (`webfetch.allowed_domains` / `--webfetch-allow-domain`).
+- **FR-29 (Read-Only `explore` Subagent):** Expose `explore(mission, files?)` spawning a read-only subagent with its own context window (unlimited turns by default, with an optional `subagent_max_turns` cap), access to `read_file`, `glob`, `grep`, read-only `bash` (`/work` mounted read-only in the Linux sandbox), and `report_findings` (falling back to final assistant text if omitted), streaming live step progress into the parent TUI card and sharing `CancellationToken` abort semantics.
+- **FR-30 (Context Compaction & Loop Protection):** Automatically deduplicate superseded identical read-only tool outputs (`read_file`, `glob`, `grep`, `webfetch`); auto-compact conversation history via a deterministic tool-free summarization call when prompt tokens cross `compact_threshold_ratio × max_context_tokens` (auto-derived from vLLM `max_model_len` when unset) or manually via `/compact`; abort runaway streaming repetition loops and break 3× consecutive identical tool-call loops with corrective warnings in both the main agent and `explore` subagent.
 
 ### 3.6 UI/UX Standards & Guidelines
 
@@ -128,7 +135,7 @@ stateDiagram-v2
 - **NFR-2 (UI Responsiveness):** Input handling, viewport scrolling, reasoning collapse/expand toggles, and cancellation keypresses must remain responsive (< 50 ms input-to-render latency; ≥ 30 FPS under active streaming) regardless of LLM network latency or CPU-bound sandboxed `bash` commands.
 - **NFR-3 (Bounded Memory & Context Protection):** Tool output capture must never buffer unbounded memory in the host process (enforced strictly at the configured byte cap). Rendered transcript layout must handle multi-thousand-line sessions smoothly without noticeable lag during streaming or scrolling.
 - **NFR-4 (Clean Process & Resource Teardown):** No orphaned container processes, child subshells, or leaked temporary root mount directories may remain after a tool call finishes, times out, is cancelled, or the application exits.
-- **NFR-5 (Security & Privacy Boundary):** `agent` must never send telemetry or initiate outbound network requests to any host other than the configured LLM endpoint. Inside the default offline sandbox, commands must be unable to modify any host file outside the configured project root or read unmounted host paths such as `$HOME`.
+- **NFR-5 (Security & Privacy Boundary):** `agent` must never send telemetry. Inside the default offline sandbox, `bash` commands must have no network access, must be unable to modify any host file outside `/work` and ephemeral `/tmp`, and must not see unmounted host paths such as `$HOME`. Pure-Rust file/search tools must reject path traversal and symlink escapes outside the canonicalized workspace (or read-only `/skills/<id>` roots). Host-side `webfetch` requests are strictly read-only, block loopback/private/link-local IPs across all redirect hops by default (SSRF guard), support domain allowlisting and external proxies, and can be disabled entirely via `webfetch.enabled = false`.
 - **NFR-6 (Deterministic Automated Testability):** Core agent state transitions, OpenAI SSE/reasoning/tool-call stream decoding, Markdown-to-styled-lines conversion, configuration precedence, and Linux sandbox isolation must all be testable headlessly without requiring an interactive terminal or a live remote vLLM server.
 
 ## 5. Explicit Non-Goals (v1)
@@ -136,7 +143,7 @@ stateDiagram-v2
 The following capabilities are **deliberately out of scope** for v1 to keep the implementation lean, auditable, and focused:
 
 - **Persistent Sessions & History Storage:** No SQLite/JSONL history database, session picker, or cross-launch resume.
-- **Additional Built-In Tools or MCP Support:** No dedicated file-read/edit tools, LSP integration, web search, or Model Context Protocol (MCP) client/server orchestration—`bash`, interactive `question`, and on-demand `skill` loading are the only built-in tools in v1.
+- **External Tool Protocols (MCP) & LSP Integration:** No Model Context Protocol (MCP) server orchestration or language server (`rust-analyzer`/`gopls`) lifecycle management in v1.
 - **Per-Command Confirmation Prompts:** No interactive Allow/Deny modal or command allowlist engine; safety relies on the native container boundary and instant user abort.
 - **Multi-Agent Orchestration & Planning:** No background agent schedulers, task trackers, or multi-persona workflows.
 - **External Container Backends:** No Docker, Podman, or `bubblewrap` wrapper backends.

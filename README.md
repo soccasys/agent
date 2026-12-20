@@ -11,6 +11,9 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 + desktop clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
 - **Interactive `question` Tool:** Lets the model pause and ask structured single-select, multi-select, or batched clarifying questions directly in the TUI—complete with descriptions, quick number selection, and an automatic `"Type your own answer"` free-form option.
 - **Skills Support:** Discovers `<id>/SKILL.md` skills from `<workspace>/.agent/skills`, `~/.config/agent/skills`, and explicit `--skills-dir` / `skills.paths` directories, exposes them via both the `skill` tool and `/<skill-id>` slash commands, and bind-mounts companion files read-only at `/skills/<id>` inside the sandbox.
+- **Workspace File & Search Tools:** Fast, workspace-jailed `read_file`, `edit_file` (with colored unified diff cards in the TUI), `write_file`, `.gitignore`-aware `glob`, and `grep`.
+- **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `glob`, `grep`, read-only `bash`, `report_findings`) with live progress updates.
+- **Context Compaction & Loop Protection:** Automatic read-only tool output deduplication, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
 
 ## Quick Start
 
@@ -79,6 +82,10 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--temperature <FLOAT>` | Sampling temperature in `[0.0, 2.0]` |
 | `--max-tokens <INT>` | Maximum completion tokens per request |
 | `--max-turns <INT>` | Maximum consecutive tool-call turns per prompt (default: `20`) |
+| `--max-context-tokens <INT>` | Context token budget for auto-compaction (defaults to vLLM `max_model_len`) |
+| `--subagent-max-turns <INT>` | Optional turn limit for a read-only `explore` subagent call (unlimited by default) |
+| `--webfetch-proxy <URL>` | Optional HTTP/HTTPS proxy URL for `webfetch` (`AGENT_WEBFETCH_PROXY`) |
+| `--webfetch-allow-domain <HOST>` | Restrict `webfetch` to matching domains/wildcards (repeatable, e.g. `docs.rs`, `*.rust-lang.org`) |
 | `--allow-network [true\|false]` | Opt in to host network access inside the sandbox (default: `false`) |
 | `--ro-bind <PATH>` | Additional host path mounted read-only inside the sandbox (repeatable) |
 | `--extra-path <DIR>` | Extra directory prepended to container `PATH` (repeatable) |
@@ -105,6 +112,9 @@ base_url = "http://192.168.1.8:8000/v1"
 
 [agent]
 max_turns = 20
+# max_context_tokens = 262144  # omit to use vLLM's advertised max_model_len
+compact_threshold_ratio = 0.75
+# subagent_max_turns = 15      # optional; omit for unlimited explore turns
 
 [sandbox]
 allow_network = false
@@ -117,6 +127,14 @@ ro_binds = ["~/.cargo", "~/.rustup"]
 extra_paths = ["/home/user/.cargo/bin"]
 extra_envs = []
 
+[webfetch]
+enabled = true
+# proxy = "http://127.0.0.1:8080"
+allowed_domains = []        # empty => all public domains; e.g. ["docs.rs", "*.rust-lang.org"]
+allow_private_ips = false   # SSRF guard blocks loopback & LAN IPs by default
+timeout_secs = 20
+max_bytes = 262144
+
 [skills]
 paths = ["~/.config/opencode/skills"]
 
@@ -124,7 +142,7 @@ paths = ["~/.config/opencode/skills"]
 reasoning_expanded = false
 ```
 
-Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, and `AGENT_SKILLS_DIRS` (colon-separated).
+Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, and `AGENT_SKILLS_DIRS` (colon-separated).
 
 ### TUI Keybindings & Slash Commands
 
@@ -134,13 +152,13 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
-- **Slash Commands:** `/help`, `/skills`, `/<skill-id> [prompt]`, `/clear`, `/copy`, `/quit` (or `/exit`).
+- **Slash Commands:** `/help`, `/skills`, `/<skill-id> [prompt]`, `/compact`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
 
 - [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, core design principles, functional & non-functional requirements, and explicit v1 non-goals.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, module responsibilities, async event flow, native Linux sandbox mechanics, streaming Markdown pipeline, and configuration/tool schemas.
-- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, seven non-negotiable Core Invariants, and manual QA checklist.
+- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, nine non-negotiable Core Invariants, and manual QA checklist.
 
 ## Project Layout
 
@@ -153,7 +171,11 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── lib.rs                   # Library module exports
 │   ├── config.rs                # Layered config (CLI > env > TOML > defaults) & validation
 │   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
-│   ├── agent.rs                 # Agentic turn loop, tool orchestration, cancellation-safe history
+│   ├── agent.rs                 # Agentic turn loop, tool dispatch, compaction, loop guards
+│   ├── compaction.rs            # Read-only tool dedup, streaming/tool-loop detection, compaction helpers
+│   ├── explore.rs               # Read-only `explore` subagent runner (`report_findings` + live progress)
+│   ├── fs_tools.rs              # Workspace-jailed `read_file`, `edit_file` (diffs), `write_file`, `glob`, `grep`
+│   ├── webfetch.rs              # Read-only HTTP/HTTPS fetcher with SSRF guard, proxy, domain allowlist
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
 │   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting
 │   ├── skills.rs                # Skill discovery (<id>/SKILL.md), catalog/content formatting, `skill` tool schema
