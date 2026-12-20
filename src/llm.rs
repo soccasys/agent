@@ -502,11 +502,24 @@ fn parse_sse_line(line: &[u8]) -> Option<String> {
     None
 }
 
-/// Stateful streaming splitter that separates inline `<think>...</think>` blocks from content,
-/// even when tags are split across arbitrary token or single-byte boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ThinkTagState {
+    /// Before any non-whitespace content has been emitted; `<think>` is only recognized here.
+    #[default]
+    Start,
+    /// Inside an inline `<think>...</think>` block emitted at the beginning of content.
+    InThink,
+    /// Structured reasoning is already active or visible content has started: pass everything verbatim.
+    ContentOnly,
+}
+
+/// Stateful streaming splitter that separates an optional leading `<think>...</think>` block
+/// from content, even when tags are split across arbitrary token or single-byte boundaries.
+/// Once structured reasoning has been observed or non-tag content has begun, literal `<think>`
+/// occurrences inside Markdown prose or code blocks are passed through untouched.
 #[derive(Default)]
 pub struct ThinkTagSplitter {
-    in_think: bool,
+    state: ThinkTagState,
     pending: String,
 }
 
@@ -514,35 +527,79 @@ impl ThinkTagSplitter {
     const OPEN: &'static str = "<think>";
     const CLOSE: &'static str = "</think>";
 
+    /// Disable inline `<think>` parsing (called when the server provides structured reasoning fields).
+    pub fn disable(&mut self) -> Vec<StreamDelta> {
+        self.state = ThinkTagState::ContentOnly;
+        if self.pending.is_empty() {
+            Vec::new()
+        } else {
+            vec![StreamDelta::Content(std::mem::take(&mut self.pending))]
+        }
+    }
+
     pub fn push(&mut self, chunk: &str) -> Vec<StreamDelta> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        if self.state == ThinkTagState::ContentOnly {
+            return vec![StreamDelta::Content(chunk.to_string())];
+        }
+
         self.pending.push_str(chunk);
         let mut out = Vec::new();
 
         loop {
-            let tag = if self.in_think {
-                Self::CLOSE
-            } else {
-                Self::OPEN
-            };
-
-            if let Some(idx) = self.pending.find(tag) {
-                let before = &self.pending[..idx];
-                if !before.is_empty() {
-                    out.push(self.make_delta(before.to_string()));
+            match self.state {
+                ThinkTagState::Start => {
+                    let trimmed = self.pending.trim_start();
+                    if trimmed.is_empty() {
+                        // Only whitespace seen so far; wait for first non-whitespace token.
+                        break;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix(Self::OPEN) {
+                        let rest_owned = rest.to_string();
+                        self.pending = rest_owned;
+                        self.state = ThinkTagState::InThink;
+                        continue;
+                    }
+                    if Self::OPEN.starts_with(trimmed) {
+                        // Could still complete into `<think>` on the next chunk.
+                        break;
+                    }
+                    // Diverged from `<think>`: lock permanently into ContentOnly and flush verbatim.
+                    self.state = ThinkTagState::ContentOnly;
+                    out.push(StreamDelta::Content(std::mem::take(&mut self.pending)));
+                    break;
                 }
-                self.pending.drain(..idx + tag.len());
-                self.in_think = !self.in_think;
-                continue;
+                ThinkTagState::InThink => {
+                    if let Some(idx) = self.pending.find(Self::CLOSE) {
+                        let before = &self.pending[..idx];
+                        if !before.is_empty() {
+                            out.push(StreamDelta::Reasoning(before.to_string()));
+                        }
+                        self.pending.drain(..idx + Self::CLOSE.len());
+                        self.state = ThinkTagState::ContentOnly;
+                        if !self.pending.is_empty() {
+                            out.push(StreamDelta::Content(std::mem::take(&mut self.pending)));
+                        }
+                        break;
+                    }
+                    // Retain only the longest suffix that could be a prefix of `</think>`.
+                    let keep = partial_suffix_match(&self.pending, Self::CLOSE);
+                    let emit_len = self.pending.len() - keep;
+                    if emit_len > 0 {
+                        let emit: String = self.pending.drain(..emit_len).collect();
+                        out.push(StreamDelta::Reasoning(emit));
+                    }
+                    break;
+                }
+                ThinkTagState::ContentOnly => {
+                    if !self.pending.is_empty() {
+                        out.push(StreamDelta::Content(std::mem::take(&mut self.pending)));
+                    }
+                    break;
+                }
             }
-
-            // Retain only the longest suffix that could be a prefix of `tag`.
-            let keep = partial_suffix_match(&self.pending, tag);
-            let emit_len = self.pending.len() - keep;
-            if emit_len > 0 {
-                let emit: String = self.pending.drain(..emit_len).collect();
-                out.push(self.make_delta(emit));
-            }
-            break;
         }
 
         out
@@ -553,14 +610,9 @@ impl ThinkTagSplitter {
             return Vec::new();
         }
         let rem = std::mem::take(&mut self.pending);
-        vec![self.make_delta(rem)]
-    }
-
-    fn make_delta(&self, text: String) -> StreamDelta {
-        if self.in_think {
-            StreamDelta::Reasoning(text)
-        } else {
-            StreamDelta::Content(text)
+        match self.state {
+            ThinkTagState::InThink => vec![StreamDelta::Reasoning(rem)],
+            ThinkTagState::Start | ThinkTagState::ContentOnly => vec![StreamDelta::Content(rem)],
         }
     }
 }
@@ -587,9 +639,11 @@ fn decode_sse_chunk(
     if let Some(choice) = chunk.choices.into_iter().next() {
         let d = choice.delta;
         if let Some(r) = d.reasoning_content.filter(|s| !s.is_empty()) {
+            deltas.extend(think_splitter.disable());
             deltas.push(StreamDelta::Reasoning(r));
         }
         if let Some(r) = d.reasoning.filter(|s| !s.is_empty()) {
+            deltas.extend(think_splitter.disable());
             deltas.push(StreamDelta::Reasoning(r));
         }
         if let Some(c) = d.content.filter(|s| !s.is_empty()) {
@@ -697,8 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn think_splitter_handles_split_tags_at_every_boundary() {
-        let input = "before<think>secret plan</think>final answer";
+    fn think_splitter_handles_leading_split_tags_and_preserves_literal_tags_in_content() {
+        let input = "\n<think>secret plan</think>final answer mentioning `<think>…</think>` literally";
         for chunk_size in [1, 2, 3, 5, 7, 100] {
             let mut splitter = ThinkTagSplitter::default();
             let mut reasoning = String::new();
@@ -706,7 +760,10 @@ mod tests {
 
             let mut idx = 0;
             while idx < input.len() {
-                let end = (idx + chunk_size).min(input.len());
+                let mut end = (idx + chunk_size).min(input.len());
+                while end < input.len() && !input.is_char_boundary(end) {
+                    end += 1;
+                }
                 for d in splitter.push(&input[idx..end]) {
                     match d {
                         StreamDelta::Reasoning(s) => reasoning.push_str(&s),
@@ -724,8 +781,46 @@ mod tests {
                 }
             }
             assert_eq!(reasoning, "secret plan", "chunk_size={chunk_size}");
-            assert_eq!(content, "beforefinal answer", "chunk_size={chunk_size}");
+            assert_eq!(
+                content,
+                "final answer mentioning `<think>…</think>` literally",
+                "chunk_size={chunk_size}"
+            );
         }
+    }
+
+    #[test]
+    fn think_splitter_ignores_literal_think_tag_mid_markdown_content() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut deltas = splitter.push("Overview: splits reasoning / `<think>…` traces");
+        deltas.extend(splitter.finish());
+        assert_eq!(
+            deltas,
+            vec![StreamDelta::Content(
+                "Overview: splits reasoning / `<think>…` traces".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn structured_reasoning_disables_inline_think_tag_parsing() {
+        let mut splitter = ThinkTagSplitter::default();
+        let d1 = decode_sse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"reasoning":"Step 1"},"finish_reason":null}]}"#,
+            &mut splitter,
+        )
+        .unwrap();
+        assert_eq!(d1, vec![StreamDelta::Reasoning("Step 1".into())]);
+
+        let d2 = decode_sse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"content":"<think>literal tag in answer"},"finish_reason":null}]}"#,
+            &mut splitter,
+        )
+        .unwrap();
+        assert_eq!(
+            d2,
+            vec![StreamDelta::Content("<think>literal tag in answer".into())]
+        );
     }
 
     #[test]

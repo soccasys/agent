@@ -104,8 +104,8 @@ async fn streaming_sse_decodes_vllm_reasoning_content_tool_calls_and_usage() {
     let base = spawn_mock_http_server(|_| {
         let sse = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Let me check.\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<thi\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"nk>inline</think>Answer!\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer mentioning `<thi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"nk>…</think>`!\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\"}}]},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18,\"total_tokens\":60}}\n\n",
@@ -155,8 +155,8 @@ async fn streaming_sse_decodes_vllm_reasoning_content_tool_calls_and_usage() {
         }
     }
 
-    assert_eq!(reasoning, "Let me check.inline");
-    assert_eq!(content, "Answer!");
+    assert_eq!(reasoning, "Let me check.");
+    assert_eq!(content, "Answer mentioning `<think>…</think>`!");
     let calls = tool_asm.finish();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, "tc_1");
