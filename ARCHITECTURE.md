@@ -1,6 +1,6 @@
 # Architecture (How)
 
-> **Status:** Greenfield target architecture (Stage 2). No application code exists yet; module names, traits, schemas, and pipelines below describe the planned implementation design derived from [`SPECIFICATION.md`](SPECIFICATION.md).
+> **Status:** Implemented v0.1.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
 
 ## Document Overview
 
@@ -33,17 +33,17 @@ flowchart TD
     SandboxHost -.->|"pipe JSON spec + SIGKILL"| Worker
 ```
 
-### Planned Logical Modules
+### Module Responsibilities
 
-| Logical Module | Responsibility | Forbidden Dependencies |
+| Module Path | Responsibility | Forbidden Dependencies |
 | :--- | :--- | :--- |
-| `bootstrap` (`main`) | Intercept hidden sandbox worker entrypoint **before** starting Tokio; otherwise load config, resolve model, install terminal panic hook, start TUI + agent tasks. | Must not initialize threads or Tokio before worker dispatch. |
-| `config` | Merge CLI flags, env vars, optional TOML file, and defaults; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
-| `llm` | `LlmClient` trait + `reqwest` implementation for `GET /v1/models` and streaming `POST /v1/chat/completions`. | No TUI, no sandbox. |
-| `agent` | Conversation history, turn state machine, streaming delta/reasoning/tool-call assembler, turn-limit and cancellation coordinator. | No direct `reqwest`, `ratatui`, or `nix` calls. |
-| `sandbox` | `ToolExecutor` trait, host-side bounded process runner, and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, `execve`). | No TUI, no HTTP. |
-| `markdown` | Pure conversion from Markdown text + terminal width into cached `ratatui::text::Line<'static>` with `syntect` highlighting and table wrapping. | No async runtime, no I/O, no terminal control. |
-| `tui` | `AppState`, `ratatui` widget rendering, scroll viewport with smart auto-follow, multi-line composer, slash commands, and OSC 52 clipboard emission. | No direct HTTP or Linux container syscalls. |
+| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; otherwise load config, resolve model, install terminal panic hook, start TUI + agent tasks. | Must not initialize threads or Tokio before worker dispatch. |
+| `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
+| `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` and streaming `POST /v1/chat/completions`, `SseFramer`, `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
+| `src/agent.rs` | Conversation history, turn state machine, streaming delta/reasoning/tool-call orchestration, turn-limit and cancellation-safe atomic history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded process runner, and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
+| `src/markdown.rs` | Pure conversion from Markdown text + terminal width into cached `ratatui::text::Line<'static>` with `syntect` highlighting, incomplete-fence stabilization, and table wrapping. | No async runtime, no I/O, no terminal control. |
+| `src/tui/` (`mod.rs`, `app.rs`, `render.rs`) | `AppState`, `ratatui` widget rendering, virtualized scroll viewport with smart auto-follow, multi-line composer, slash commands, terminal RAII restoration, and OSC 52 clipboard emission. | No direct HTTP or Linux container syscalls. |
 
 ---
 

@@ -1,23 +1,122 @@
 # agent
 
-A lightweight, single-binary Linux terminal agent written in Rust that talks to a local OpenAI-compatible vLLM server, renders streaming reasoning and rich Markdown inside a `ratatui` TUI, and executes autonomous `bash` commands inside a zero-dependency native Linux namespace sandbox.
+A lightweight, single-binary Linux terminal agent written in Rust that connects to a local OpenAI-compatible vLLM server, renders streaming reasoning and rich Markdown inside a `ratatui` TUI, and executes autonomous `bash` commands inside a zero-dependency native Linux namespace sandbox.
 
-> **Status:** Greenfield design complete — specification, target architecture, and verification plan are settled; implementation has not started yet.
-
-## Planned Highlights
+## Highlights
 
 - **Local vLLM Ready:** Connects to any OpenAI-compatible Chat Completions endpoint (e.g., `http://192.168.1.8:8000/v1`) with automatic model discovery via `GET /v1/models`.
 - **Rich Streaming Markdown TUI:** Built with `ratatui`, `pulldown-cmark`, and `syntect` for responsive, flicker-free rendering of headings, lists, tables, and syntax-highlighted fenced code blocks as tokens stream in.
-- **Collapsible Reasoning Traces:** Streams model thinking (`reasoning_content` / `<think>`) into a distinct dimmed, collapsible block separate from the final Markdown answer.
-- **Zero-Dependency Native Linux Sandbox:** Runs each `bash` tool call in a fresh unprivileged Linux namespace container (`pivot_root` + minimal `/dev` via `nix`, no Docker/Podman/bwrap required) with only the project directory writable, system directories and container root read-only, `$HOME` hidden, and network isolated by default.
+- **Collapsible Reasoning Traces:** Streams model thinking (`reasoning`, `reasoning_content`, or `<think>...</think>`) into a distinct dimmed, collapsible block separate from the final Markdown answer.
+- **Zero-Dependency Native Linux Sandbox:** Runs each `bash` tool call in a fresh unprivileged Linux namespace container (`pivot_root` + minimal `/dev` via `nix`, no Docker/Podman/bwrap required) with only the project directory writable at `/work`, system directories and container root read-only, `$HOME` hidden, and network isolated by default.
 - **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
+
+## Quick Start
+
+### Prerequisites
+
+- Linux (`x86_64` or `aarch64`) with unprivileged user namespaces enabled (`unshare -Urmpf true`).
+- Rust toolchain (`cargo` / `rustc`, Rust 2024 edition).
+- A running OpenAI-compatible LLM server such as vLLM (e.g., `http://192.168.1.8:8000/v1`).
+
+### Build & Run
+
+```bash
+cargo build --release
+./target/release/agent --base-url http://192.168.1.8:8000/v1
+```
+
+Or run directly during development:
+
+```bash
+cargo run -- --base-url http://192.168.1.8:8000/v1
+```
+
+To expose host toolchains (such as Cargo/Rustup) read-only inside the sandbox:
+
+```bash
+cargo run -- \
+  --base-url http://192.168.1.8:8000/v1 \
+  --ro-bind ~/.cargo \
+  --ro-bind ~/.rustup \
+  --extra-path "$HOME/.cargo/bin"
+```
+
+### Run Tests
+
+```bash
+# Offline unit, mock SSE, headless TUI, and native Linux sandbox suites
+cargo test
+
+# Lint check
+cargo clippy --all-targets -- -D warnings
+
+# Opt-in live vLLM smoke test (defaults to http://192.168.1.8:8000/v1)
+cargo test --test live_vllm_smoke -- --ignored --nocapture
+```
+
+## Usage Reference
+
+### Primary CLI Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--config <PATH>` | Path to optional TOML config file (default: `$XDG_CONFIG_HOME/agent/config.toml` or `~/.config/agent/config.toml`) |
+| `--base-url <URL>` | OpenAI-compatible API base URL (default: `http://localhost:8000/v1`) |
+| `--api-key <KEY>` | Optional API key / bearer token (`AGENT_API_KEY` / `OPENAI_API_KEY`) |
+| `--model <ID>` | Explicit model ID (auto-discovered via `GET /v1/models` when omitted) |
+| `--workspace <DIR>` | Project root mounted read-write at `/work` (default: current directory) |
+| `--system-prompt <TEXT>` | Custom system prompt override |
+| `--temperature <FLOAT>` | Sampling temperature in `[0.0, 2.0]` |
+| `--max-tokens <INT>` | Maximum completion tokens per request |
+| `--max-turns <INT>` | Maximum consecutive tool-call turns per prompt (default: `20`) |
+| `--allow-network [true\|false]` | Opt in to host network access inside the sandbox (default: `false`) |
+| `--ro-bind <PATH>` | Additional host path mounted read-only inside the sandbox (repeatable) |
+| `--extra-path <DIR>` | Extra directory prepended to container `PATH` (repeatable) |
+| `--extra-env <KEY=VALUE>` | Extra environment variable injected into container (repeatable) |
+| `--reasoning-expanded [true\|false]` | Start with reasoning blocks expanded (default: `false`) |
+
+### TUI Keybindings & Slash Commands
+
+- **Submit / Newline:** `Enter` sends prompt; `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts a newline; bracketed paste preserves newlines.
+- **Cancel / Quit:** `Esc` or `Ctrl+C` cancels an active turn immediately; `Ctrl+C` (idle) or `Ctrl+D` (idle, empty composer) exits cleanly.
+- **Collapse / Expand:** `Ctrl+T` toggles reasoning blocks; `Ctrl+O` toggles tool output previews.
+- **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
+- **Clipboard:** `Ctrl+Y` or `/copy` copies the latest assistant Markdown response via OSC 52.
+- **Slash Commands:** `/help`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
 
 - [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, core design principles, functional & non-functional requirements, and explicit v1 non-goals.
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Target layered architecture, module boundaries, async event flow, native Linux sandbox mechanics, streaming Markdown pipeline, and configuration/tool schemas.
-- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, planned test suites, seven non-negotiable Core Invariants, and manual QA checklist.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, module responsibilities, async event flow, native Linux sandbox mechanics, streaming Markdown pipeline, and configuration/tool schemas.
+- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, seven non-negotiable Core Invariants, and manual QA checklist.
+
+## Project Layout
+
+```text
+.
+├── Cargo.toml
+├── LICENSE
+├── src/
+│   ├── main.rs                  # Pre-Tokio __sandbox_worker dispatch & CLI/TUI bootstrap
+│   ├── lib.rs                   # Library module exports
+│   ├── config.rs                # Layered config (CLI > env > TOML > defaults) & validation
+│   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
+│   ├── agent.rs                 # Agentic turn loop, tool orchestration, cancellation-safe history
+│   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
+│   ├── sandbox/
+│   │   ├── mod.rs               # SandboxHost bounded runner, timeouts, middle/head truncation
+│   │   └── worker.rs            # Single-threaded Linux namespace worker (nix + pivot_root)
+│   └── tui/
+│       ├── mod.rs               # Terminal lifecycle guard, crossterm/tokio event loop, OSC 52
+│       ├── app.rs               # Pure AppState, composer, scroll state, slash commands
+│       └── render.rs            # Virtualized ratatui transcript, composer, status bar
+└── tests/
+    ├── llm_sse_integration.rs   # Local mock HTTP/SSE server & model discovery integration tests
+    ├── sandbox_isolation.rs     # Real Linux kernel namespace confinement & teardown tests
+    ├── tui_headless.rs          # Headless ratatui TestBackend rendering & interaction tests
+    └── live_vllm_smoke.rs       # Opt-in (#[ignore]) end-to-end live vLLM + sandbox smoke test
+```
 
 ## License
 
-MIT License — Copyright (c) 2026 Socca Systems.
+[MIT License](LICENSE) — Copyright (c) 2026 Socca Systems.

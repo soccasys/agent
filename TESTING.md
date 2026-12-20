@@ -1,7 +1,5 @@
 # Testing Strategy & Test Plan
 
-> **Status:** Greenfield verification plan (Stage 2). No application code or test suites exist yet; all test layers and suites below describe the planned verification strategy tied to [`SPECIFICATION.md`](SPECIFICATION.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
-
 ## 1. Testing Strategy
 
 Because `agent` combines three failure-prone surfaces—streaming HTTP/SSE protocol parsing, live terminal Markdown layout, and Linux kernel namespace isolation—the architecture isolates pure logic behind traits (`LlmClient`, `ToolExecutor`) and separates TUI rendering from real TTYs via `ratatui::backend::TestBackend`.
@@ -19,21 +17,41 @@ flowchart BT
 
 ### Verification Principles
 
-- **Offline Default:** Standard test runs must never require network access or a running vLLM instance. Live vLLM smoke tests live behind an explicit opt-in (`#[ignore]` + environment variable).
-- **Real Kernel Verification for Security Boundaries:** Sandbox filesystem confinement, read-only remounting, offline network isolation, and PID-namespace teardown must be tested by executing real commands inside the actual self-re-exec worker—never mocked away.
-- **Deterministic Streaming Simulation:** SSE, reasoning-tag splitting, tool-call JSON assembly, and incremental Markdown rendering must be tested under adversarial chunk boundaries (1-byte chunks, split UTF-8 sequences, split `<think>` tags, partial code fences).
+- **Offline Default:** `cargo test` never requires network access or a running vLLM instance. Live vLLM smoke tests live behind `#[ignore]` and run on demand.
+- **Real Kernel Verification for Security Boundaries:** Sandbox filesystem confinement, read-only remounting, offline network isolation, and PID-namespace teardown execute real commands inside the compiled `agent` binary's pre-Tokio `__sandbox_worker`.
+- **Deterministic Streaming Simulation:** SSE, reasoning-tag splitting, tool-call JSON assembly, and incremental Markdown rendering are tested under adversarial chunk boundaries (1-byte chunks, split UTF-8 sequences, split `<think>` tags, unclosed code fences).
 
 ---
 
-## 2. Planned Test Suite Layout
+## 2. Automated Test Suites
 
-*(Planned — no test code exists yet; exact module paths and runnable commands will be recorded here once the Cargo project is initialized.)*
+Run the full offline automated suite and linter:
 
-- **Config & Discovery Unit Tests (`config`, `llm`):** Layered precedence (`CLI > env > TOML > defaults`), invalid value rejection, `GET /v1/models` 0 / 1 / N model handling against a local mock HTTP server.
-- **Stream & Agent Loop Tests (`llm`, `agent`):** SSE framing, `reasoning_content` + `<think>` fallback across split chunks, multi-call streamed `tool_calls` delta assembly, malformed tool JSON recovery, `max_turns` enforcement, cancellation history consistency.
-- **Markdown & TUI Headless Tests (`markdown`, `tui`):** Incremental rendering of headings/lists/tables/fenced code blocks, unclosed fence stabilization, Unicode display-width table alignment, block cache invalidation on resize/collapse, `TestBackend` rendering at normal and tiny dimensions, smart auto-follow scroll state, OSC 52 payload encoding.
-- **Native Linux Sandbox Integration Tests (`sandbox`):** Real kernel namespace execution verifying write confinement, read-only system dirs and container root, hidden `$HOME`, opt-in read-only mounts, offline network denial (`CLONE_NEWNET`), timeout kill of background child trees, byte-cap kill + truncation, line-cap middle truncation, invalid UTF-8 survival, and zero `/tmp` mountpoint leaks.
-- **Live vLLM End-to-End Smoke Suite (Opt-In `#[ignore]`):** Connects to a configured local vLLM server (such as `http://192.168.1.8:8000/v1`) to verify real model discovery, streaming reasoning + content decoding, usage telemetry, and a round-trip `bash` tool call.
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Run the opt-in live vLLM end-to-end smoke test (defaults to `http://192.168.1.8:8000/v1`, overridable via `AGENT_LIVE_BASE_URL`):
+
+```bash
+cargo test --test live_vllm_smoke -- --ignored --nocapture
+```
+
+### Suite Inventory
+
+| Suite / Module | Scope & Verified Behaviors | Flagship Tests |
+| :--- | :--- | :--- |
+| `src/config.rs` (unit) | Layered precedence (`CLI > env > TOML > defaults`), `~/` expansion, validation bounds, missing explicit config errors | `precedence_cli_over_env_over_toml_over_default`, `rejects_invalid_bounds_and_bad_extra_env` |
+| `src/llm.rs` (unit) | Single-byte SSE framing with multi-byte UTF-8, `<think>` tag splitting across every chunk size, vLLM `reasoning` + `usage` decoding, incremental `tool_calls` reassembly | `think_splitter_handles_split_tags_at_every_boundary`, `sse_framer_handles_single_byte_splits_and_utf8`, `tool_call_assembler_reassembles_vllm_chunks` |
+| `src/agent.rs` (unit) | Multi-step autonomous `bash` loop, cancellation-safe atomic history commits (`is_history_structurally_valid`), malformed tool JSON self-recovery, `max_turns` enforcement | `tool_loop_executes_bash_and_finishes_with_valid_history`, `cancelling_mid_tool_preserves_structurally_valid_history`, `max_turns_guardrail_halts_infinite_tool_loops` |
+| `src/markdown.rs` (unit) | Unclosed fenced code stabilization, narrow-viewport Unicode-width table fitting, prefix-by-prefix streaming convergence, width-keyed block cache reuse/invalidation | `streaming_prefixes_never_panic_and_converge`, `renders_tables_within_narrow_viewport_without_panicking`, `stabilizes_unclosed_code_fences_mid_stream` |
+| `src/sandbox/mod.rs` (unit) | Line-count middle truncation preserving head/tail markers, hard output-limit 50-line truncation | `middle_truncation_preserves_head_and_tail`, `output_limit_truncation_keeps_first_50_lines` |
+| `src/tui/mod.rs` (unit) | OSC 52 UTF-8 base64 escape sequence encoding | `osc52_encodes_utf8_payload_correctly` |
+| `tests/llm_sse_integration.rs` | Local `TcpListener` mock HTTP server testing 0/1/N model discovery, odd-chunk TCP SSE streaming (`reasoning`, `<think>`, `tool_calls`, `usage`), HTTP 503 error surfacing | `model_auto_discovery_handles_zero_one_and_multiple_models`, `streaming_sse_decodes_vllm_reasoning_content_tool_calls_and_usage` |
+| `tests/sandbox_isolation.rs` | Real Linux kernel namespace isolation via `CARGO_BIN_EXE_agent`: `/work` RW persistence, `/`, `/etc`, `/usr` RO rejection, hidden `$HOME` + RO `ro_binds`, `CLONE_NEWNET` offline denial, ephemeral `/tmp`, timeout orphan-process kill, byte-cap flood kill, invalid UTF-8 survival | `container_root_and_system_dirs_are_readonly`, `host_home_is_hidden_and_ro_binds_are_strictly_readonly`, `default_sandbox_blocks_network_connections`, `timeout_kills_background_process_tree_and_cleans_tempdir` |
+| `tests/tui_headless.rs` | Headless `ratatui::backend::TestBackend` rendering of Markdown tables/code/tool cards, `Ctrl+T` reasoning collapse/expand, tiny-terminal guard, smart auto-follow pause/resume, slash commands, multiline paste | `renders_streaming_markdown_tables_and_toggles_reasoning`, `min_terminal_size_guard_prevents_panics_on_tiny_viewports`, `smart_auto_follow_pauses_on_scroll_up_and_resumes_on_bottom` |
+| `tests/live_vllm_smoke.rs` (`#[ignore]`) | Real vLLM model auto-discovery + streaming reasoning/tool-call round-trip executing `bash` inside the real Linux sandbox and verifying host workspace write + history validity | `live_vllm_model_discovery_and_sandboxed_bash_roundtrip` |
 
 ---
 
@@ -53,15 +71,15 @@ Every implementation and future change **must** preserve these seven non-negotia
 
 ## 4. Manual / Interactive QA Checklist
 
-Run this checklist against a real terminal emulator and live local vLLM server (e.g., `http://192.168.1.8:8000/v1`) before cutting milestones:
+Run this checklist against a real terminal emulator and live local vLLM server (e.g., `http://192.168.1.8:8000/v1`) before cutting releases:
 
 - [ ] **Startup & Auto-Discovery:** Launch `agent --base-url http://192.168.1.8:8000/v1` without `--model`; verify the served model is discovered automatically and shown in the status bar.
 - [ ] **Streaming Markdown Quality:** Ask for a response containing nested lists, a multi-column Markdown table with wide cells, inline code, and syntax-highlighted Rust/Python fenced code blocks; verify flicker-free streaming and clean final alignment.
-- [ ] **Collapsible Reasoning Block:** Trigger a reasoning-heavy prompt; verify thinking tokens stream dimmed above the answer and toggle cleanly between collapsed and expanded states via the keybind.
+- [ ] **Collapsible Reasoning Block:** Trigger a reasoning-heavy prompt; verify thinking tokens stream dimmed above the answer and toggle cleanly between collapsed and expanded states via `Ctrl+T`.
 - [ ] **Sandbox Confinement Check:** Ask the agent to run `ls /work`, create a file in `/work`, attempt `touch /etc/pwn` and `ls /home`, and attempt `curl https://example.com` (default offline mode); verify `/work` succeeds while host writes, `$HOME` reads, and network fail cleanly.
 - [ ] **Instant Cancellation:** Ask the agent to run `sleep 60` via `bash` and press `Esc` (or `Ctrl+C`) after 1 second; verify immediate return to `Idle`, no surviving `sleep` process on the host (`pgrep -f "sleep 60"`), and ability to send a follow-up prompt cleanly.
-- [ ] **Viewport Auto-Follow & Resize:** Scroll upward while tokens are actively streaming; verify auto-follow pauses, resumes on jump-to-bottom, and survives aggressive terminal resizing down to very small dimensions without crashing.
-- [ ] **Multi-Line Paste & OSC 52 Copy:** Paste a multi-line snippet into the composer (must not prematurely submit), send a prompt, and run `/copy` (or copy keybind); verify the raw Markdown response lands in the clipboard.
+- [ ] **Viewport Auto-Follow & Resize:** Scroll upward while tokens are actively streaming; verify auto-follow pauses, resumes on `Ctrl+End`, and survives aggressive terminal resizing down to very small dimensions without crashing.
+- [ ] **Multi-Line Paste & OSC 52 Copy:** Paste a multi-line snippet into the composer (must not prematurely submit), send a prompt, and run `/copy` (or `Ctrl+Y`); verify the raw Markdown response lands in the clipboard.
 - [ ] **Clean Exit Hygiene:** Exit via `/quit` and via `SIGINT`; verify shell cursor visibility, typing echo, and normal terminal scrolling are fully restored.
 
 ---

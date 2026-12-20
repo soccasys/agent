@@ -1,6 +1,6 @@
 # Specification (What & Why)
 
-> **Status:** Greenfield specification (Stage 1). No application code exists yet; all requirements below define the target v1 contract.
+> **Status:** v0.1.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
 
 ## 1. Problem Statement & Motivation
 
