@@ -351,3 +351,34 @@ async fn skill_ro_bind_targets_are_readable_and_strictly_readonly() {
         "writing into /skills/project-docs unexpectedly succeeded"
     );
 }
+
+#[tokio::test]
+async fn readonly_work_mode_allows_reads_and_blocks_writes_inside_work() {
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("data.txt"), "immutable-value").unwrap();
+
+    let host = SandboxHost::with_worker_exe(
+        ws.path().to_path_buf(),
+        default_settings(false, vec![]),
+        worker_bin(),
+    )
+    .into_readonly();
+
+    let read_out = host
+        .execute_bash(bash("cat /work/data.txt"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(read_out.status, ToolRunStatus::Success);
+    assert_eq!(read_out.display_output.trim(), "immutable-value");
+
+    let write_out = host
+        .execute_bash(bash("touch /work/should_fail"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_ne!(
+        write_out.status,
+        ToolRunStatus::Success,
+        "read-only /work unexpectedly allowed creating a file"
+    );
+    assert!(!ws.path().join("should_fail").exists());
+}

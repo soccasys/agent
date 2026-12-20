@@ -151,14 +151,63 @@ pub enum StreamDelta {
 
 pub type DeltaStream = Pin<Box<dyn Stream<Item = Result<StreamDelta, LlmError>> + Send>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub max_model_len: Option<u64>,
+}
+
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     async fn list_models(&self) -> Result<Vec<String>, LlmError>;
+    async fn list_model_infos(&self) -> Result<Vec<ModelInfo>, LlmError> {
+        Ok(self
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|id| ModelInfo {
+                id,
+                max_model_len: None,
+            })
+            .collect())
+    }
     async fn chat_stream(
         &self,
         request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<DeltaStream, LlmError>;
+}
+
+/// Resolve an explicit model or auto-discover via `GET /v1/models`, returning model ID and
+/// optional server-advertised `max_model_len` (when available from vLLM).
+pub async fn resolve_model_info(
+    client: &dyn LlmClient,
+    configured: Option<&str>,
+    base_url: &str,
+) -> Result<ModelInfo, LlmError> {
+    if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
+        // Best-effort metadata lookup to learn max_model_len even when --model is explicit.
+        let max_len = client
+            .list_model_infos()
+            .await
+            .ok()
+            .and_then(|infos| infos.into_iter().find(|i| i.id == m))
+            .and_then(|i| i.max_model_len);
+        return Ok(ModelInfo {
+            id: m.to_string(),
+            max_model_len: max_len,
+        });
+    }
+    let models = client.list_model_infos().await?;
+    match models.as_slice() {
+        [] => Err(LlmError::NoModels {
+            url: format!("{}/models", base_url.trim_end_matches('/')),
+        }),
+        [only] => Ok(only.clone()),
+        many => Err(LlmError::MultipleModels {
+            models: many.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "),
+        }),
+    }
 }
 
 /// Resolve an explicit model or auto-discover via `GET /v1/models`.
@@ -167,19 +216,9 @@ pub async fn resolve_model(
     configured: Option<&str>,
     base_url: &str,
 ) -> Result<String, LlmError> {
-    if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
-        return Ok(m.to_string());
-    }
-    let models = client.list_models().await?;
-    match models.as_slice() {
-        [] => Err(LlmError::NoModels {
-            url: format!("{}/models", base_url.trim_end_matches('/')),
-        }),
-        [only] => Ok(only.clone()),
-        many => Err(LlmError::MultipleModels {
-            models: many.join(", "),
-        }),
-    }
+    resolve_model_info(client, configured, base_url)
+        .await
+        .map(|m| m.id)
 }
 
 pub struct OpenAiClient {
@@ -224,6 +263,8 @@ struct ModelsResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    #[serde(default)]
+    max_model_len: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -294,6 +335,15 @@ struct WireToolFunctionDelta {
 #[async_trait]
 impl LlmClient for OpenAiClient {
     async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+        Ok(self
+            .list_model_infos()
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect())
+    }
+
+    async fn list_model_infos(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let url = format!("{}/models", self.base_url);
         let resp = self
             .http
@@ -320,7 +370,14 @@ impl LlmClient for OpenAiClient {
             .json()
             .await
             .map_err(|e| LlmError::Decode(e.to_string()))?;
-        Ok(parsed.data.into_iter().map(|m| m.id).collect())
+        Ok(parsed
+            .data
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: m.id,
+                max_model_len: m.max_model_len,
+            })
+            .collect())
     }
 
     async fn chat_stream(

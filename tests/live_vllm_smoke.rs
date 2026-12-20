@@ -48,14 +48,14 @@ async fn live_vllm_model_discovery_and_sandboxed_bash_roundtrip() {
     let mut agent = Agent::new(
         llm,
         sandbox,
-        AgentOptions {
+        AgentOptions::basic(
             model,
-            system_prompt: default_system_prompt(false),
-            temperature: Some(0.0),
-            max_tokens: Some(1024),
-            max_turns: 5,
-            allow_network: false,
-        },
+            default_system_prompt(false),
+            Some(0.0),
+            Some(1024),
+            5,
+            false,
+        ),
     );
 
     let (tx, mut rx) = mpsc::channel(256);

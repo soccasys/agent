@@ -21,3 +21,9 @@ pub const ACCENT_LINK: Color = Color::Rgb(120, 180, 255); // Link blue
 pub const ACCENT_GREEN: Color = Color::Rgb(110, 215, 130); // OK / offline
 pub const ACCENT_YELLOW: Color = Color::Rgb(240, 180, 90); // Busy / warning / net
 pub const ACCENT_RED: Color = Color::Rgb(240, 108, 118); // Error / failure
+
+pub const DIFF_ADD_FG: Color = Color::Rgb(126, 224, 146);
+pub const DIFF_ADD_BG: Color = Color::Rgb(20, 42, 28);
+pub const DIFF_DEL_FG: Color = Color::Rgb(245, 132, 140);
+pub const DIFF_DEL_BG: Color = Color::Rgb(46, 22, 26);
+pub const DIFF_HUNK_FG: Color = Color::Rgb(130, 165, 230);

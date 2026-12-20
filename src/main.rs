@@ -5,11 +5,13 @@ use clap::Parser;
 
 use agent::agent::AgentOptions;
 use agent::config::{AppConfig, CliArgs};
-use agent::llm::{OpenAiClient, resolve_model};
+use agent::fs_tools::WorkspaceFsTools;
+use agent::llm::{OpenAiClient, resolve_model_info};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
 use agent::skills::SkillRegistry;
-use agent::tui::run_tui;
+use agent::tui::{TuiLaunchConfig, run_tui};
+use agent::webfetch::{HostWebFetcher, WebFetcher};
 
 fn main() -> anyhow::Result<()> {
     // CRITICAL: Intercept the hidden Linux namespace worker BEFORE starting Tokio or spawning
@@ -39,7 +41,7 @@ fn main() -> anyhow::Result<()> {
                 .context("failed to initialize LLM HTTP client")?,
         );
 
-        let model = resolve_model(
+        let model_info = resolve_model_info(
             llm_client.as_ref(),
             cfg.llm.model.as_deref(),
             &cfg.llm.base_url,
@@ -47,29 +49,51 @@ fn main() -> anyhow::Result<()> {
         .await
         .context("failed to resolve model from LLM server")?;
 
-        let sandbox = Arc::new(
-            SandboxHost::new(cfg.workspace.clone(), cfg.sandbox.clone())
-                .context("failed to initialize native Linux sandbox")?,
-        );
+        let sandbox = SandboxHost::new(cfg.workspace.clone(), cfg.sandbox.clone())
+            .context("failed to initialize native Linux sandbox")?;
+        let ro_sandbox = Arc::new(sandbox.into_readonly());
+        let bash = Arc::new(sandbox);
+
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            cfg.workspace.clone(),
+            Arc::clone(&skills),
+        ));
+
+        let webfetch: Option<Arc<dyn WebFetcher>> = if cfg.webfetch.enabled {
+            let fetcher = HostWebFetcher::new(cfg.webfetch.clone())
+                .map_err(anyhow::Error::msg)
+                .context("failed to initialize webfetch client")?;
+            Some(Arc::new(fetcher))
+        } else {
+            None
+        };
+
+        let max_context_tokens = cfg.agent.max_context_tokens.or(model_info.max_model_len);
 
         let agent_opts = AgentOptions {
-            model,
+            model: model_info.id,
             system_prompt: cfg.llm.system_prompt,
             temperature: cfg.llm.temperature,
             max_tokens: cfg.llm.max_tokens,
             max_turns: cfg.agent.max_turns,
             allow_network: cfg.sandbox.allow_network,
+            max_context_tokens,
+            compact_threshold_ratio: cfg.agent.compact_threshold_ratio,
+            subagent_max_turns: cfg.agent.subagent_max_turns,
         };
 
-        run_tui(
-            llm_client,
-            sandbox,
+        run_tui(TuiLaunchConfig {
+            llm: llm_client,
+            bash,
+            ro_bash: ro_sandbox,
+            fs_tools,
+            webfetch,
             skills,
             agent_opts,
-            cfg.llm.base_url,
-            cfg.workspace.display().to_string(),
-            cfg.ui.reasoning_expanded,
-        )
+            base_url: cfg.llm.base_url,
+            workspace_display: cfg.workspace.display().to_string(),
+            reasoning_expanded: cfg.ui.reasoning_expanded,
+        })
         .await
     })
 }

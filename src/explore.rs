@@ -1,0 +1,561 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::compaction::{
+    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
+    deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+};
+use crate::fs_tools::{
+    GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, glob_tool_definition, grep_tool_definition,
+    read_file_tool_definition,
+};
+use crate::llm::{
+    ChatMessage, ChatRequest, LlmClient, LlmError, StreamDelta, ToolCall, ToolCallAssembler,
+    ToolDefinition, ToolFunctionDef,
+};
+use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition_with_mode};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExploreArgs {
+    pub mission: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportFindingsArgs {
+    findings: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExploreOutcome {
+    pub findings: String,
+    pub steps_taken: usize,
+    pub duration: Duration,
+    pub cancelled: bool,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExploreOptions {
+    pub model: String,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    /// Optional turn ceiling; `None` runs until `report_findings`, plain text completion, or cancellation.
+    pub max_turns: Option<usize>,
+    pub allow_network: bool,
+    pub max_context_tokens: Option<u64>,
+    pub compact_threshold_ratio: f64,
+}
+
+pub struct ExploreRunner {
+    llm: Arc<dyn LlmClient>,
+    fs_tools: Arc<WorkspaceFsTools>,
+    ro_bash: Arc<dyn ToolExecutor>,
+    options: ExploreOptions,
+}
+
+impl ExploreRunner {
+    pub fn new(
+        llm: Arc<dyn LlmClient>,
+        fs_tools: Arc<WorkspaceFsTools>,
+        ro_bash: Arc<dyn ToolExecutor>,
+        options: ExploreOptions,
+    ) -> Self {
+        Self {
+            llm,
+            fs_tools,
+            ro_bash,
+            options,
+        }
+    }
+
+    pub async fn run<F>(
+        &self,
+        args: ExploreArgs,
+        cancel: CancellationToken,
+        mut on_progress: F,
+    ) -> ExploreOutcome
+    where
+        F: FnMut(String) + Send,
+    {
+        let started = Instant::now();
+        let system_prompt = build_explorer_system_prompt(&args);
+        let tool_defs = vec![
+            read_file_tool_definition(),
+            glob_tool_definition(),
+            grep_tool_definition(),
+            bash_tool_definition_with_mode(self.options.allow_network, true),
+            report_findings_tool_definition(),
+        ];
+
+        let mut messages = vec![
+            ChatMessage::system(system_prompt.clone()),
+            ChatMessage::user("Begin your read-only codebase research mission."),
+        ];
+
+        let mut loop_detector = ToolLoopDetector::new(3);
+        let mut last_prompt_tokens: u64 = 0;
+        let mut last_assistant_text = String::new();
+        let mut steps_taken = 0usize;
+
+        let compact_trigger = self
+            .options
+            .max_context_tokens
+            .map(|limit| ((limit as f64) * self.options.compact_threshold_ratio) as u64);
+
+        let mut step = 0usize;
+        loop {
+            if let Some(limit) = self.options.max_turns
+                && step >= limit
+            {
+                break;
+            }
+            if cancel.is_cancelled() {
+                return ExploreOutcome {
+                    findings: "Exploration cancelled by user.".into(),
+                    steps_taken,
+                    duration: started.elapsed(),
+                    cancelled: true,
+                    is_error: true,
+                };
+            }
+            steps_taken = step + 1;
+            let step_tag = self.format_step_tag(steps_taken);
+
+            // 1. Deduplicate superseded read-only tool outputs.
+            deduplicate_read_only_tool_outputs(&mut messages);
+
+            // 2. Auto-compact subagent context if threshold reached.
+            if let Some(trigger) = compact_trigger
+                && last_prompt_tokens >= trigger
+                && messages.len() > 3
+            {
+                on_progress(format!("{step_tag}: compacting subagent context..."));
+                if let Ok(summary) = self
+                    .summarize_for_compaction(&messages, cancel.clone())
+                    .await
+                {
+                    messages =
+                        build_compacted_history(&system_prompt, &summary, Some(&args.mission));
+                    last_prompt_tokens = 0;
+                    loop_detector.reset();
+                }
+            }
+
+            let req = ChatRequest {
+                model: self.options.model.clone(),
+                messages: messages.clone(),
+                tools: tool_defs.clone(),
+                temperature: self.options.temperature,
+                max_tokens: self.options.max_tokens,
+            };
+
+            let mut stream = match self.llm.chat_stream(req, cancel.clone()).await {
+                Ok(s) => s,
+                Err(LlmError::Cancelled) => {
+                    return ExploreOutcome {
+                        findings: "Exploration cancelled by user.".into(),
+                        steps_taken,
+                        duration: started.elapsed(),
+                        cancelled: true,
+                        is_error: true,
+                    };
+                }
+                Err(err) => {
+                    return ExploreOutcome {
+                        findings: format!("Explore subagent LLM error: {err}"),
+                        steps_taken,
+                        duration: started.elapsed(),
+                        cancelled: false,
+                        is_error: true,
+                    };
+                }
+            };
+
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            let mut tool_asm = ToolCallAssembler::default();
+            let mut repetition_hit = false;
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamDelta::Reasoning(chunk)) => {
+                        reasoning.push_str(&chunk);
+                        if detect_streaming_repetition(&reasoning) {
+                            repetition_hit = true;
+                            break;
+                        }
+                    }
+                    Ok(StreamDelta::Content(chunk)) => {
+                        content.push_str(&chunk);
+                        if detect_streaming_repetition(&content) {
+                            repetition_hit = true;
+                            break;
+                        }
+                    }
+                    Ok(StreamDelta::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    }) => {
+                        tool_asm.push(index, id, name, arguments);
+                    }
+                    Ok(StreamDelta::Usage(u)) => {
+                        last_prompt_tokens = u.prompt_tokens;
+                    }
+                    Ok(StreamDelta::FinishReason(_)) => {}
+                    Err(LlmError::Cancelled) => {
+                        return ExploreOutcome {
+                            findings: "Exploration cancelled by user.".into(),
+                            steps_taken,
+                            duration: started.elapsed(),
+                            cancelled: true,
+                            is_error: true,
+                        };
+                    }
+                    Err(err) => {
+                        return ExploreOutcome {
+                            findings: format!("Explore subagent stream error: {err}"),
+                            steps_taken,
+                            duration: started.elapsed(),
+                            cancelled: false,
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+
+            if repetition_hit {
+                on_progress(format!("{step_tag}: repetition detected, nudging subagent..."));
+                messages.push(ChatMessage::user(
+                    "SYSTEM WARNING: Streaming repetition detected. Stop repeating yourself and either inspect a different file or call `report_findings` with what you know.",
+                ));
+                step += 1;
+                continue;
+            }
+
+            if !content.trim().is_empty() {
+                last_assistant_text = content.clone();
+            }
+
+            let tool_calls = tool_asm.finish();
+            if tool_calls.is_empty() {
+                // Model concluded with direct text instead of calling `report_findings`.
+                let findings = if last_assistant_text.trim().is_empty() {
+                    "Explore subagent finished without reporting findings.".to_string()
+                } else {
+                    last_assistant_text
+                };
+                return ExploreOutcome {
+                    findings,
+                    steps_taken,
+                    duration: started.elapsed(),
+                    cancelled: false,
+                    is_error: false,
+                };
+            }
+
+            if loop_detector.observe(&tool_calls) {
+                on_progress(format!("{step_tag}: repeated tool loop detected, breaking..."));
+                messages.push(ChatMessage::user(
+                    "SYSTEM WARNING: You requested the exact same tool call 3 times in a row. Stop looping and either try a different query or call `report_findings` now.",
+                ));
+                step += 1;
+                continue;
+            }
+
+            let assistant_msg = ChatMessage::assistant(
+                if content.is_empty() {
+                    None
+                } else {
+                    Some(content)
+                },
+                Some(tool_calls.clone()),
+            );
+
+            let mut staged_results = Vec::with_capacity(tool_calls.len());
+            let mut reported_findings: Option<String> = None;
+
+            for tc in &tool_calls {
+                if cancel.is_cancelled() {
+                    return ExploreOutcome {
+                        findings: "Exploration cancelled by user.".into(),
+                        steps_taken,
+                        duration: started.elapsed(),
+                        cancelled: true,
+                        is_error: true,
+                    };
+                }
+
+                match self
+                    .execute_subagent_tool(tc, steps_taken, cancel.clone(), &mut on_progress)
+                    .await
+                {
+                    SubToolOutcome::Result(msg) => staged_results.push(msg),
+                    SubToolOutcome::Reported(findings) => {
+                        reported_findings = Some(findings);
+                        staged_results.push(ChatMessage::tool_result(
+                            tc.id.clone(),
+                            "Findings received. Research complete.",
+                        ));
+                    }
+                    SubToolOutcome::Cancelled => {
+                        return ExploreOutcome {
+                            findings: "Exploration cancelled by user.".into(),
+                            steps_taken,
+                            duration: started.elapsed(),
+                            cancelled: true,
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+
+            messages.push(assistant_msg);
+            messages.extend(staged_results);
+
+            if let Some(findings) = reported_findings {
+                return ExploreOutcome {
+                    findings,
+                    steps_taken,
+                    duration: started.elapsed(),
+                    cancelled: false,
+                    is_error: false,
+                };
+            }
+            step += 1;
+        }
+
+        // Hit optional turn budget: return best available summary rather than dropping everything.
+        let limit_label = self
+            .options
+            .max_turns
+            .map(|n| format!("{n}-turn"))
+            .unwrap_or_else(|| "turn".to_string());
+        let fallback = if last_assistant_text.trim().is_empty() {
+            format!(
+                "Explore subagent reached its {limit_label} limit without calling `report_findings`."
+            )
+        } else {
+            format!(
+                "[Reached {limit_label} explore limit; returning latest partial findings]\n\n{}",
+                last_assistant_text
+            )
+        };
+        ExploreOutcome {
+            findings: fallback,
+            steps_taken,
+            duration: started.elapsed(),
+            cancelled: false,
+            is_error: false,
+        }
+    }
+
+    fn format_step_tag(&self, step: usize) -> String {
+        match self.options.max_turns {
+            Some(limit) => format!("step {step}/{limit}"),
+            None => format!("step {step}"),
+        }
+    }
+
+    async fn execute_subagent_tool<F>(
+        &self,
+        tc: &ToolCall,
+        step: usize,
+        cancel: CancellationToken,
+        on_progress: &mut F,
+    ) -> SubToolOutcome
+    where
+        F: FnMut(String),
+    {
+        let step_tag = self.format_step_tag(step);
+        match tc.function.name.as_str() {
+            "report_findings" => match serde_json::from_str::<ReportFindingsArgs>(&tc.function.arguments)
+            {
+                Ok(args) if !args.findings.trim().is_empty() => {
+                    on_progress(format!("{step_tag}: reporting findings"));
+                    SubToolOutcome::Reported(args.findings)
+                }
+                Ok(_) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    "Error: `findings` must not be empty.",
+                )),
+                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for report_findings: {e}"),
+                )),
+            },
+            "read_file" => match serde_json::from_str::<ReadFileArgs>(&tc.function.arguments) {
+                Ok(args) => {
+                    on_progress(format!("{step_tag}: read {}", args.path));
+                    let out = self.fs_tools.read_file(args);
+                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                }
+                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid read_file args: {e}"),
+                )),
+            },
+            "glob" => match serde_json::from_str::<GlobArgs>(&tc.function.arguments) {
+                Ok(args) => {
+                    on_progress(format!("{step_tag}: glob {}", args.pattern));
+                    let out = self.fs_tools.glob(args);
+                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                }
+                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid glob args: {e}"),
+                )),
+            },
+            "grep" => match serde_json::from_str::<GrepArgs>(&tc.function.arguments) {
+                Ok(args) => {
+                    on_progress(format!("{step_tag}: grep '{}'", args.pattern));
+                    let out = self.fs_tools.grep(args);
+                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                }
+                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid grep args: {e}"),
+                )),
+            },
+            "bash" => match serde_json::from_str::<BashToolArgs>(&tc.function.arguments) {
+                Ok(args) => {
+                    let short: String = args.command.chars().take(48).collect();
+                    on_progress(format!("{step_tag}: ro-bash `{short}`"));
+                    match self.ro_bash.execute_bash(args, cancel).await {
+                        Ok(out) if out.status == ToolRunStatus::Cancelled => {
+                            SubToolOutcome::Cancelled
+                        }
+                        Ok(out) => SubToolOutcome::Result(ChatMessage::tool_result(
+                            tc.id.clone(),
+                            out.llm_output,
+                        )),
+                        Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                            tc.id.clone(),
+                            format!("Error executing read-only bash: {e}"),
+                        )),
+                    }
+                }
+                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid bash args: {e}"),
+                )),
+            },
+            other => SubToolOutcome::Result(ChatMessage::tool_result(
+                tc.id.clone(),
+                format!(
+                    "Error: tool '{other}' is not available in read-only explore mode. Available tools: read_file, glob, grep, bash (read-only), report_findings."
+                ),
+            )),
+        }
+    }
+
+    async fn summarize_for_compaction(
+        &self,
+        messages: &[ChatMessage],
+        cancel: CancellationToken,
+    ) -> Result<String, LlmError> {
+        let mut req_msgs = messages.to_vec();
+        req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
+        let req = ChatRequest {
+            model: self.options.model.clone(),
+            messages: req_msgs,
+            tools: Vec::new(), // Tool-free deterministic compaction
+            temperature: Some(0.0),
+            max_tokens: Some(2048),
+        };
+        let mut stream = self.llm.chat_stream(req, cancel).await?;
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            if let StreamDelta::Content(c) = item? {
+                out.push_str(&c);
+            }
+        }
+        Ok(out)
+    }
+}
+
+enum SubToolOutcome {
+    Result(ChatMessage),
+    Reported(String),
+    Cancelled,
+}
+
+fn build_explorer_system_prompt(args: &ExploreArgs) -> String {
+    let mut prompt = format!(
+        "You are a focused, READ-ONLY codebase exploration subagent.\n\
+         Your mission is to investigate the workspace thoroughly and return a concise, factual report.\n\n\
+         MISSION: {}\n\n",
+        args.mission
+    );
+    if !args.files.is_empty() {
+        prompt.push_str(&format!(
+            "Likely relevant files to start with: {}\n\n",
+            args.files.join(", ")
+        ));
+    }
+    prompt.push_str(
+        "RULES:\n\
+         1. Use `glob`, `grep`, `read_file`, and read-only `bash` (e.g. `git log`, `git diff`) to gather verified facts.\n\
+         2. Do NOT attempt to modify files—`/work` is strictly read-only.\n\
+         3. Cite exact file paths and line numbers/symbols you verified.\n\
+         4. As soon as you have a complete answer, call `report_findings` with your structured report to finish.",
+    );
+    prompt
+}
+
+pub fn explore_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        kind: "function".into(),
+        function: ToolFunctionDef {
+            name: "explore".into(),
+            description: "Spawn a read-only subagent with its own context window to search, inspect, and summarize multi-file questions across the codebase without bloating your main conversation.".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["mission"],
+                "properties": {
+                    "mission": {
+                        "type": "string",
+                        "description": "Concrete research question or analysis task for the read-only explorer subagent."
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional starting file paths or directories to focus the search."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+    }
+}
+
+fn report_findings_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        kind: "function".into(),
+        function: ToolFunctionDef {
+            name: "report_findings".into(),
+            description: "Conclude exploration and return your concise, verified report to the parent agent.".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["findings"],
+                "properties": {
+                    "findings": {
+                        "type": "string",
+                        "description": "Comprehensive, concise report answering the research mission with verified file paths and facts."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+    }
+}

@@ -425,3 +425,62 @@ fn slash_skills_list_and_direct_skill_invocation() {
     let after_screen = buffer_text(&terminal);
     assert!(after_screen.contains("skill grill-me"));
 }
+
+#[test]
+fn renders_diff_card_explore_progress_and_compact_command() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.max_context_tokens = Some(100_000);
+
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "e1".into(),
+        tool_name: "edit_file".into(),
+        summary: "edit src/lib.rs (+1 -1)".into(),
+        diff_preview: Some("@@ -1,1 +1,1 @@\n-old\n+new".into()),
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::ExploreStarted {
+        call_id: "x1".into(),
+        mission: "inspect auth flow".into(),
+    });
+    state.apply_agent_event(AgentEvent::ExploreProgress {
+        call_id: "x1".into(),
+        status: "step 2/15: grep 'token'".into(),
+    });
+    state.apply_agent_event(AgentEvent::ExploreFinished {
+        call_id: "x1".into(),
+        steps: 3,
+        duration: Duration::from_secs(2),
+        is_error: false,
+        preview: "Auth tokens are validated in src/auth.rs".into(),
+    });
+    state.apply_agent_event(AgentEvent::TurnUsage {
+        prompt_tokens: 25_000,
+        completion_tokens: 500,
+        elapsed: Duration::from_secs(2),
+        tokens_per_sec: Some(250.0),
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let backend = TestBackend::new(96, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("edit src/lib.rs (+1 -1)"));
+    assert!(screen.contains("+new"));
+    assert!(screen.contains("explore"));
+    assert!(screen.contains("done (3 steps"));
+    assert!(screen.contains("(25%)"));
+
+    // /compact triggers AppAction::Compact
+    state.handle_paste("/compact");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Compact
+    );
+}

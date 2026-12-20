@@ -70,19 +70,26 @@ pub trait ToolExecutor: Send + Sync {
 }
 
 pub fn bash_tool_definition(allow_network: bool) -> ToolDefinition {
+    bash_tool_definition_with_mode(allow_network, false)
+}
+
+pub fn bash_tool_definition_with_mode(allow_network: bool, read_only_work: bool) -> ToolDefinition {
     let net = if allow_network {
         "Outbound network access is enabled."
     } else {
         "Outbound network access is disabled (offline)."
+    };
+    let work_mode = if read_only_work {
+        "with the project directory mounted READ-ONLY at /work (all write attempts to /work fail with Permission Denied/EROFS)"
+    } else {
+        "with the project directory mounted read-write at /work and everything else read-only (ephemeral writable /tmp)"
     };
     ToolDefinition {
         kind: "function".to_string(),
         function: ToolFunctionDef {
             name: "bash".to_string(),
             description: format!(
-                "Execute a non-interactive /bin/bash command inside a fresh isolated Linux container \
-                 with the project directory mounted read-write at /work and everything else read-only \
-                 (ephemeral writable /tmp). {net}"
+                "Execute a non-interactive /bin/bash command inside a fresh isolated Linux container {work_mode}. {net}"
             ),
             parameters: json!({
                 "type": "object",
@@ -118,6 +125,7 @@ pub struct SandboxHost {
     workspace: PathBuf,
     settings: SandboxSettings,
     worker_exe: PathBuf,
+    read_only_work: bool,
 }
 
 impl SandboxHost {
@@ -127,7 +135,18 @@ impl SandboxHost {
             workspace,
             settings,
             worker_exe,
+            read_only_work: false,
         })
+    }
+
+    /// Create a read-only clone of this sandbox where `/work` is mounted strictly read-only.
+    pub fn into_readonly(&self) -> Self {
+        Self {
+            workspace: self.workspace.clone(),
+            settings: self.settings.clone(),
+            worker_exe: self.worker_exe.clone(),
+            read_only_work: true,
+        }
     }
 
     /// Construct a `SandboxHost` pointing at an explicit binary path (used by integration tests
@@ -141,6 +160,7 @@ impl SandboxHost {
             workspace,
             settings,
             worker_exe,
+            read_only_work: false,
         }
     }
 }
@@ -174,6 +194,7 @@ impl ToolExecutor for SandboxHost {
             new_root: root_dir.path().to_path_buf(),
             command: args.command.clone(),
             allow_network: self.settings.allow_network,
+            read_only_work: self.read_only_work,
             ro_binds: self.settings.ro_binds.clone(),
             ro_bind_targets: self.settings.ro_bind_targets.clone(),
             extra_paths: self.settings.extra_paths.clone(),

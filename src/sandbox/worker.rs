@@ -20,6 +20,8 @@ pub struct SandboxSpec {
     pub new_root: PathBuf,
     pub command: String,
     pub allow_network: bool,
+    #[serde(default)]
+    pub read_only_work: bool,
     pub ro_binds: Vec<PathBuf>,
     #[serde(default)]
     pub ro_bind_targets: Vec<(PathBuf, PathBuf)>,
@@ -256,23 +258,27 @@ fn exec_inside_pid1(
         bind_mount_readonly(host_src, &target)?;
     }
 
-    // Mount project workspace read-write at /work.
+    // Mount project workspace at /work (read-write by default, or read-only for explore subagent).
     let target_work = new_root.join("work");
     fs::create_dir_all(&target_work)
         .map_err(|e| format!("failed creating /work mountpoint: {e}"))?;
-    mount(
-        Some(&spec.workspace),
-        &target_work,
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REC,
-        None::<&str>,
-    )
-    .map_err(|e| {
-        format!(
-            "failed bind-mounting workspace {} to /work: {e}",
-            spec.workspace.display()
+    if spec.read_only_work {
+        bind_mount_readonly(&spec.workspace, &target_work)?;
+    } else {
+        mount(
+            Some(&spec.workspace),
+            &target_work,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
         )
-    })?;
+        .map_err(|e| {
+            format!(
+                "failed bind-mounting workspace {} to /work: {e}",
+                spec.workspace.display()
+            )
+        })?;
+    }
 
     // Mount fresh /proc for the private PID namespace.
     let target_proc = new_root.join("proc");

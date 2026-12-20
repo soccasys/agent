@@ -5,6 +5,17 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::compaction::{
+    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
+    deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+};
+use crate::config::DEFAULT_COMPACT_THRESHOLD_RATIO;
+use crate::explore::{ExploreArgs, ExploreOptions, ExploreRunner, explore_tool_definition};
+use crate::fs_tools::{
+    EditFileArgs, GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, WriteFileArgs,
+    edit_file_tool_definition, glob_tool_definition, grep_tool_definition,
+    read_file_tool_definition, write_file_tool_definition,
+};
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, Role, StreamDelta, ToolCall, ToolCallAssembler,
     ToolDefinition, Usage,
@@ -15,10 +26,12 @@ use crate::question::{
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
+use crate::webfetch::{WebFetchArgs, WebFetcher, webfetch_tool_definition};
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SubmitPrompt(String),
+    Compact,
     ClearHistory,
     Shutdown,
 }
@@ -42,6 +55,29 @@ pub enum AgentEvent {
         output_preview: String,
         truncated: bool,
     },
+    /// Compact card for fast pure-Rust tools (`read_file`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`).
+    ToolActivity {
+        call_id: String,
+        tool_name: String,
+        summary: String,
+        diff_preview: Option<String>,
+        is_error: bool,
+    },
+    ExploreStarted {
+        call_id: String,
+        mission: String,
+    },
+    ExploreProgress {
+        call_id: String,
+        status: String,
+    },
+    ExploreFinished {
+        call_id: String,
+        steps: usize,
+        duration: Duration,
+        is_error: bool,
+        preview: String,
+    },
     QuestionAnswered {
         answers: Vec<QuestionAnswer>,
         dismissed: bool,
@@ -50,6 +86,12 @@ pub enum AgentEvent {
         id: String,
         name: String,
     },
+    ContextCompacted {
+        before_messages: usize,
+        summary_chars: usize,
+        automatic: bool,
+    },
+    LoopGuardWarning(String),
     TurnUsage {
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -70,17 +112,52 @@ pub struct AgentOptions {
     pub max_tokens: Option<u32>,
     pub max_turns: usize,
     pub allow_network: bool,
+    pub max_context_tokens: Option<u64>,
+    pub compact_threshold_ratio: f64,
+    pub subagent_max_turns: Option<usize>,
+}
+
+impl AgentOptions {
+    pub fn basic(
+        model: String,
+        system_prompt: String,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        max_turns: usize,
+        allow_network: bool,
+    ) -> Self {
+        Self {
+            model,
+            system_prompt,
+            temperature,
+            max_tokens,
+            max_turns,
+            allow_network,
+            max_context_tokens: None,
+            compact_threshold_ratio: DEFAULT_COMPACT_THRESHOLD_RATIO,
+            subagent_max_turns: None,
+        }
+    }
+}
+
+pub struct AgentToolbox {
+    pub bash: Arc<dyn ToolExecutor>,
+    pub ro_bash: Option<Arc<dyn ToolExecutor>>,
+    pub fs_tools: Option<Arc<WorkspaceFsTools>>,
+    pub webfetch: Option<Arc<dyn WebFetcher>>,
+    pub prompter: Option<Arc<dyn QuestionPrompter>>,
+    pub skills: Arc<SkillRegistry>,
 }
 
 pub struct Agent {
     llm: Arc<dyn LlmClient>,
-    tools: Arc<dyn ToolExecutor>,
-    prompter: Option<Arc<dyn QuestionPrompter>>,
-    skills: Arc<SkillRegistry>,
+    toolbox: AgentToolbox,
     options: AgentOptions,
     effective_system_prompt: String,
     tool_defs: Vec<ToolDefinition>,
     messages: Vec<ChatMessage>,
+    last_prompt_tokens: u64,
+    loop_detector: ToolLoopDetector,
 }
 
 impl Agent {
@@ -89,26 +166,40 @@ impl Agent {
         tools: Arc<dyn ToolExecutor>,
         options: AgentOptions,
     ) -> Self {
-        Self::build(llm, tools, None, Arc::new(SkillRegistry::empty()), options)
+        Self::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: tools,
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            options,
+        )
     }
 
-    /// Construct an interactive `Agent` with `bash`, `question`, and optional discovered `skills`.
     pub fn with_question_prompter(
         llm: Arc<dyn LlmClient>,
         tools: Arc<dyn ToolExecutor>,
         prompter: Arc<dyn QuestionPrompter>,
         options: AgentOptions,
     ) -> Self {
-        Self::build(
+        Self::with_toolbox(
             llm,
-            tools,
-            Some(prompter),
-            Arc::new(SkillRegistry::empty()),
+            AgentToolbox {
+                bash: tools,
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: Some(prompter),
+                skills: Arc::new(SkillRegistry::empty()),
+            },
             options,
         )
     }
 
-    /// Construct an interactive `Agent` with `bash`, `question`, and a `SkillRegistry`.
     pub fn with_interactive_skills(
         llm: Arc<dyn LlmClient>,
         tools: Arc<dyn ToolExecutor>,
@@ -116,35 +207,60 @@ impl Agent {
         skills: Arc<SkillRegistry>,
         options: AgentOptions,
     ) -> Self {
-        Self::build(llm, tools, Some(prompter), skills, options)
+        Self::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: tools,
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: Some(prompter),
+                skills,
+            },
+            options,
+        )
     }
 
-    fn build(
+    pub fn with_toolbox(
         llm: Arc<dyn LlmClient>,
-        tools: Arc<dyn ToolExecutor>,
-        prompter: Option<Arc<dyn QuestionPrompter>>,
-        skills: Arc<SkillRegistry>,
+        toolbox: AgentToolbox,
         options: AgentOptions,
     ) -> Self {
-        let mut tool_defs = vec![bash_tool_definition(options.allow_network)];
-        if prompter.is_some() {
+        let mut tool_defs = Vec::new();
+        if toolbox.fs_tools.is_some() {
+            tool_defs.push(read_file_tool_definition());
+            tool_defs.push(edit_file_tool_definition());
+            tool_defs.push(write_file_tool_definition());
+            tool_defs.push(glob_tool_definition());
+            tool_defs.push(grep_tool_definition());
+        }
+        tool_defs.push(bash_tool_definition(options.allow_network));
+        if toolbox.webfetch.is_some() {
+            tool_defs.push(webfetch_tool_definition());
+        }
+        if toolbox.fs_tools.is_some() && toolbox.ro_bash.is_some() {
+            tool_defs.push(explore_tool_definition());
+        }
+        if toolbox.prompter.is_some() {
             tool_defs.push(question_tool_definition());
         }
+
         let mut effective_system_prompt = options.system_prompt.clone();
-        if !skills.is_empty() {
-            tool_defs.push(skills.skill_tool_definition());
-            effective_system_prompt.push_str(&skills.format_catalog_for_system_prompt());
+        if !toolbox.skills.is_empty() {
+            tool_defs.push(toolbox.skills.skill_tool_definition());
+            effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
         }
+
         let messages = vec![ChatMessage::system(effective_system_prompt.clone())];
         Self {
             llm,
-            tools,
-            prompter,
-            skills,
+            toolbox,
             options,
             effective_system_prompt,
             tool_defs,
             messages,
+            last_prompt_tokens: 0,
+            loop_detector: ToolLoopDetector::new(3),
         }
     }
 
@@ -156,9 +272,99 @@ impl Agent {
         self.messages.clear();
         self.messages
             .push(ChatMessage::system(self.effective_system_prompt.clone()));
+        self.last_prompt_tokens = 0;
+        self.loop_detector.reset();
     }
 
-    /// Execute one full user prompt (potentially spanning multiple autonomous bash tool calls).
+    /// Manually compact conversation history (invoked by `/compact` in the TUI).
+    pub async fn compact_now(
+        &mut self,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if self.messages.len() <= 2 {
+            let _ = events
+                .send(AgentEvent::LoopGuardWarning(
+                    "Nothing to compact yet (conversation is nearly empty).".into(),
+                ))
+                .await;
+            let _ = events.send(AgentEvent::TurnFinished).await;
+            return;
+        }
+        let _ = events.send(AgentEvent::TurnStarted).await;
+        if let Err(err) = self.compact_history(cancel, events, false, None).await {
+            match err {
+                LlmError::Cancelled => {
+                    let _ = events.send(AgentEvent::TurnCancelled).await;
+                }
+                other => {
+                    let _ = events
+                        .send(AgentEvent::TurnError(format!("Compaction failed: {other}")))
+                        .await;
+                }
+            }
+        }
+        let _ = events.send(AgentEvent::TurnFinished).await;
+    }
+
+    fn should_auto_compact(&self) -> bool {
+        let Some(limit) = self.options.max_context_tokens else {
+            return false;
+        };
+        let trigger = ((limit as f64) * self.options.compact_threshold_ratio) as u64;
+        self.last_prompt_tokens >= trigger && self.messages.len() > 3
+    }
+
+    async fn compact_history(
+        &mut self,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+        automatic: bool,
+        active_goal: Option<&str>,
+    ) -> Result<(), LlmError> {
+        let before = self.messages.len();
+        let mut req_msgs = self.messages.clone();
+        req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
+
+        let req = ChatRequest {
+            model: self.options.model.clone(),
+            messages: req_msgs,
+            tools: Vec::new(), // Strictly tool-free deterministic summarization
+            temperature: Some(0.0),
+            max_tokens: Some(2048),
+        };
+
+        let mut stream = self.llm.chat_stream(req, cancel).await?;
+        let mut summary = String::new();
+        while let Some(item) = stream.next().await {
+            if let StreamDelta::Content(c) = item? {
+                summary.push_str(&c);
+            }
+        }
+
+        if summary.trim().is_empty() {
+            return Err(LlmError::Decode(
+                "model returned an empty compaction summary".into(),
+            ));
+        }
+
+        let summary_chars = summary.chars().count();
+        self.messages =
+            build_compacted_history(&self.effective_system_prompt, &summary, active_goal);
+        self.last_prompt_tokens = 0;
+        self.loop_detector.reset();
+
+        let _ = events
+            .send(AgentEvent::ContextCompacted {
+                before_messages: before,
+                summary_chars,
+                automatic,
+            })
+            .await;
+        Ok(())
+    }
+
+    /// Execute one full user prompt (potentially spanning multiple autonomous tool calls).
     pub async fn run_turn(
         &mut self,
         user_prompt: String,
@@ -166,7 +372,8 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) {
         let _ = events.send(AgentEvent::TurnStarted).await;
-        self.messages.push(ChatMessage::user(user_prompt));
+        self.messages.push(ChatMessage::user(user_prompt.clone()));
+        self.loop_detector.reset();
 
         let turn_started = Instant::now();
         let mut total_prompt_tokens: u64 = 0;
@@ -178,6 +385,27 @@ impl Agent {
                 let _ = events.send(AgentEvent::TurnCancelled).await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
+            }
+
+            // 1. Deduplicate superseded identical read-only tool outputs before sending context.
+            deduplicate_read_only_tool_outputs(&mut self.messages);
+
+            // 2. Auto-compact context if usage crossed configured threshold.
+            if self.should_auto_compact()
+                && let Err(err) = self
+                    .compact_history(cancel.clone(), events, true, Some(&user_prompt))
+                    .await
+            {
+                if matches!(err, LlmError::Cancelled) {
+                    let _ = events.send(AgentEvent::TurnCancelled).await;
+                    let _ = events.send(AgentEvent::TurnFinished).await;
+                    return;
+                }
+                let _ = events
+                    .send(AgentEvent::LoopGuardWarning(format!(
+                        "Auto-compaction failed ({err}); continuing with existing context."
+                    )))
+                    .await;
             }
 
             let _ = events.send(AgentEvent::AssistantStepStarted).await;
@@ -206,21 +434,32 @@ impl Agent {
                 }
             };
 
+            let mut reasoning = String::new();
             let mut content = String::new();
             let mut tool_asm = ToolCallAssembler::default();
             let mut step_usage: Option<Usage> = None;
             let mut stream_err: Option<LlmError> = None;
+            let mut repetition_detected = false;
 
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(StreamDelta::Reasoning(chunk)) => {
                         first_token_at.get_or_insert_with(Instant::now);
+                        reasoning.push_str(&chunk);
                         let _ = events.send(AgentEvent::ReasoningDelta(chunk)).await;
+                        if detect_streaming_repetition(&reasoning) {
+                            repetition_detected = true;
+                            break;
+                        }
                     }
                     Ok(StreamDelta::Content(chunk)) => {
                         first_token_at.get_or_insert_with(Instant::now);
                         content.push_str(&chunk);
                         let _ = events.send(AgentEvent::ContentDelta(chunk)).await;
+                        if detect_streaming_repetition(&content) {
+                            repetition_detected = true;
+                            break;
+                        }
                     }
                     Ok(StreamDelta::ToolCallDelta {
                         index,
@@ -249,8 +488,23 @@ impl Agent {
             total_stream_time += step_elapsed;
 
             if let Some(u) = step_usage {
+                self.last_prompt_tokens = u.prompt_tokens;
                 total_prompt_tokens = u.prompt_tokens;
                 total_completion_tokens += u.completion_tokens;
+            }
+
+            if repetition_detected {
+                let _ = events
+                    .send(AgentEvent::LoopGuardWarning(
+                        "Streaming repetition detected; interrupting and prompting model to recover."
+                            .into(),
+                    ))
+                    .await;
+                self.messages.push(ChatMessage::user(
+                    "SYSTEM WARNING: Your previous stream entered a repetition loop and was aborted. \
+                     Step back, avoid repeating yourself, and try a concise, different approach.",
+                ));
+                continue;
             }
 
             if let Some(err) = stream_err {
@@ -274,7 +528,6 @@ impl Agent {
 
             let tool_calls = tool_asm.finish();
             if tool_calls.is_empty() {
-                // Final assistant response for this user turn.
                 self.messages
                     .push(ChatMessage::assistant(Some(content), None));
                 emit_usage(
@@ -289,9 +542,21 @@ impl Agent {
                 return;
             }
 
-            // Stage assistant tool-call turn and execute every tool call sequentially.
-            // Only commit to `self.messages` once all tool results are ready so history
-            // never contains dangling assistant `tool_calls` without matching `tool` results.
+            // Detect 3 consecutive identical tool-call batches and break the loop cleanly.
+            if self.loop_detector.observe(&tool_calls) {
+                let _ = events
+                    .send(AgentEvent::LoopGuardWarning(
+                        "Repeated identical tool call detected (3x); nudging model to change approach."
+                            .into(),
+                    ))
+                    .await;
+                self.messages.push(ChatMessage::user(
+                    "SYSTEM WARNING: You requested the exact same tool call(s) 3 times in a row. \
+                     This is a loop. Analyze the previous output and try a different approach or summarize what is blocking you.",
+                ));
+                continue;
+            }
+
             let assistant_msg = ChatMessage::assistant(
                 if content.is_empty() {
                     None
@@ -319,7 +584,7 @@ impl Agent {
                 }
             }
 
-            // Atomic commit of the assistant tool_calls message and all matching tool results.
+            // Atomic commit preserves Core Invariant #6 under cancellation.
             self.messages.push(assistant_msg);
             self.messages.extend(staged_results);
 
@@ -351,40 +616,313 @@ impl Agent {
     ) -> ToolStepOutcome {
         match tc.function.name.as_str() {
             "bash" => self.execute_bash_tool(tc, cancel, events).await,
+            "read_file" => self.execute_fs_read(tc, events).await,
+            "edit_file" => self.execute_fs_edit(tc, events).await,
+            "write_file" => self.execute_fs_write(tc, events).await,
+            "glob" => self.execute_fs_glob(tc, events).await,
+            "grep" => self.execute_fs_grep(tc, events).await,
+            "webfetch" => self.execute_webfetch(tc, cancel, events).await,
+            "explore" => self.execute_explore(tc, cancel, events).await,
             "question" => self.execute_question_tool(tc, cancel, events).await,
             "skill" => self.execute_skill_tool(tc, events).await,
             other => {
-                let mut available = vec!["bash"];
-                if self.prompter.is_some() {
-                    available.push("question");
-                }
-                if !self.skills.is_empty() {
-                    available.push("skill");
-                }
+                let names: Vec<&str> = self
+                    .tool_defs
+                    .iter()
+                    .map(|t| t.function.name.as_str())
+                    .collect();
                 let msg = format!(
                     "Error: unknown tool '{other}'. Available tools: {}.",
-                    available.join(", ")
+                    names.join(", ")
                 );
                 let _ = events
-                    .send(AgentEvent::ToolStarted {
+                    .send(AgentEvent::ToolActivity {
                         call_id: tc.id.clone(),
-                        command: format!("<unknown tool: {other}>"),
-                    })
-                    .await;
-                let _ = events
-                    .send(AgentEvent::ToolFinished {
-                        call_id: tc.id.clone(),
-                        command: format!("<unknown tool: {other}>"),
-                        status: ToolRunStatus::ExitCode(1),
-                        exit_code: Some(1),
-                        duration: Duration::ZERO,
-                        output_preview: msg.clone(),
-                        truncated: false,
+                        tool_name: other.to_string(),
+                        summary: format!("unknown tool '{other}'"),
+                        diff_preview: None,
+                        is_error: true,
                     })
                     .await;
                 ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg))
             }
         }
+    }
+
+    async fn execute_fs_read(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: read_file is disabled.",
+            ));
+        };
+        let args: ReadFileArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for read_file: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.read_file(args);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "read_file".into(),
+                summary: out.summary,
+                diff_preview: None,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_fs_edit(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: edit_file is disabled.",
+            ));
+        };
+        let args: EditFileArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for edit_file: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.edit_file(args);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "edit_file".into(),
+                summary: out.summary,
+                diff_preview: out.diff_preview,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_fs_write(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: write_file is disabled.",
+            ));
+        };
+        let args: WriteFileArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for write_file: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.write_file(args);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "write_file".into(),
+                summary: out.summary,
+                diff_preview: out.diff_preview,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_fs_glob(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: glob is disabled.",
+            ));
+        };
+        let args: GlobArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for glob: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.glob(args);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "glob".into(),
+                summary: out.summary,
+                diff_preview: None,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_fs_grep(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: grep is disabled.",
+            ));
+        };
+        let args: GrepArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for grep: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.grep(args);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "grep".into(),
+                summary: out.summary,
+                diff_preview: None,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_webfetch(
+        &self,
+        tc: &ToolCall,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(fetcher) = &self.toolbox.webfetch else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: webfetch is disabled in configuration.",
+            ));
+        };
+        let args: WebFetchArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for webfetch: {e}"),
+                ));
+            }
+        };
+        let out = fetcher.fetch(args, cancel.clone()).await;
+        if cancel.is_cancelled() {
+            return ToolStepOutcome::Cancelled;
+        }
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "webfetch".into(),
+                summary: out.summary,
+                diff_preview: None,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_explore(
+        &self,
+        tc: &ToolCall,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let (Some(fs_tools), Some(ro_bash)) = (&self.toolbox.fs_tools, &self.toolbox.ro_bash)
+        else {
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: explore subagent is not configured.",
+            ));
+        };
+        let args: ExploreArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for explore: {e}"),
+                ));
+            }
+        };
+
+        let _ = events
+            .send(AgentEvent::ExploreStarted {
+                call_id: tc.id.clone(),
+                mission: args.mission.clone(),
+            })
+            .await;
+
+        let runner = ExploreRunner::new(
+            Arc::clone(&self.llm),
+            Arc::clone(fs_tools),
+            Arc::clone(ro_bash),
+            ExploreOptions {
+                model: self.options.model.clone(),
+                temperature: self.options.temperature,
+                max_tokens: self.options.max_tokens,
+                max_turns: self.options.subagent_max_turns,
+                allow_network: self.options.allow_network,
+                max_context_tokens: self.options.max_context_tokens,
+                compact_threshold_ratio: self.options.compact_threshold_ratio,
+            },
+        );
+
+        let call_id_for_cb = tc.id.clone();
+        let events_for_cb = events.clone();
+        let outcome = runner
+            .run(args, cancel, move |status| {
+                let _ = events_for_cb.try_send(AgentEvent::ExploreProgress {
+                    call_id: call_id_for_cb.clone(),
+                    status,
+                });
+            })
+            .await;
+
+        if outcome.cancelled {
+            return ToolStepOutcome::Cancelled;
+        }
+
+        let preview: String = outcome.findings.lines().take(6).collect::<Vec<_>>().join("\n");
+        let _ = events
+            .send(AgentEvent::ExploreFinished {
+                call_id: tc.id.clone(),
+                steps: outcome.steps_taken,
+                duration: outcome.duration,
+                is_error: outcome.is_error,
+                preview,
+            })
+            .await;
+
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), outcome.findings))
     }
 
     async fn execute_question_tool(
@@ -393,7 +931,7 @@ impl Agent {
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
-        let Some(prompter) = &self.prompter else {
+        let Some(prompter) = &self.toolbox.prompter else {
             let msg = "Error: 'question' tool is not available in non-interactive mode.".to_string();
             return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
         };
@@ -458,8 +996,8 @@ impl Agent {
             }
         };
 
-        let Some(skill) = self.skills.get(&parsed.id) else {
-            let valid: Vec<&str> = self.skills.iter().map(|s| s.id.as_str()).collect();
+        let Some(skill) = self.toolbox.skills.get(&parsed.id) else {
+            let valid: Vec<&str> = self.toolbox.skills.iter().map(|s| s.id.as_str()).collect();
             let msg = format!(
                 "Error: unknown skill '{}'. Available skills: {}",
                 parsed.id,
@@ -489,7 +1027,6 @@ impl Agent {
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
-
         let parsed: BashToolArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(args) => args,
             Err(err) => {
@@ -525,7 +1062,7 @@ impl Agent {
             })
             .await;
 
-        match self.tools.execute_bash(parsed.clone(), cancel).await {
+        match self.toolbox.bash.execute_bash(parsed.clone(), cancel).await {
             Ok(out) => {
                 let was_cancelled = out.status == ToolRunStatus::Cancelled;
                 let _ = events
@@ -617,7 +1154,6 @@ pub fn is_history_structurally_valid(messages: &[ChatMessage]) -> bool {
             continue;
         }
         if msg.role == Role::Tool {
-            // Unmatched stray tool message without preceding assistant tool_calls.
             return false;
         }
         i += 1;
@@ -632,6 +1168,7 @@ mod tests {
     use crate::sandbox::{SandboxError, ToolExecutionOutput};
     use async_trait::async_trait;
     use std::sync::Mutex;
+    use tempfile::TempDir;
 
     struct ScriptedLlm {
         responses: Mutex<Vec<Vec<Result<StreamDelta, LlmError>>>>,
@@ -702,14 +1239,7 @@ mod tests {
     }
 
     fn test_opts(max_turns: usize) -> AgentOptions {
-        AgentOptions {
-            model: "test-model".into(),
-            system_prompt: "sys".into(),
-            temperature: None,
-            max_tokens: None,
-            max_turns,
-            allow_network: false,
-        }
+        AgentOptions::basic("test-model".into(), "sys".into(), None, None, max_turns, false)
     }
 
     #[tokio::test]
@@ -744,7 +1274,7 @@ mod tests {
             .await;
 
         assert!(is_history_structurally_valid(agent.messages()));
-        assert_eq!(agent.messages().len(), 5); // sys, user, asst(tool), tool, asst(final)
+        assert_eq!(agent.messages().len(), 5);
 
         let mut saw_tool_done = false;
         let mut saw_final_content = String::new();
@@ -780,7 +1310,6 @@ mod tests {
             .await;
 
         assert!(is_history_structurally_valid(agent.messages()));
-        // Only system + user; uncommitted tool_calls were not leaked into history.
         assert_eq!(agent.messages().len(), 2);
         let mut saw_cancelled = false;
         while let Ok(ev) = rx.try_recv() {
@@ -825,18 +1354,18 @@ mod tests {
 
     #[tokio::test]
     async fn max_turns_guardrail_halts_infinite_tool_loops() {
-        let make_tool_turn = || {
+        let make_tool_turn = |n: usize| {
             vec![Ok(StreamDelta::ToolCallDelta {
                 index: 0,
-                id: Some("call_loop".into()),
+                id: Some(format!("call_loop_{n}")),
                 name: Some("bash".into()),
-                arguments: Some(r#"{"command":"echo loop"}"#.into()),
+                arguments: Some(format!(r#"{{"command":"echo step {n}"}}"#)),
             })]
         };
         let llm = Arc::new(ScriptedLlm::new(vec![
-            make_tool_turn(),
-            make_tool_turn(),
-            make_tool_turn(),
+            make_tool_turn(1),
+            make_tool_turn(2),
+            make_tool_turn(3),
         ]));
         let tools = Arc::new(MockExecutor {
             cancel_during_run: false,
@@ -984,5 +1513,104 @@ mod tests {
             }
         }
         assert!(saw_skill_event);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_and_explore_subagent_work_end_to_end() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        // Scripted sequence:
+        // 1. Main calls explore
+        // 2. Explore calls read_file("lib.rs")
+        // 3. Explore calls report_findings("answer() returns 42")
+        // 4. Main receives explore result, emits Usage exceeding compact threshold + calls read_file
+        // 5. Auto-compaction tool-free summary call
+        // 6. Main final answer after compaction
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("call_exp".into()),
+                name: Some("explore".into()),
+                arguments: Some(r#"{"mission":"find answer()"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("sub_1".into()),
+                name: Some("read_file".into()),
+                arguments: Some(r#"{"path":"lib.rs"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("sub_2".into()),
+                name: Some("report_findings".into()),
+                arguments: Some(r#"{"findings":"lib.rs defines answer() -> 42"}"#.into()),
+            })],
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_r".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"lib.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 900,
+                    completion_tokens: 20,
+                    total_tokens: 920,
+                })),
+            ],
+            vec![Ok(StreamDelta::Content(
+                "Summary: found answer() -> 42 in lib.rs.".into(),
+            ))],
+            vec![Ok(StreamDelta::Content(
+                "Verified: `answer()` returns 42.".into(),
+            ))],
+        ]));
+
+        let bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let ro_bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+
+        let mut opts = test_opts(8);
+        opts.max_context_tokens = Some(1000);
+        opts.compact_threshold_ratio = 0.75;
+
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash,
+                ro_bash: Some(ro_bash),
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("check answer".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let mut saw_explore = false;
+        let mut saw_compact = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::ExploreFinished { .. } => saw_explore = true,
+                AgentEvent::ContextCompacted { automatic: true, .. } => saw_compact = true,
+                _ => {}
+            }
+        }
+        assert!(saw_explore, "expected explore subagent to finish");
+        assert!(saw_compact, "expected auto-compaction to trigger");
     }
 }

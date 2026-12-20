@@ -20,6 +20,8 @@ pub enum AgentUiStatus {
     Thinking,
     Streaming,
     RunningBash(String),
+    Exploring(String),
+    Compacting,
     AwaitingQuestion,
 }
 
@@ -35,6 +37,7 @@ pub enum AppAction {
     None,
     SubmitPrompt(String),
     SubmitQuestion(QuestionResponse),
+    Compact,
     CancelTurn,
     ClearHistory,
     CopyClipboard(String),
@@ -93,6 +96,25 @@ pub enum TranscriptBlock {
     SkillLoaded {
         id: String,
         name: String,
+        version: u64,
+        cache: BlockRenderCache,
+    },
+    ToolActivity {
+        tool_name: String,
+        summary: String,
+        diff_preview: Option<String>,
+        is_error: bool,
+        version: u64,
+        cache: BlockRenderCache,
+    },
+    ExploreCard {
+        call_id: String,
+        mission: String,
+        live_status: Option<String>,
+        steps: Option<usize>,
+        duration: Option<Duration>,
+        is_error: bool,
+        preview: String,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -410,6 +432,151 @@ impl TranscriptBlock {
                     ),
                     Span::styled(format!(" ({name})"), Style::default().fg(theme::FG_MUTED)),
                 ])]
+            }),
+            TranscriptBlock::ToolActivity {
+                tool_name,
+                summary,
+                diff_preview,
+                is_error,
+                version,
+                cache,
+            } => cache.get_or_render(w, false, *version, |width, _| {
+                let width = width as usize;
+                let accent = if *is_error {
+                    theme::ACCENT_RED
+                } else if diff_preview.is_some() {
+                    theme::ACCENT_GREEN
+                } else {
+                    theme::FG_DIM
+                };
+                if let Some(diff) = diff_preview {
+                    let bg = theme::BG_SURFACE;
+                    let bar = Style::default().fg(accent).bg(bg);
+                    let mut lines = vec![
+                        pad_surface_line(vec![Span::styled("▎", bar)], width, bg),
+                        pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(
+                                    summary.clone(),
+                                    Style::default()
+                                        .fg(theme::FG_BRIGHT)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ],
+                            width,
+                            bg,
+                        ),
+                    ];
+                    if !diff.trim().is_empty() {
+                        lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                        for dline in diff.lines().take(28) {
+                            let (fg, row_bg) = if dline.starts_with('+') {
+                                (theme::DIFF_ADD_FG, theme::DIFF_ADD_BG)
+                            } else if dline.starts_with('-') {
+                                (theme::DIFF_DEL_FG, theme::DIFF_DEL_BG)
+                            } else if dline.starts_with("@@") {
+                                (theme::DIFF_HUNK_FG, bg)
+                            } else {
+                                (theme::FG_MUTED, bg)
+                            };
+                            lines.extend(wrap_plain_text(
+                                dline,
+                                width,
+                                "▎ ",
+                                Style::default().fg(accent).bg(row_bg),
+                                Style::default().fg(fg).bg(row_bg),
+                            ));
+                        }
+                    }
+                    lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                    lines
+                } else {
+                    let icon = if *is_error { "✖ " } else { "· " };
+                    vec![Line::from(vec![
+                        Span::styled(icon, Style::default().fg(accent)),
+                        Span::styled(
+                            summary.clone(),
+                            Style::default().fg(if *is_error {
+                                theme::ACCENT_RED
+                            } else {
+                                theme::FG_MUTED
+                            }),
+                        ),
+                        Span::styled(
+                            format!("  [{tool_name}]"),
+                            Style::default().fg(theme::FG_DIM),
+                        ),
+                    ])]
+                }
+            }),
+            TranscriptBlock::ExploreCard {
+                mission,
+                live_status,
+                steps,
+                duration,
+                is_error,
+                preview,
+                version,
+                cache,
+                ..
+            } => cache.get_or_render(w, false, *version, |width, _| {
+                let width = width as usize;
+                let bg = theme::BG_SURFACE;
+                let accent = if live_status.is_some() {
+                    theme::ACCENT_YELLOW
+                } else if *is_error {
+                    theme::ACCENT_RED
+                } else {
+                    theme::ACCENT_BLUE
+                };
+                let bar = Style::default().fg(accent).bg(bg);
+                let mut lines = vec![pad_surface_line(vec![Span::styled("▎", bar)], width, bg)];
+
+                let meta = if let Some(live) = live_status {
+                    live.clone()
+                } else {
+                    let st = steps.unwrap_or(0);
+                    let dur = duration
+                        .map(|d| format!(" · {:.1}s", d.as_secs_f64()))
+                        .unwrap_or_default();
+                    format!("done ({st} steps{dur})")
+                };
+                lines.push(pad_surface_line(
+                    vec![
+                        Span::styled("▎ ", bar),
+                        Span::styled(
+                            "explore ",
+                            Style::default()
+                                .fg(accent)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(meta, Style::default().fg(theme::FG_MUTED).bg(bg)),
+                    ],
+                    width,
+                    bg,
+                ));
+                lines.extend(wrap_plain_text(
+                    mission,
+                    width,
+                    "▎ ",
+                    bar,
+                    Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                ));
+                if live_status.is_none() && !preview.trim().is_empty() {
+                    lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                    lines.extend(wrap_plain_text(
+                        preview,
+                        width,
+                        "▎ ",
+                        bar,
+                        Style::default().fg(theme::FG_MUTED).bg(bg),
+                    ));
+                }
+                lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                lines
             }),
             TranscriptBlock::Notice {
                 kind,
@@ -802,6 +969,7 @@ pub struct AppState {
     last_click: Option<(Instant, TranscriptPos)>,
     pub reasoning_expanded_default: bool,
     pub tool_output_expanded_default: bool,
+    pub max_context_tokens: Option<u64>,
     pub telemetry: Option<TurnTelemetry>,
     pub toast: Option<(String, Instant)>,
     pub dirty: bool,
@@ -853,6 +1021,7 @@ impl AppState {
             last_click: None,
             reasoning_expanded_default,
             tool_output_expanded_default: true,
+            max_context_tokens: None,
             telemetry: None,
             toast: None,
             dirty: true,
@@ -1419,7 +1588,7 @@ impl AppState {
                     self.composer.clear();
                     self.push_notice(
                         NoticeKind::Info,
-                        "Commands: /help, /skills, /<skill-id> [prompt], /clear, /copy, /quit\n\
+                        "Commands: /help, /skills, /<skill-id> [prompt], /compact, /clear, /copy, /quit\n\
                          Selection: Click+drag or double-click text in transcript to select & auto-copy\n\
                          Keys: Enter=send | Shift+Enter / Alt+Enter / Ctrl+J=newline | \
                          Esc / Ctrl+C=cancel turn (Ctrl+C idle=quit) | Ctrl+T=toggle thinking | \
@@ -1428,6 +1597,16 @@ impl AppState {
                     );
                     self.scroll_to_bottom();
                     return AppAction::None;
+                }
+                "/compact" => {
+                    if self.is_busy() {
+                        self.set_toast("Cancel active turn first (Esc) before /compact");
+                        return AppAction::None;
+                    }
+                    self.composer.clear();
+                    self.status = AgentUiStatus::Compacting;
+                    self.dirty = true;
+                    return AppAction::Compact;
                 }
                 "/skills" => {
                     self.composer.clear();
@@ -1671,6 +1850,98 @@ impl AppState {
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
+            }
+            AgentEvent::ToolActivity {
+                tool_name,
+                summary,
+                diff_preview,
+                is_error,
+                ..
+            } => {
+                self.finalize_active_streaming_blocks();
+                self.blocks.push(TranscriptBlock::ToolActivity {
+                    tool_name,
+                    summary,
+                    diff_preview,
+                    is_error,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            AgentEvent::ExploreStarted { call_id, mission } => {
+                self.finalize_active_streaming_blocks();
+                self.status = AgentUiStatus::Exploring(mission.clone());
+                self.blocks.push(TranscriptBlock::ExploreCard {
+                    call_id,
+                    mission,
+                    live_status: Some("starting…".into()),
+                    steps: None,
+                    duration: None,
+                    is_error: false,
+                    preview: String::new(),
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            AgentEvent::ExploreProgress { call_id, status } => {
+                if let Some(TranscriptBlock::ExploreCard {
+                    live_status,
+                    version,
+                    ..
+                }) = self.blocks.iter_mut().rev().find(
+                    |b| matches!(b, TranscriptBlock::ExploreCard { call_id: id, .. } if id == &call_id),
+                ) {
+                    *live_status = Some(status);
+                    *version += 1;
+                }
+            }
+            AgentEvent::ExploreFinished {
+                call_id,
+                steps,
+                duration,
+                is_error,
+                preview,
+            } => {
+                self.status = AgentUiStatus::Thinking;
+                if let Some(TranscriptBlock::ExploreCard {
+                    live_status,
+                    steps: st,
+                    duration: dur,
+                    is_error: err,
+                    preview: prev,
+                    version,
+                    ..
+                }) = self.blocks.iter_mut().rev().find(
+                    |b| matches!(b, TranscriptBlock::ExploreCard { call_id: id, .. } if id == &call_id),
+                ) {
+                    *live_status = None;
+                    *st = Some(steps);
+                    *dur = Some(duration);
+                    *err = is_error;
+                    *prev = preview;
+                    *version += 1;
+                }
+            }
+            AgentEvent::ContextCompacted {
+                before_messages,
+                summary_chars,
+                automatic,
+            } => {
+                let kind_label = if automatic {
+                    "Auto-compacted"
+                } else {
+                    "Compacted"
+                };
+                self.push_notice(
+                    NoticeKind::Info,
+                    format!(
+                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
+                    ),
+                );
+            }
+            AgentEvent::LoopGuardWarning(msg) => {
+                self.finalize_active_streaming_blocks();
+                self.push_notice(NoticeKind::Warning, msg);
             }
             AgentEvent::TurnUsage {
                 prompt_tokens,

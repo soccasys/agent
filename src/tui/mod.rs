@@ -22,12 +22,14 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentEvent, AgentOptions, UiCommand};
+use crate::agent::{Agent, AgentEvent, AgentOptions, AgentToolbox, UiCommand};
+use crate::fs_tools::WorkspaceFsTools;
 use crate::llm::LlmClient;
 use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
 use crate::skills::SkillRegistry;
 use crate::tui::app::{AppAction, AppState};
+use crate::webfetch::WebFetcher;
 
 /// Encode text as a standard OSC 52 terminal clipboard escape sequence.
 pub fn encode_osc52(text: &str) -> String {
@@ -161,26 +163,32 @@ impl QuestionPrompter for TuiQuestionPrompter {
     }
 }
 
-pub async fn run_tui(
-    llm: Arc<dyn LlmClient>,
-    tools: Arc<dyn ToolExecutor>,
-    skills: Arc<SkillRegistry>,
-    agent_opts: AgentOptions,
-    base_url: String,
-    workspace_display: String,
-    reasoning_expanded: bool,
-) -> anyhow::Result<()> {
+pub struct TuiLaunchConfig {
+    pub llm: Arc<dyn LlmClient>,
+    pub bash: Arc<dyn ToolExecutor>,
+    pub ro_bash: Arc<dyn ToolExecutor>,
+    pub fs_tools: Arc<WorkspaceFsTools>,
+    pub webfetch: Option<Arc<dyn WebFetcher>>,
+    pub skills: Arc<SkillRegistry>,
+    pub agent_opts: AgentOptions,
+    pub base_url: String,
+    pub workspace_display: String,
+    pub reasoning_expanded: bool,
+}
+
+pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
     install_panic_hook();
     let mut guard = TerminalGuard::enter()?;
 
     let mut state = AppState::with_skills(
-        agent_opts.model.clone(),
-        base_url,
-        agent_opts.allow_network,
-        workspace_display,
-        reasoning_expanded,
-        Arc::clone(&skills),
+        launch.agent_opts.model.clone(),
+        launch.base_url,
+        launch.agent_opts.allow_network,
+        launch.workspace_display,
+        launch.reasoning_expanded,
+        Arc::clone(&launch.skills),
     );
+    state.max_context_tokens = launch.agent_opts.max_context_tokens;
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
@@ -192,13 +200,30 @@ pub async fn run_tui(
     let worker_cancel_slot = Arc::clone(&cancel_slot);
 
     let agent_handle = tokio::spawn(async move {
-        let mut agent = Agent::with_interactive_skills(llm, tools, prompter, skills, agent_opts);
+        let mut agent = Agent::with_toolbox(
+            launch.llm,
+            AgentToolbox {
+                bash: launch.bash,
+                ro_bash: Some(launch.ro_bash),
+                fs_tools: Some(launch.fs_tools),
+                webfetch: launch.webfetch,
+                prompter: Some(prompter),
+                skills: launch.skills,
+            },
+            launch.agent_opts,
+        );
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 UiCommand::SubmitPrompt(prompt) => {
                     let token = CancellationToken::new();
                     *worker_cancel_slot.lock().unwrap() = Some(token.clone());
                     agent.run_turn(prompt, token, &ev_tx).await;
+                    *worker_cancel_slot.lock().unwrap() = None;
+                }
+                UiCommand::Compact => {
+                    let token = CancellationToken::new();
+                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                    agent.compact_now(token, &ev_tx).await;
                     *worker_cancel_slot.lock().unwrap() = None;
                 }
                 UiCommand::ClearHistory => {
@@ -270,6 +295,9 @@ pub async fn run_tui(
                                 if let Some(resp_tx) = pending_question_responder.take() {
                                     let _ = resp_tx.send(resp);
                                 }
+                            }
+                            AppAction::Compact => {
+                                let _ = cmd_tx.send(UiCommand::Compact).await;
                             }
                             AppAction::CancelTurn => {
                                 if let Some(resp_tx) = pending_question_responder.take() {

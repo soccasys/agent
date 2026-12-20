@@ -348,6 +348,33 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 ),
             ]
         }
+        AgentUiStatus::Exploring(mission) => {
+            let short = truncate_display(mission, 36);
+            vec![
+                Span::styled(
+                    format!("Exploring: {short}"),
+                    Style::default()
+                        .fg(theme::ACCENT_BLUE)
+                        .bg(theme::BG_SURFACE),
+                ),
+                Span::styled(
+                    " · Esc to cancel",
+                    Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+                ),
+            ]
+        }
+        AgentUiStatus::Compacting => vec![
+            Span::styled(
+                "Compacting context…",
+                Style::default()
+                    .fg(theme::ACCENT_YELLOW)
+                    .bg(theme::BG_SURFACE),
+            ),
+            Span::styled(
+                " · Esc to cancel",
+                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+            ),
+        ],
         AgentUiStatus::AwaitingQuestion => vec![
             Span::styled(
                 "Awaiting answer…",
@@ -672,12 +699,20 @@ fn draw_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ));
     } else if let Some(tel) = &state.telemetry {
         let total = tel.prompt_tokens + tel.completion_tokens;
+        let ctx_pct = state
+            .max_context_tokens
+            .filter(|&m| m > 0)
+            .map(|max_ctx| {
+                let pct = ((tel.prompt_tokens as f64 / max_ctx as f64) * 100.0).round() as u64;
+                format!(" ({pct}%)")
+            })
+            .unwrap_or_default();
         let tps = tel
             .tokens_per_sec
             .map(|v| format!(" · {v:.1} tok/s"))
             .unwrap_or_default();
         right_spans.push(Span::styled(
-            format!("{} tok{tps}", format_compact_tokens(total)),
+            format!("{} tok{ctx_pct}{tps}", format_compact_tokens(total)),
             Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
         ));
         right_spans.push(Span::styled(

@@ -5,8 +5,13 @@ use clap::Parser;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::webfetch::{
+    DEFAULT_WEBFETCH_MAX_BYTES, DEFAULT_WEBFETCH_TIMEOUT_SECS, WebFetchSettings,
+};
+
 pub const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1";
 pub const DEFAULT_MAX_TURNS: usize = 20;
+pub const DEFAULT_COMPACT_THRESHOLD_RATIO: f64 = 0.75;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_MAX_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_LINES: usize = 1000;
@@ -87,6 +92,22 @@ pub struct CliArgs {
     #[arg(long)]
     pub max_turns: Option<usize>,
 
+    /// Explicit context token budget for automatic compaction (defaults to server max_model_len)
+    #[arg(long)]
+    pub max_context_tokens: Option<u64>,
+
+    /// Optional maximum turns for a read-only `explore` subagent call (unlimited when omitted)
+    #[arg(long)]
+    pub subagent_max_turns: Option<usize>,
+
+    /// Optional HTTP/HTTPS proxy URL for `webfetch` (e.g. http://127.0.0.1:8080)
+    #[arg(long)]
+    pub webfetch_proxy: Option<String>,
+
+    /// Allowed domains for `webfetch` (repeatable, e.g. docs.rs or *.rust-lang.org)
+    #[arg(long = "webfetch-allow-domain")]
+    pub webfetch_allowed_domains: Vec<String>,
+
     /// Allow host network access inside the bash sandbox (offline by default)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub allow_network: Option<bool>,
@@ -122,9 +143,23 @@ struct FileConfig {
     #[serde(default)]
     sandbox: FileSandboxConfig,
     #[serde(default)]
+    webfetch: FileWebFetchConfig,
+    #[serde(default)]
     skills: FileSkillsConfig,
     #[serde(default)]
     ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileWebFetchConfig {
+    enabled: Option<bool>,
+    proxy: Option<String>,
+    #[serde(default)]
+    allowed_domains: Vec<String>,
+    allow_private_ips: Option<bool>,
+    timeout_secs: Option<u64>,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -149,6 +184,9 @@ struct FileLlmConfig {
 #[serde(deny_unknown_fields)]
 struct FileAgentConfig {
     max_turns: Option<usize>,
+    max_context_tokens: Option<u64>,
+    compact_threshold_ratio: Option<f64>,
+    subagent_max_turns: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -179,6 +217,7 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub agent: AgentConfig,
     pub sandbox: SandboxSettings,
+    pub webfetch: WebFetchSettings,
     pub skills: SkillsConfig,
     pub ui: UiConfig,
     pub workspace: PathBuf,
@@ -203,6 +242,9 @@ pub struct LlmConfig {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub max_turns: usize,
+    pub max_context_tokens: Option<u64>,
+    pub compact_threshold_ratio: f64,
+    pub subagent_max_turns: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +381,52 @@ impl AppConfig {
             ));
         }
 
+        let max_context_tokens = cli.max_context_tokens.or(file.agent.max_context_tokens);
+        if let Some(0) = max_context_tokens {
+            return Err(ConfigError::Validation(
+                "agent.max_context_tokens must be greater than 0".to_string(),
+            ));
+        }
+        let compact_threshold_ratio = file
+            .agent
+            .compact_threshold_ratio
+            .unwrap_or(DEFAULT_COMPACT_THRESHOLD_RATIO);
+        if !(0.2..=0.95).contains(&compact_threshold_ratio) {
+            return Err(ConfigError::Validation(format!(
+                "agent.compact_threshold_ratio must be in [0.2, 0.95], got {compact_threshold_ratio}"
+            )));
+        }
+        let subagent_max_turns = cli.subagent_max_turns.or(file.agent.subagent_max_turns);
+        if let Some(0) = subagent_max_turns {
+            return Err(ConfigError::Validation(
+                "agent.subagent_max_turns must be at least 1 when set".to_string(),
+            ));
+        }
+
+        let webfetch_enabled = file.webfetch.enabled.unwrap_or(true);
+        let webfetch_proxy = cli
+            .webfetch_proxy
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| non_empty_env(env, "AGENT_WEBFETCH_PROXY"))
+            .or_else(|| non_empty_opt(&file.webfetch.proxy));
+        let mut webfetch_allowed_domains = file.webfetch.allowed_domains.clone();
+        webfetch_allowed_domains.extend(cli.webfetch_allowed_domains.iter().cloned());
+        let webfetch_allow_private_ips = file.webfetch.allow_private_ips.unwrap_or(false);
+        let webfetch_timeout_secs = file
+            .webfetch
+            .timeout_secs
+            .unwrap_or(DEFAULT_WEBFETCH_TIMEOUT_SECS);
+        let webfetch_max_bytes = file
+            .webfetch
+            .max_bytes
+            .unwrap_or(DEFAULT_WEBFETCH_MAX_BYTES);
+        if webfetch_timeout_secs == 0 || webfetch_max_bytes < MIN_OUTPUT_BYTES {
+            return Err(ConfigError::Validation(
+                "webfetch timeout must be >= 1s and max_bytes >= 1024".to_string(),
+            ));
+        }
+
         let env_allow_network = parse_env_bool(env, "AGENT_ALLOW_NETWORK")?;
         let allow_network = cli
             .allow_network
@@ -469,7 +557,12 @@ impl AppConfig {
                 temperature,
                 max_tokens,
             },
-            agent: AgentConfig { max_turns },
+            agent: AgentConfig {
+                max_turns,
+                max_context_tokens,
+                compact_threshold_ratio,
+                subagent_max_turns,
+            },
             sandbox: SandboxSettings {
                 allow_network,
                 default_timeout: Duration::from_secs(default_timeout_secs),
@@ -481,6 +574,14 @@ impl AppConfig {
                 ro_bind_targets: Vec::new(),
                 extra_paths,
                 extra_envs,
+            },
+            webfetch: WebFetchSettings {
+                enabled: webfetch_enabled,
+                proxy: webfetch_proxy,
+                allowed_domains: webfetch_allowed_domains,
+                allow_private_ips: webfetch_allow_private_ips,
+                timeout: Duration::from_secs(webfetch_timeout_secs),
+                max_bytes: webfetch_max_bytes,
             },
             skills: SkillsConfig {
                 user_dir: user_skills_dir,
@@ -501,11 +602,15 @@ pub fn default_system_prompt(allow_network: bool) -> String {
     format!(
         "You are a concise, accurate technical assistant running in a Linux terminal.\n\
          You have access to the following tools:\n\
-         - `bash`: executes non-interactive `/bin/bash` commands inside a fresh, isolated Linux container per call.\n\
+         - `read_file`, `edit_file`, `write_file`: fast, workspace-confined file reading (1-based line numbers) and exact-match editing. Prefer these over `bash` for reading and editing source files.\n\
+         - `glob`, `grep`: fast `.gitignore`-aware file discovery and regex/literal content search across the workspace.\n\
+         - `bash`: executes non-interactive `/bin/bash` commands inside a fresh, isolated Linux container per call (builds, tests, git, UNIX tools).\n\
            - The active project directory is mounted read-write at `/work` (your initial working directory).\n\
            - `/tmp` is writable and ephemeral per command; all other filesystem paths are read-only or hidden.\n\
            - {net_note}\n\
            - Never run interactive editors or TUI programs (vim, nano, less, top).\n\
+         - `webfetch`: read-only HTTP/HTTPS fetch returning clean Markdown/text for external documentation (when enabled).\n\
+         - `explore`: spawns a read-only subagent with its own context window to research broad multi-file questions and return a concise summary without bloating your main conversation.\n\
          - `question`: presents structured single-select or multi-select clarifying questions to the user in the TUI \
            (a free-form 'Type your own answer' option is added automatically). Use it when requirements or preferences are ambiguous instead of guessing.\n\
          - Format your final responses in clean Markdown."

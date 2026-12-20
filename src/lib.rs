@@ -1,5 +1,8 @@
 pub mod agent;
+pub mod compaction;
 pub mod config;
+pub mod explore;
+pub mod fs_tools;
 pub mod llm;
 pub mod markdown;
 pub mod question;
@@ -7,3 +10,4 @@ pub mod sandbox;
 pub mod skills;
 pub mod theme;
 pub mod tui;
+pub mod webfetch;
