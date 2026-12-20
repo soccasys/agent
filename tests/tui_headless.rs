@@ -3,10 +3,10 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
 
 use agent::agent::AgentEvent;
 use agent::sandbox::ToolRunStatus;
+use agent::theme;
 use agent::tui::app::{AppAction, AppState};
 use agent::tui::render;
 
@@ -198,30 +198,32 @@ fn mouse_drag_selection_highlights_and_copies_console_text() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
 
-    // Rendered transcript lines:
-    // row 0: "◆ Assistant"
-    // row 1: "Alpha beta gamma"
-    // row 2: ""
-    // row 3: "Second line delta"
+    // Transcript starts at `transcript_rect` (x = 2, y = 1):
+    // line 0 (screen y = 1): "Alpha beta gamma"
+    // line 1 (screen y = 2): ""
+    // line 2 (screen y = 3): "Second line delta"
+    let ox = state.transcript_rect.x;
+    let oy = state.transcript_rect.y;
 
-    // 1. Forward single-line drag over "beta" (cols 6..=9 on row 1)
+    // 1. Forward single-line drag over "beta" (cols 6..=9 on line 0)
     assert_eq!(
-        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 6, 1)),
+        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), ox + 6, oy)),
         AppAction::None
     );
     assert_eq!(
-        state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 1)),
+        state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), ox + 9, oy)),
         AppAction::None
     );
-    let copied = state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 9, 1));
+    let copied =
+        state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), ox + 9, oy));
     assert_eq!(copied, AppAction::CopyClipboard("beta".into()));
 
     // Verify visual selection highlight is drawn onto the ratatui buffer cells
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
     let buf = terminal.backend().buffer();
-    assert_eq!(buf[(6, 1)].bg, Color::Rgb(58, 95, 160));
-    assert_eq!(buf[(9, 1)].bg, Color::Rgb(58, 95, 160));
-    assert_ne!(buf[(5, 1)].bg, Color::Rgb(58, 95, 160));
+    assert_eq!(buf[(ox + 6, oy)].bg, theme::BG_SELECTION);
+    assert_eq!(buf[(ox + 9, oy)].bg, theme::BG_SELECTION);
+    assert_ne!(buf[(ox + 5, oy)].bg, theme::BG_SELECTION);
 
     // Ctrl+Y copies active selection
     assert_eq!(
@@ -233,15 +235,32 @@ fn mouse_drag_selection_highlights_and_copies_console_text() {
     state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
     assert!(state.selection.is_none());
 
-    // 2. Reverse multi-line drag from "Second" (col 5, row 3) up to "gamma" (col 11, row 1)
-    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
-    state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 11, 1));
-    let multi = state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 11, 1));
+    // 2. Reverse multi-line drag from "Second" (col 5, line 2) up to "gamma" (col 11, line 0)
+    state.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        ox + 5,
+        oy + 2,
+    ));
+    state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), ox + 11, oy));
+    let multi =
+        state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), ox + 11, oy));
     assert_eq!(multi, AppAction::CopyClipboard("gamma\n\nSecond".into()));
 
-    // 3. Double-click on "delta" (col 14, row 3) selects and copies the full word
-    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 14, 3));
-    state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 14, 3));
-    let dbl = state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 14, 3));
+    // 3. Double-click on "delta" (col 14, line 2) selects and copies the full word
+    state.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        ox + 14,
+        oy + 2,
+    ));
+    state.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        ox + 14,
+        oy + 2,
+    ));
+    let dbl = state.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        ox + 14,
+        oy + 2,
+    ));
     assert_eq!(dbl, AppAction::CopyClipboard("delta".into()));
 }

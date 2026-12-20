@@ -2,13 +2,14 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use crate::agent::AgentEvent;
-use crate::markdown::{BlockRenderCache, render_markdown, wrap_plain_text};
+use crate::markdown::{BlockRenderCache, pad_surface_line, render_markdown, wrap_plain_text};
 use crate::sandbox::ToolRunStatus;
+use crate::theme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentUiStatus {
@@ -62,6 +63,7 @@ pub enum TranscriptBlock {
     AssistantMarkdown {
         text: String,
         streaming: bool,
+        footer: Option<String>,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -94,18 +96,25 @@ impl TranscriptBlock {
                 version,
                 cache,
             } => cache.get_or_render(w, false, *version, |width, _| {
-                let mut lines = vec![Line::from(Span::styled(
-                    "▶ You",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ))];
+                let width = width as usize;
+                let bg = theme::BG_SURFACE;
+                let bar = Style::default().fg(theme::ACCENT_BLUE).bg(bg);
+                let mut lines = vec![pad_surface_line(
+                    vec![Span::styled("┃", bar)],
+                    width,
+                    bg,
+                )];
                 lines.extend(wrap_plain_text(
                     text,
-                    width as usize,
-                    "  ",
-                    Style::default(),
-                    Style::default().fg(Color::White),
+                    width,
+                    "┃ ",
+                    bar,
+                    Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                ));
+                lines.push(pad_surface_line(
+                    vec![Span::styled("┃", bar)],
+                    width,
+                    bg,
                 ));
                 lines
             }),
@@ -124,12 +133,11 @@ impl TranscriptBlock {
                     let arrow = if is_collapsed { "▸" } else { "▾" };
                     let state_label = if *active { "Thinking…" } else { "Thought" };
                     let header = format!(
-                        "{arrow} {state_label} ({:.1}s, {line_count} lines) [Ctrl+T to {}]",
+                        "{arrow} {state_label} · {:.1}s · {line_count} lines  (Ctrl+T)",
                         dur.as_secs_f64(),
-                        if is_collapsed { "expand" } else { "collapse" }
                     );
                     let header_style = Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(theme::FG_DIM)
                         .add_modifier(Modifier::ITALIC);
                     let mut lines = vec![Line::from(Span::styled(header, header_style))];
                     if !is_collapsed && !text.is_empty() {
@@ -137,10 +145,10 @@ impl TranscriptBlock {
                             text,
                             width as usize,
                             "▎ ",
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(theme::FG_DIM),
                             Style::default()
-                                .fg(Color::Gray)
-                                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+                                .fg(theme::FG_MUTED)
+                                .add_modifier(Modifier::ITALIC),
                         ));
                     }
                     lines
@@ -149,22 +157,24 @@ impl TranscriptBlock {
             TranscriptBlock::AssistantMarkdown {
                 text,
                 streaming,
+                footer,
                 version,
                 cache,
             } => cache.get_or_render(w, *streaming, *version, |width, is_streaming| {
-                let mut lines = vec![Line::from(Span::styled(
-                    "◆ Assistant",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ))];
-                if text.is_empty() && is_streaming {
-                    lines.push(Line::from(Span::styled(
-                        "  …",
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                let mut lines = if text.is_empty() && is_streaming {
+                    vec![Line::from(Span::styled(
+                        "…",
+                        Style::default().fg(theme::FG_DIM),
+                    ))]
                 } else {
-                    lines.extend(render_markdown(text, width, is_streaming));
+                    render_markdown(text, width, is_streaming)
+                };
+                if !is_streaming && let Some(meta) = footer.as_deref() {
+                    lines.push(Line::default());
+                    lines.push(Line::from(vec![
+                        Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE)),
+                        Span::styled(format!(" · {meta}"), Style::default().fg(theme::FG_MUTED)),
+                    ]));
                 }
                 lines
             }),
@@ -180,71 +190,116 @@ impl TranscriptBlock {
                 cache,
                 ..
             } => cache.get_or_render(w, *collapsed, *version, |width, is_collapsed| {
-                let (badge, badge_color) = match status {
-                    None => ("RUNNING".to_string(), Color::Yellow),
-                    Some(ToolRunStatus::Success) => ("OK".to_string(), Color::Green),
-                    Some(ToolRunStatus::ExitCode(c)) => (format!("EXIT {c}"), Color::Red),
-                    Some(ToolRunStatus::TimedOut) => ("TIMEOUT".to_string(), Color::Red),
-                    Some(ToolRunStatus::OutputLimitExceeded) => {
-                        ("OUTPUT CAP".to_string(), Color::Red)
-                    }
-                    Some(ToolRunStatus::Cancelled) => ("CANCELLED".to_string(), Color::Yellow),
-                };
-                let dur_str = duration
-                    .map(|d| format!(" {:.2}s", d.as_secs_f64()))
-                    .unwrap_or_default();
-                let trunc_str = if *truncated { " (truncated)" } else { "" };
+                let width = width as usize;
+                let bg = theme::BG_SURFACE;
                 let _ = exit_code;
-                let arrow = if is_collapsed { "▸" } else { "▾" };
+                let (status_label, accent_color) = match status {
+                    None => ("running…".to_string(), theme::ACCENT_YELLOW),
+                    Some(ToolRunStatus::Success) => (String::new(), theme::FG_DIM),
+                    Some(ToolRunStatus::ExitCode(c)) => (format!("exit {c}"), theme::ACCENT_RED),
+                    Some(ToolRunStatus::TimedOut) => ("timeout".to_string(), theme::ACCENT_RED),
+                    Some(ToolRunStatus::OutputLimitExceeded) => {
+                        ("output cap".to_string(), theme::ACCENT_YELLOW)
+                    }
+                    Some(ToolRunStatus::Cancelled) => {
+                        ("cancelled".to_string(), theme::ACCENT_YELLOW)
+                    }
+                };
 
-                let mut lines = vec![Line::from(vec![
-                    Span::styled(
-                        format!("{arrow} bash "),
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("[{badge}]"),
-                        Style::default()
-                            .fg(badge_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{dur_str}{trunc_str}  [Ctrl+O to toggle output]"),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])];
+                let bar = Style::default().fg(accent_color).bg(bg);
+                let mut lines = vec![pad_surface_line(
+                    vec![Span::styled("▎", bar)],
+                    width,
+                    bg,
+                )];
 
-                lines.extend(wrap_plain_text(
+                // Command row inside subtle dark card (matches `$ cmd` panel aesthetic)
+                let mut cmd_suffix = String::new();
+                if !status_label.is_empty() {
+                    cmd_suffix.push_str(&format!("  [{status_label}]"));
+                }
+                if let Some(d) = duration {
+                    cmd_suffix.push_str(&format!("  ({:.2}s)", d.as_secs_f64()));
+                }
+                if *truncated {
+                    cmd_suffix.push_str("  (truncated)");
+                }
+                if is_collapsed && !output.is_empty() {
+                    cmd_suffix.push_str(&format!("  [{} lines · Ctrl+O]", output.lines().count()));
+                }
+
+                let cmd_wrapped = wrap_plain_text(
                     command,
-                    width as usize,
-                    "  $ ",
-                    Style::default().fg(Color::Magenta),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                    width,
+                    "▎ $ ",
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                    Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                );
+                lines.extend(cmd_wrapped);
 
-                if !is_collapsed && !output.is_empty() {
-                    let preview_lines: Vec<&str> = output.lines().take(24).collect();
-                    let preview_text = if output.lines().count() > 24 {
-                        format!(
-                            "{}\n… ({} total lines)",
-                            preview_lines.join("\n"),
-                            output.lines().count()
-                        )
-                    } else {
-                        preview_lines.join("\n")
-                    };
-                    lines.extend(wrap_plain_text(
-                        &preview_text,
-                        width as usize,
-                        "  │ ",
-                        Style::default().fg(Color::DarkGray),
-                        Style::default().fg(Color::Gray),
+                if !cmd_suffix.is_empty() {
+                    lines.push(pad_surface_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled(
+                                cmd_suffix.trim_start().to_string(),
+                                Style::default().fg(if status_label.is_empty() {
+                                    theme::FG_DIM
+                                } else {
+                                    accent_color
+                                }).bg(bg),
+                            ),
+                        ],
+                        width,
+                        bg,
                     ));
                 }
+
+                if !is_collapsed && !output.is_empty() {
+                    lines.push(pad_surface_line(
+                        vec![Span::styled("▎", bar)],
+                        width,
+                        bg,
+                    ));
+                    let all_lines: Vec<&str> = output.lines().collect();
+                    const MAX_PREVIEW_LINES: usize = 16;
+                    if all_lines.len() > MAX_PREVIEW_LINES {
+                        let hidden = all_lines.len() - MAX_PREVIEW_LINES;
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(
+                                    format!("({hidden} earlier lines)"),
+                                    Style::default().fg(theme::FG_DIM).bg(bg),
+                                ),
+                            ],
+                            width,
+                            bg,
+                        ));
+                        let tail = all_lines[all_lines.len() - MAX_PREVIEW_LINES..].join("\n");
+                        lines.extend(wrap_plain_text(
+                            &tail,
+                            width,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                    } else {
+                        lines.extend(wrap_plain_text(
+                            output,
+                            width,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                    }
+                }
+
+                lines.push(pad_surface_line(
+                    vec![Span::styled("▎", bar)],
+                    width,
+                    bg,
+                ));
                 lines
             }),
             TranscriptBlock::Notice {
@@ -253,16 +308,21 @@ impl TranscriptBlock {
                 version,
                 cache,
             } => cache.get_or_render(w, false, *version, |width, _| {
-                let (prefix, color) = match kind {
-                    NoticeKind::Info => ("ℹ ", Color::Blue),
-                    NoticeKind::Warning => ("⚠ ", Color::Yellow),
-                    NoticeKind::Error => ("✖ ", Color::Red),
+                let color = match kind {
+                    NoticeKind::Info => theme::FG_MUTED,
+                    NoticeKind::Warning => theme::ACCENT_YELLOW,
+                    NoticeKind::Error => theme::ACCENT_RED,
+                };
+                let prefix = match kind {
+                    NoticeKind::Info => "",
+                    NoticeKind::Warning => "⚠ ",
+                    NoticeKind::Error => "✖ ",
                 };
                 wrap_plain_text(
                     text,
                     width as usize,
                     prefix,
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    Style::default().fg(color),
                     Style::default().fg(color),
                 )
             }),
@@ -1090,6 +1150,7 @@ impl AppState {
                         self.blocks.push(TranscriptBlock::AssistantMarkdown {
                             text: chunk,
                             streaming: true,
+                            footer: None,
                             version: 1,
                             cache: BlockRenderCache::default(),
                         });
@@ -1159,6 +1220,21 @@ impl AppState {
                 elapsed,
                 tokens_per_sec,
             } => {
+                let tps = tokens_per_sec
+                    .map(|v| format!(" · {v:.1} tok/s"))
+                    .unwrap_or_default();
+                let meta = format!("{} · {:.1}s{tps}", self.model, elapsed.as_secs_f64());
+                if let Some(TranscriptBlock::AssistantMarkdown {
+                    footer, version, ..
+                }) = self
+                    .blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|b| matches!(b, TranscriptBlock::AssistantMarkdown { .. }))
+                {
+                    *footer = Some(meta);
+                    *version += 1;
+                }
                 self.telemetry = Some(TurnTelemetry {
                     prompt_tokens,
                     completion_tokens,

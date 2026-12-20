@@ -9,6 +9,8 @@ use syntect::highlighting::{Style as SyntectStyle, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::theme;
+
 struct HighlightAssets {
     syntax_set: SyntaxSet,
     theme: Theme,
@@ -122,6 +124,18 @@ pub fn render_markdown(input: &str, width: u16, streaming: bool) -> Vec<Line<'st
     renderer.finish()
 }
 
+/// Pad a styled `Line` to `width` columns using `bg` so elevated card surfaces stay rectangular.
+pub fn pad_surface_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line<'static> {
+    let used: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
+    }
+    Line::from(spans)
+}
+
 /// Wrap plain text into styled `Line`s with an optional left prefix on every wrapped visual line.
 pub fn wrap_plain_text(
     text: &str,
@@ -147,7 +161,11 @@ pub fn wrap_plain_text(
                 spans.push(Span::styled(prefix.to_string(), prefix_style));
             }
             spans.push(Span::styled(chunk, text_style));
-            out.push(Line::from(spans));
+            if let Some(bg) = text_style.bg {
+                out.push(pad_surface_line(spans, width, bg));
+            } else {
+                out.push(Line::from(spans));
+            }
         }
     }
     out
@@ -212,7 +230,7 @@ impl MarkdownRenderer {
         Self {
             width,
             lines: Vec::new(),
-            style_stack: vec![Style::default()],
+            style_stack: vec![Style::default().fg(theme::FG_PRIMARY)],
             inline_spans: Vec::new(),
             blockquote_depth: 0,
             list_stack: Vec::new(),
@@ -227,7 +245,10 @@ impl MarkdownRenderer {
     }
 
     fn current_style(&self) -> Style {
-        self.style_stack.last().copied().unwrap_or_default()
+        self.style_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| Style::default().fg(theme::FG_PRIMARY))
     }
 
     fn push_style(&mut self, patch: Style) {
@@ -306,12 +327,10 @@ impl MarkdownRenderer {
                 }
             }
             Event::Code(code) => {
-                let style = self
-                    .current_style()
-                    .fg(Color::Yellow)
-                    .bg(Color::Rgb(40, 44, 52));
+                // Clean, borderless mint-green inline code with zero padding bloat.
+                let style = self.current_style().fg(theme::ACCENT_CODE);
                 self.inline_spans
-                    .push(Span::styled(format!(" {code} "), style));
+                    .push(Span::styled(code.into_string(), style));
             }
             Event::SoftBreak => {
                 if self.in_code_block {
@@ -331,22 +350,28 @@ impl MarkdownRenderer {
             Event::Rule => {
                 self.flush_inline(false);
                 self.ensure_blank_line();
-                let rule = "─".repeat(self.width.min(80));
-                self.lines
-                    .push(Line::from(Span::styled(rule, Style::default().fg(Color::DarkGray))));
+                let rule = "─".repeat(self.width.min(72));
+                self.lines.push(Line::from(Span::styled(
+                    rule,
+                    Style::default().fg(theme::FG_DIM),
+                )));
                 self.lines.push(Line::default());
             }
             Event::TaskListMarker(checked) => {
-                let marker = if checked { "[x] " } else { "[ ] " };
+                let (marker, color) = if checked {
+                    ("[x] ", theme::ACCENT_GREEN)
+                } else {
+                    ("[ ] ", theme::FG_MUTED)
+                };
                 self.inline_spans.push(Span::styled(
                     marker.to_string(),
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ));
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 self.inline_spans.push(Span::styled(
                     html.into_string(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme::FG_MUTED),
                 ));
             }
             _ => {}
@@ -361,17 +386,11 @@ impl MarkdownRenderer {
                 self.ensure_blank_line();
                 self.in_heading = Some(level);
                 let style = match level {
-                    HeadingLevel::H1 => Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                    HeadingLevel::H2 => Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                    HeadingLevel::H3 => Style::default()
-                        .fg(Color::Blue)
+                    HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3 => Style::default()
+                        .fg(theme::ACCENT_HEADING)
                         .add_modifier(Modifier::BOLD),
                     _ => Style::default()
-                        .fg(Color::White)
+                        .fg(theme::FG_BRIGHT)
                         .add_modifier(Modifier::BOLD),
                 };
                 self.push_style(style);
@@ -379,7 +398,11 @@ impl MarkdownRenderer {
             Tag::BlockQuote(_) => {
                 self.flush_inline(false);
                 self.blockquote_depth += 1;
-                self.push_style(Style::default().fg(Color::Gray).add_modifier(Modifier::ITALIC));
+                self.push_style(
+                    Style::default()
+                        .fg(theme::FG_MUTED)
+                        .add_modifier(Modifier::ITALIC),
+                );
             }
             Tag::CodeBlock(kind) => {
                 self.flush_inline(false);
@@ -408,25 +431,37 @@ impl MarkdownRenderer {
                         top.next_index += 1;
                         m
                     } else {
-                        "• ".to_string()
+                        "- ".to_string()
                     };
                     self.pending_list_marker = Some(marker);
                 }
             }
             Tag::Emphasis => {
-                self.push_style(Style::default().add_modifier(Modifier::ITALIC));
+                self.push_style(
+                    Style::default()
+                        .fg(theme::ACCENT_ITALIC)
+                        .add_modifier(Modifier::ITALIC),
+                );
             }
             Tag::Strong => {
-                self.push_style(Style::default().add_modifier(Modifier::BOLD));
+                self.push_style(
+                    Style::default()
+                        .fg(theme::ACCENT_BOLD)
+                        .add_modifier(Modifier::BOLD),
+                );
             }
             Tag::Strikethrough => {
-                self.push_style(Style::default().add_modifier(Modifier::CROSSED_OUT));
+                self.push_style(
+                    Style::default()
+                        .fg(theme::FG_MUTED)
+                        .add_modifier(Modifier::CROSSED_OUT),
+                );
             }
             Tag::Link { dest_url, .. } => {
                 self.link_url = Some(dest_url.into_string());
                 self.push_style(
                     Style::default()
-                        .fg(Color::LightBlue)
+                        .fg(theme::ACCENT_LINK)
                         .add_modifier(Modifier::UNDERLINED),
                 );
             }
@@ -484,7 +519,7 @@ impl MarkdownRenderer {
                 {
                     self.inline_spans.push(Span::styled(
                         format!(" ({url})"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme::FG_MUTED),
                     ));
                 }
             }
@@ -502,8 +537,8 @@ impl MarkdownRenderer {
         let mut cont_prefix = Vec::new();
 
         for _ in 0..self.blockquote_depth {
-            first_prefix.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
-            cont_prefix.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
+            first_prefix.push(Span::styled("▎ ", Style::default().fg(theme::FG_DIM)));
+            cont_prefix.push(Span::styled("▎ ", Style::default().fg(theme::FG_DIM)));
         }
 
         if indent_depth > 0 {
@@ -516,9 +551,7 @@ impl MarkdownRenderer {
             let marker_w = UnicodeWidthStr::width(marker.as_str());
             first_prefix.push(Span::styled(
                 marker,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme::ACCENT_LIST),
             ));
             cont_prefix.push(Span::raw(" ".repeat(marker_w)));
         }
@@ -531,6 +564,8 @@ impl MarkdownRenderer {
         }
     }
 
+    /// Render a fenced code block as a clean elevated charcoal surface with a subtle left bar
+    /// and no right-side border so mouse selection copies clean source code.
     fn render_code_block(&mut self, lang: &str, code: &str) {
         let assets = highlight_assets();
         let syntax = if lang.is_empty() {
@@ -542,23 +577,26 @@ impl MarkdownRenderer {
                 .unwrap_or_else(|| assets.syntax_set.find_syntax_plain_text())
         };
 
-        let bg = Color::Rgb(30, 34, 42);
-        let border_style = Style::default().fg(Color::DarkGray).bg(bg);
-        let header_label = if lang.is_empty() { "code" } else { lang };
-        let inner_w = self.width.saturating_sub(4).max(8);
+        let bg = theme::BG_SURFACE;
+        let bar_style = Style::default().fg(theme::FG_DIM).bg(bg);
+        let inner_w = self.width.saturating_sub(3).max(8);
 
-        let top_bar_fill = inner_w.saturating_sub(UnicodeWidthStr::width(header_label) + 2);
-        self.lines.push(Line::from(vec![
-            Span::styled("┌─ ", border_style),
-            Span::styled(
-                header_label.to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {}┐", "─".repeat(top_bar_fill)), border_style),
-        ]));
+        if !lang.is_empty() {
+            self.lines.push(pad_surface_line(
+                vec![
+                    Span::styled("▎ ", bar_style),
+                    Span::styled(lang.to_string(), Style::default().fg(theme::FG_MUTED).bg(bg)),
+                ],
+                self.width,
+                bg,
+            ));
+        } else {
+            self.lines.push(pad_surface_line(
+                vec![Span::styled("▎", bar_style)],
+                self.width,
+                bg,
+            ));
+        }
 
         let mut highlighter = HighlightLines::new(syntax, &assets.theme);
         let code_lines: Vec<&str> = if code.is_empty() {
@@ -576,37 +614,29 @@ impl MarkdownRenderer {
                         .collect(),
                     Err(_) => vec![Span::styled(
                         raw_line.to_string(),
-                        Style::default().fg(Color::White).bg(bg),
+                        Style::default().fg(theme::FG_PRIMARY).bg(bg),
                     )],
                 };
 
             let wrapped = wrap_code_spans(highlighted, inner_w, bg);
-            for mut content_spans in wrapped {
-                let used: usize = content_spans
-                    .iter()
-                    .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-                    .sum();
-                if used < inner_w {
-                    content_spans.push(Span::styled(
-                        " ".repeat(inner_w - used),
-                        Style::default().bg(bg),
-                    ));
-                }
+            for content_spans in wrapped {
                 let mut row = Vec::with_capacity(content_spans.len() + 2);
-                row.push(Span::styled("│ ", border_style));
+                row.push(Span::styled("▎ ", bar_style));
                 row.extend(content_spans);
-                row.push(Span::styled(" │", border_style));
-                self.lines.push(Line::from(row));
+                self.lines.push(pad_surface_line(row, self.width, bg));
             }
         }
 
-        self.lines.push(Line::from(Span::styled(
-            format!("└{}┘", "─".repeat(inner_w + 2)),
-            border_style,
-        )));
+        self.lines.push(pad_surface_line(
+            vec![Span::styled("▎", bar_style)],
+            self.width,
+            bg,
+        ));
         self.lines.push(Line::default());
     }
 
+    /// Render a minimalist Markdown table with violet headers, subtle horizontal divider,
+    /// and light vertical column separators (no bulky outer cage).
     fn render_table(&mut self, table: TableState) {
         let num_cols = table
             .headers
@@ -628,12 +658,11 @@ impl MarkdownRenderer {
             }
         }
 
-        // Constrain total table width to viewport width: borders take 3*num_cols + 1 columns.
-        let overhead = num_cols * 3 + 1;
+        // Column separators " │ " take 3 columns between adjacent columns.
+        let overhead = num_cols.saturating_sub(1) * 3;
         let budget = self.width.saturating_sub(overhead).max(num_cols * 2);
         let total_content: usize = col_widths.iter().sum();
         if total_content > budget {
-            // Proportionally shrink widest columns down to a minimum of 2 cells each.
             let mut remaining = total_content - budget;
             while remaining > 0 {
                 if let Some((idx, _)) = col_widths
@@ -650,34 +679,37 @@ impl MarkdownRenderer {
             }
         }
 
-        let border = Style::default().fg(Color::DarkGray);
+        let sep_style = Style::default().fg(theme::FG_DIM);
         let header_style = Style::default()
-            .fg(Color::Cyan)
+            .fg(theme::ACCENT_HEADING)
             .add_modifier(Modifier::BOLD);
-        let cell_style = Style::default();
+        let cell_style = Style::default().fg(theme::FG_PRIMARY);
 
-        self.lines
-            .push(table_border_line(&col_widths, '┌', '┬', '┐', border));
         if !table.headers.is_empty() {
-            self.lines.extend(render_table_row(
+            self.lines.extend(render_minimal_table_row(
                 &table.headers,
                 &col_widths,
                 header_style,
-                border,
+                sep_style,
             ));
-            self.lines
-                .push(table_border_line(&col_widths, '├', '┼', '┤', border));
-        }
-        for (idx, row) in table.rows.iter().enumerate() {
-            self.lines
-                .extend(render_table_row(row, &col_widths, cell_style, border));
-            if idx + 1 < table.rows.len() {
-                self.lines
-                    .push(table_border_line(&col_widths, '├', '┼', '┤', border));
+            let mut rule = String::new();
+            for (i, &w) in col_widths.iter().enumerate() {
+                rule.push_str(&"─".repeat(w));
+                if i + 1 < col_widths.len() {
+                    rule.push_str("─┼─");
+                }
             }
+            self.lines.push(Line::from(Span::styled(rule, sep_style)));
         }
-        self.lines
-            .push(table_border_line(&col_widths, '└', '┴', '┘', border));
+
+        for row in &table.rows {
+            self.lines.extend(render_minimal_table_row(
+                row,
+                &col_widths,
+                cell_style,
+                sep_style,
+            ));
+        }
         self.lines.push(Line::default());
     }
 
@@ -710,32 +742,11 @@ impl MarkdownRenderer {
     }
 }
 
-fn table_border_line(
-    widths: &[usize],
-    left: char,
-    mid: char,
-    right: char,
-    style: Style,
-) -> Line<'static> {
-    let mut s = String::new();
-    s.push(left);
-    for (i, &w) in widths.iter().enumerate() {
-        for _ in 0..(w + 2) {
-            s.push('─');
-        }
-        if i + 1 < widths.len() {
-            s.push(mid);
-        }
-    }
-    s.push(right);
-    Line::from(Span::styled(s, style))
-}
-
-fn render_table_row(
+fn render_minimal_table_row(
     cells: &[String],
     widths: &[usize],
     cell_style: Style,
-    border_style: Style,
+    sep_style: Style,
 ) -> Vec<Line<'static>> {
     let wrapped_cells: Vec<Vec<String>> = widths
         .iter()
@@ -750,8 +761,7 @@ fn render_table_row(
     let mut lines = Vec::with_capacity(row_height);
 
     for line_idx in 0..row_height {
-        let mut spans = Vec::with_capacity(widths.len() * 2 + 1);
-        spans.push(Span::styled("│", border_style));
+        let mut spans = Vec::with_capacity(widths.len() * 2);
         for (col_idx, &w) in widths.iter().enumerate() {
             let text = wrapped_cells[col_idx]
                 .get(line_idx)
@@ -759,11 +769,15 @@ fn render_table_row(
                 .unwrap_or("");
             let used = UnicodeWidthStr::width(text);
             let pad = w.saturating_sub(used);
-            spans.push(Span::styled(
-                format!(" {text}{} ", " ".repeat(pad)),
-                cell_style,
-            ));
-            spans.push(Span::styled("│", border_style));
+            if col_idx + 1 < widths.len() {
+                spans.push(Span::styled(
+                    format!("{text}{}", " ".repeat(pad)),
+                    cell_style,
+                ));
+                spans.push(Span::styled(" │ ", sep_style));
+            } else {
+                spans.push(Span::styled(text.to_string(), cell_style));
+            }
         }
         lines.push(Line::from(spans));
     }
@@ -846,7 +860,6 @@ fn wrap_styled_spans(
     let mut current_w = first_pw;
     let mut line_max = total_width.max(first_pw + 4);
 
-    // Tokenize spans into whitespace vs non-whitespace runs preserving styles.
     let mut tokens: Vec<(String, Style, bool)> = Vec::new();
     for span in spans {
         let style = span.style;
@@ -875,11 +888,8 @@ fn wrap_styled_spans(
         let tok_w = UnicodeWidthStr::width(tok.as_str());
 
         if is_ws {
-            if current_w == if is_first_line { first_pw } else { cont_pw } {
-                // Skip leading whitespace on newly wrapped continuation lines.
-                if !is_first_line {
-                    continue;
-                }
+            if current_w == if is_first_line { first_pw } else { cont_pw } && !is_first_line {
+                continue;
             }
             if current_w + tok_w <= line_max {
                 current.push(Span::styled(tok, style));
@@ -899,7 +909,6 @@ fn wrap_styled_spans(
             current.push(Span::styled(tok, style));
             current_w += tok_w;
         } else if tok_w <= avail_on_fresh {
-            // Move whole word onto next line.
             lines.push(Line::from(std::mem::take(&mut current)));
             is_first_line = false;
             current = cont_prefix.to_vec();
@@ -908,7 +917,6 @@ fn wrap_styled_spans(
             current.push(Span::styled(tok, style));
             current_w += tok_w;
         } else {
-            // Token wider than a single line: break by Unicode char width.
             let mut piece = String::new();
             for ch in tok.chars() {
                 let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);

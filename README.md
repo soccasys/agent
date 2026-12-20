@@ -103,6 +103,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 │   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
 │   ├── agent.rs                 # Agentic turn loop, tool orchestration, cancellation-safe history
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
+│   ├── theme.rs                 # Minimalist dark true-color palette shared by Markdown & TUI
 │   ├── sandbox/
 │   │   ├── mod.rs               # SandboxHost bounded runner, timeouts, middle/head truncation
 │   │   └── worker.rs            # Single-threaded Linux namespace worker (nix + pivot_root)
