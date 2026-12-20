@@ -1,0 +1,646 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::Parser;
+use serde::Deserialize;
+use thiserror::Error;
+
+pub const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1";
+pub const DEFAULT_MAX_TURNS: usize = 20;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_MAX_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_MAX_LINES: usize = 1000;
+pub const DEFAULT_OUTPUT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const MIN_OUTPUT_BYTES: usize = 1024;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    ParseToml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("invalid environment variable {var}={value}: {reason}")]
+    InvalidEnv {
+        var: &'static str,
+        value: String,
+        reason: String,
+    },
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+    #[error("failed to resolve workspace path {path}: {source}")]
+    WorkspacePath {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, Clone, Default, Parser)]
+#[command(
+    name = "agent",
+    version,
+    about = "Single-binary Rust terminal agent for local OpenAI-compatible vLLM servers"
+)]
+pub struct CliArgs {
+    /// Path to optional TOML configuration file
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// OpenAI-compatible API base URL (e.g. http://192.168.1.8:8000/v1)
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    /// Optional API key / bearer token
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    /// Model ID (auto-discovered via GET /v1/models when omitted)
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Target project root mounted read-write at /work (defaults to cwd)
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Custom system prompt override
+    #[arg(long)]
+    pub system_prompt: Option<String>,
+
+    /// Sampling temperature [0.0, 2.0]
+    #[arg(long)]
+    pub temperature: Option<f32>,
+
+    /// Maximum completion tokens per LLM request
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
+
+    /// Maximum consecutive tool-call turns per user prompt
+    #[arg(long)]
+    pub max_turns: Option<usize>,
+
+    /// Allow host network access inside the bash sandbox (offline by default)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub allow_network: Option<bool>,
+
+    /// Additional host paths to bind-mount read-only inside the sandbox (repeatable)
+    #[arg(long = "ro-bind")]
+    pub ro_binds: Vec<PathBuf>,
+
+    /// Extra directories prepended to PATH inside the sandbox (repeatable)
+    #[arg(long = "extra-path")]
+    pub extra_paths: Vec<String>,
+
+    /// Extra environment variables (KEY=VALUE) injected into the sandbox (repeatable)
+    #[arg(long = "extra-env")]
+    pub extra_envs: Vec<String>,
+
+    /// Start with reasoning blocks expanded
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub reasoning_expanded: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default)]
+    llm: FileLlmConfig,
+    #[serde(default)]
+    agent: FileAgentConfig,
+    #[serde(default)]
+    sandbox: FileSandboxConfig,
+    #[serde(default)]
+    ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLlmConfig {
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAgentConfig {
+    max_turns: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSandboxConfig {
+    allow_network: Option<bool>,
+    default_timeout_secs: Option<u64>,
+    max_timeout_secs: Option<u64>,
+    default_max_lines: Option<usize>,
+    default_output_bytes: Option<usize>,
+    max_output_bytes: Option<usize>,
+    #[serde(default)]
+    ro_binds: Vec<String>,
+    #[serde(default)]
+    extra_paths: Vec<String>,
+    #[serde(default)]
+    extra_envs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileUiConfig {
+    reasoning_expanded: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub llm: LlmConfig,
+    pub agent: AgentConfig,
+    pub sandbox: SandboxSettings,
+    pub ui: UiConfig,
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub system_prompt: String,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub max_turns: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxSettings {
+    pub allow_network: bool,
+    pub default_timeout: Duration,
+    pub max_timeout: Duration,
+    pub default_max_lines: usize,
+    pub default_output_bytes: usize,
+    pub max_output_bytes: usize,
+    pub ro_binds: Vec<PathBuf>,
+    pub extra_paths: Vec<String>,
+    pub extra_envs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    pub reasoning_expanded: bool,
+}
+
+impl AppConfig {
+    /// Load configuration using live process environment and current working directory.
+    pub fn load(cli: &CliArgs) -> Result<Self, ConfigError> {
+        let cwd = std::env::current_dir().map_err(|source| ConfigError::WorkspacePath {
+            path: PathBuf::from("."),
+            source,
+        })?;
+        Self::load_with_env(cli, &cwd, |k| std::env::var(k).ok())
+    }
+
+    /// Pure deterministic configuration loader with injected CWD and environment lookup.
+    pub fn load_with_env<F>(cli: &CliArgs, cwd: &Path, env: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let home = env("HOME").map(PathBuf::from);
+        let config_path = resolve_config_path(cli, &env, home.as_deref());
+
+        let file_cfg = match config_path {
+            Some((path, explicit)) => {
+                if path.exists() {
+                    let raw =
+                        std::fs::read_to_string(&path).map_err(|source| ConfigError::ReadFile {
+                            path: path.clone(),
+                            source,
+                        })?;
+                    toml::from_str::<FileConfig>(&raw).map_err(|source| ConfigError::ParseToml {
+                        path,
+                        source,
+                    })?
+                } else if explicit {
+                    return Err(ConfigError::ReadFile {
+                        path,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "explicitly configured TOML file does not exist",
+                        ),
+                    });
+                } else {
+                    FileConfig::default()
+                }
+            }
+            None => FileConfig::default(),
+        };
+
+        Self::merge(cli, &file_cfg, cwd, &env, home.as_deref())
+    }
+
+    fn merge<F>(
+        cli: &CliArgs,
+        file: &FileConfig,
+        cwd: &Path,
+        env: &F,
+        home: Option<&Path>,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let base_url = cli
+            .base_url
+            .clone()
+            .or_else(|| non_empty_env(env, "AGENT_BASE_URL"))
+            .or_else(|| non_empty_opt(&file.llm.base_url))
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let base_url = base_url.trim_end_matches('/').to_string();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(ConfigError::Validation(format!(
+                "llm.base_url must start with http:// or https://, got '{base_url}'"
+            )));
+        }
+
+        let api_key = cli
+            .api_key
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| non_empty_env(env, "AGENT_API_KEY"))
+            .or_else(|| non_empty_env(env, "OPENAI_API_KEY"))
+            .or_else(|| non_empty_opt(&file.llm.api_key));
+
+        let model = cli
+            .model
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| non_empty_env(env, "AGENT_MODEL"))
+            .or_else(|| non_empty_opt(&file.llm.model));
+
+        let temperature = cli.temperature.or(file.llm.temperature);
+        if let Some(t) = temperature
+            && !(0.0..=2.0).contains(&t)
+        {
+            return Err(ConfigError::Validation(format!(
+                "llm.temperature must be in [0.0, 2.0], got {t}"
+            )));
+        }
+
+        let max_tokens = cli.max_tokens.or(file.llm.max_tokens);
+        if let Some(0) = max_tokens {
+            return Err(ConfigError::Validation(
+                "llm.max_tokens must be greater than 0".to_string(),
+            ));
+        }
+
+        let env_max_turns = parse_env_usize(env, "AGENT_MAX_TURNS")?;
+        let max_turns = cli
+            .max_turns
+            .or(env_max_turns)
+            .or(file.agent.max_turns)
+            .unwrap_or(DEFAULT_MAX_TURNS);
+        if max_turns == 0 {
+            return Err(ConfigError::Validation(
+                "agent.max_turns must be at least 1".to_string(),
+            ));
+        }
+
+        let env_allow_network = parse_env_bool(env, "AGENT_ALLOW_NETWORK")?;
+        let allow_network = cli
+            .allow_network
+            .or(env_allow_network)
+            .or(file.sandbox.allow_network)
+            .unwrap_or(false);
+
+        let default_timeout_secs = file
+            .sandbox
+            .default_timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        let max_timeout_secs = file
+            .sandbox
+            .max_timeout_secs
+            .unwrap_or(DEFAULT_MAX_TIMEOUT_SECS);
+        if default_timeout_secs == 0 || max_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "sandbox timeouts must be >= 1 second".to_string(),
+            ));
+        }
+        if default_timeout_secs > max_timeout_secs {
+            return Err(ConfigError::Validation(format!(
+                "sandbox.default_timeout_secs ({default_timeout_secs}) exceeds max_timeout_secs ({max_timeout_secs})"
+            )));
+        }
+
+        let default_max_lines = file.sandbox.default_max_lines.unwrap_or(DEFAULT_MAX_LINES);
+        if default_max_lines == 0 {
+            return Err(ConfigError::Validation(
+                "sandbox.default_max_lines must be >= 1".to_string(),
+            ));
+        }
+
+        let default_output_bytes = file
+            .sandbox
+            .default_output_bytes
+            .unwrap_or(DEFAULT_OUTPUT_BYTES);
+        let max_output_bytes = file
+            .sandbox
+            .max_output_bytes
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+        if default_output_bytes < MIN_OUTPUT_BYTES || max_output_bytes < MIN_OUTPUT_BYTES {
+            return Err(ConfigError::Validation(format!(
+                "sandbox output byte limits must be >= {MIN_OUTPUT_BYTES}"
+            )));
+        }
+        if default_output_bytes > max_output_bytes {
+            return Err(ConfigError::Validation(format!(
+                "sandbox.default_output_bytes ({default_output_bytes}) exceeds max_output_bytes ({max_output_bytes})"
+            )));
+        }
+
+        let mut ro_binds: Vec<PathBuf> = file
+            .sandbox
+            .ro_binds
+            .iter()
+            .map(|p| expand_tilde(Path::new(p), home))
+            .collect();
+        for p in &cli.ro_binds {
+            ro_binds.push(expand_tilde(p, home));
+        }
+
+        let mut extra_paths = file.sandbox.extra_paths.clone();
+        extra_paths.extend(cli.extra_paths.iter().cloned());
+
+        let mut extra_envs = file.sandbox.extra_envs.clone();
+        extra_envs.extend(cli.extra_envs.iter().cloned());
+        for kv in &extra_envs {
+            if !kv.contains('=') || kv.starts_with('=') {
+                return Err(ConfigError::Validation(format!(
+                    "sandbox extra_envs entry must be KEY=VALUE, got '{kv}'"
+                )));
+            }
+        }
+
+        let workspace_raw = cli
+            .workspace
+            .as_ref()
+            .map(|p| expand_tilde(p, home))
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let workspace = std::fs::canonicalize(&workspace_raw).map_err(|source| {
+            ConfigError::WorkspacePath {
+                path: workspace_raw.clone(),
+                source,
+            }
+        })?;
+        if !workspace.is_dir() {
+            return Err(ConfigError::Validation(format!(
+                "workspace path '{}' is not a directory",
+                workspace.display()
+            )));
+        }
+
+        let system_prompt = cli
+            .system_prompt
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| non_empty_opt(&file.llm.system_prompt))
+            .unwrap_or_else(|| default_system_prompt(allow_network));
+
+        let reasoning_expanded = cli
+            .reasoning_expanded
+            .or(file.ui.reasoning_expanded)
+            .unwrap_or(false);
+
+        Ok(Self {
+            llm: LlmConfig {
+                base_url,
+                api_key,
+                model,
+                system_prompt,
+                temperature,
+                max_tokens,
+            },
+            agent: AgentConfig { max_turns },
+            sandbox: SandboxSettings {
+                allow_network,
+                default_timeout: Duration::from_secs(default_timeout_secs),
+                max_timeout: Duration::from_secs(max_timeout_secs),
+                default_max_lines,
+                default_output_bytes,
+                max_output_bytes,
+                ro_binds,
+                extra_paths,
+                extra_envs,
+            },
+            ui: UiConfig { reasoning_expanded },
+            workspace,
+        })
+    }
+}
+
+pub fn default_system_prompt(allow_network: bool) -> String {
+    let net_note = if allow_network {
+        "Outbound network access is ENABLED inside the sandbox."
+    } else {
+        "Outbound network access is DISABLED inside the sandbox (offline mode)."
+    };
+    format!(
+        "You are a concise, accurate technical assistant running in a Linux terminal.\n\
+         You have access to a single tool: `bash`, which executes non-interactive `/bin/bash` \
+         commands inside a fresh, isolated Linux container per call.\n\
+         - The active project directory is mounted read-write at `/work` (your initial working directory).\n\
+         - `/tmp` is writable and ephemeral per command; all other filesystem paths are read-only or hidden.\n\
+         - {net_note}\n\
+         - Never run interactive editors or TUI programs (vim, nano, less, top).\n\
+         - Format your final responses in clean Markdown."
+    )
+}
+
+fn resolve_config_path<F>(cli: &CliArgs, env: &F, home: Option<&Path>) -> Option<(PathBuf, bool)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(p) = &cli.config {
+        return Some((expand_tilde(p, home), true));
+    }
+    if let Some(p) = non_empty_env(env, "AGENT_CONFIG") {
+        return Some((expand_tilde(Path::new(&p), home), true));
+    }
+    if let Some(xdg) = non_empty_env(env, "XDG_CONFIG_HOME") {
+        return Some((PathBuf::from(xdg).join("agent").join("config.toml"), false));
+    }
+    home.map(|h| h.join(".config").join("agent").join("config.toml"))
+        .map(|p| (p, false))
+}
+
+fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(home) = home else {
+        return path.to_path_buf();
+    };
+    if let Some(s) = path.to_str() {
+        if s == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = s.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn non_empty_env<F>(env: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env(key).filter(|v| !v.trim().is_empty())
+}
+
+fn non_empty_opt(val: &Option<String>) -> Option<String> {
+    val.as_ref().filter(|v| !v.trim().is_empty()).cloned()
+}
+
+fn parse_env_usize<F>(env: &F, key: &'static str) -> Result<Option<usize>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty_env(env, key) {
+        Some(v) => v
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|e| ConfigError::InvalidEnv {
+                var: key,
+                value: v,
+                reason: e.to_string(),
+            }),
+        None => Ok(None),
+    }
+}
+
+fn parse_env_bool<F>(env: &F, key: &'static str) -> Result<Option<bool>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty_env(env, key) {
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            _ => Err(ConfigError::InvalidEnv {
+                var: key,
+                value: v,
+                reason: "expected true/false/1/0".to_string(),
+            }),
+        },
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    #[test]
+    fn precedence_cli_over_env_over_toml_over_default() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[llm]
+base_url = "http://toml.local:8000/v1/"
+api_key = "toml-key"
+model = "toml-model"
+temperature = 0.5
+
+[agent]
+max_turns = 12
+
+[sandbox]
+allow_network = true
+ro_binds = ["~/toolchains"]
+extra_paths = ["/opt/bin"]
+extra_envs = ["FOO=bar"]
+
+[ui]
+reasoning_expanded = true
+"#,
+        )
+        .unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("HOME", "/home/tester".to_string());
+        env_map.insert("AGENT_BASE_URL", "http://env.local:8000/v1".to_string());
+        env_map.insert("AGENT_MODEL", "env-model".to_string());
+        env_map.insert("AGENT_MAX_TURNS", "15".to_string());
+        env_map.insert("AGENT_ALLOW_NETWORK", "false".to_string());
+
+        let cli = CliArgs {
+            config: Some(cfg_file),
+            base_url: Some("http://cli.local:8000/v1/".to_string()),
+            model: None,
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let cfg = AppConfig::load_with_env(&cli, dir.path(), |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(cfg.llm.base_url, "http://cli.local:8000/v1");
+        assert_eq!(cfg.llm.model.as_deref(), Some("env-model"));
+        assert_eq!(cfg.llm.api_key.as_deref(), Some("toml-key"));
+        assert_eq!(cfg.llm.temperature, Some(0.5));
+        assert_eq!(cfg.agent.max_turns, 15);
+        assert!(!cfg.sandbox.allow_network);
+        assert_eq!(
+            cfg.sandbox.ro_binds,
+            vec![PathBuf::from("/home/tester/toolchains")]
+        );
+        assert!(cfg.ui.reasoning_expanded);
+    }
+
+    #[test]
+    fn rejects_invalid_bounds_and_bad_extra_env() {
+        let dir = TempDir::new().unwrap();
+        let cli = CliArgs {
+            base_url: Some("ftp://bad-scheme".to_string()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+
+        let cli = CliArgs {
+            extra_envs: vec!["NO_EQUALS".to_string()],
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+
+        let cli = CliArgs {
+            max_turns: Some(0),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn missing_explicit_config_file_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let cli = CliArgs {
+            config: Some(dir.path().join("does-not-exist.toml")),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+    }
+}

@@ -1,0 +1,243 @@
+pub mod app;
+pub mod render;
+
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use futures_util::StreamExt;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{Agent, AgentEvent, AgentOptions, UiCommand};
+use crate::llm::LlmClient;
+use crate::sandbox::ToolExecutor;
+use crate::tui::app::{AppAction, AppState};
+
+/// Encode text as a standard OSC 52 terminal clipboard escape sequence.
+pub fn encode_osc52(text: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;c;{encoded}\x07")
+}
+
+/// Write an OSC 52 clipboard sequence directly to stdout.
+pub fn write_osc52_clipboard(text: &str) -> io::Result<()> {
+    let seq = encode_osc52(text);
+    let mut stdout = io::stdout();
+    stdout.write_all(seq.as_bytes())?;
+    stdout.flush()
+}
+
+/// Restore terminal modes unconditionally. Safe to invoke multiple times (including from panic hook).
+pub fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = Terminal::new(backend)?;
+        Ok(Self { terminal })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = self.terminal.show_cursor();
+        restore_terminal();
+    }
+}
+
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev(info);
+    }));
+}
+
+pub async fn run_tui(
+    llm: Arc<dyn LlmClient>,
+    tools: Arc<dyn ToolExecutor>,
+    agent_opts: AgentOptions,
+    base_url: String,
+    workspace_display: String,
+    reasoning_expanded: bool,
+) -> anyhow::Result<()> {
+    install_panic_hook();
+    let mut guard = TerminalGuard::enter()?;
+
+    let mut state = AppState::new(
+        agent_opts.model.clone(),
+        base_url,
+        agent_opts.allow_network,
+        workspace_display,
+        reasoning_expanded,
+    );
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
+
+    // Shared active turn cancellation slot so Esc / Ctrl+C cancels immediately without queuing.
+    let cancel_slot = Arc::new(std::sync::Mutex::new(Option::<CancellationToken>::None));
+    let worker_cancel_slot = Arc::clone(&cancel_slot);
+
+    let agent_handle = tokio::spawn(async move {
+        let mut agent = Agent::new(llm, tools, agent_opts);
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                UiCommand::SubmitPrompt(prompt) => {
+                    let token = CancellationToken::new();
+                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                    agent.run_turn(prompt, token, &ev_tx).await;
+                    *worker_cancel_slot.lock().unwrap() = None;
+                }
+                UiCommand::ClearHistory => {
+                    agent.clear_history();
+                }
+                UiCommand::Shutdown => break,
+            }
+        }
+    });
+
+    let mut term_events = EventStream::new();
+    let mut render_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 FPS coalescing
+    render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Initial draw
+    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+    state.dirty = false;
+
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    loop {
+        tokio::select! {
+            _ = async {
+                match &mut sigterm {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                    tok.cancel();
+                }
+                let _ = cmd_tx.send(UiCommand::Shutdown).await;
+                break;
+            }
+            maybe_ev = ev_rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => {
+                        state.apply_agent_event(ev);
+                        // Drain burst of queued deltas before waiting for next render tick.
+                        while let Ok(next_ev) = ev_rx.try_recv() {
+                            state.apply_agent_event(next_ev);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key))) => {
+                        match state.handle_key_event(key) {
+                            AppAction::None => {}
+                            AppAction::SubmitPrompt(prompt) => {
+                                let _ = cmd_tx.send(UiCommand::SubmitPrompt(prompt)).await;
+                            }
+                            AppAction::CancelTurn => {
+                                if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                                    tok.cancel();
+                                }
+                            }
+                            AppAction::ClearHistory => {
+                                let _ = cmd_tx.send(UiCommand::ClearHistory).await;
+                            }
+                            AppAction::CopyClipboard(text) => {
+                                let _ = write_osc52_clipboard(&text);
+                            }
+                            AppAction::Quit => {
+                                if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                                    tok.cancel();
+                                }
+                                let _ = cmd_tx.send(UiCommand::Shutdown).await;
+                                break;
+                            }
+                        }
+                        // Draw immediately on user input for crisp <50ms responsiveness.
+                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        state.dirty = false;
+                    }
+                    Some(Ok(Event::Paste(text))) => {
+                        state.handle_paste(&text);
+                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        state.dirty = false;
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        state.handle_mouse_event(mouse);
+                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        state.dirty = false;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        state.dirty = true;
+                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        state.dirty = false;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+            _ = render_tick.tick() => {
+                state.expire_toast();
+                if state.dirty {
+                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    state.dirty = false;
+                }
+            }
+        }
+    }
+
+    drop(guard);
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_handle).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc52_encodes_utf8_payload_correctly() {
+        let seq = encode_osc52("hello **md**");
+        assert_eq!(seq, "\x1b]52;c;aGVsbG8gKiptZCoq\x07");
+    }
+}
