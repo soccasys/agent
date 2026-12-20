@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 
 use agent::agent::AgentEvent;
 use agent::sandbox::ToolRunStatus;
@@ -167,4 +168,80 @@ fn slash_commands_and_multiline_paste_behave_cleanly() {
     state.handle_paste("/quit");
     let quit_act = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(quit_act, AppAction::Quit);
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn mouse_drag_selection_highlights_and_copies_console_text() {
+    let mut state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.blocks.clear();
+    state.apply_agent_event(AgentEvent::ContentDelta(
+        "Alpha beta gamma\n\nSecond line delta".into(),
+    ));
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Rendered transcript lines:
+    // row 0: "◆ Assistant"
+    // row 1: "Alpha beta gamma"
+    // row 2: ""
+    // row 3: "Second line delta"
+
+    // 1. Forward single-line drag over "beta" (cols 6..=9 on row 1)
+    assert_eq!(
+        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 6, 1)),
+        AppAction::None
+    );
+    assert_eq!(
+        state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 1)),
+        AppAction::None
+    );
+    let copied = state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 9, 1));
+    assert_eq!(copied, AppAction::CopyClipboard("beta".into()));
+
+    // Verify visual selection highlight is drawn onto the ratatui buffer cells
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(6, 1)].bg, Color::Rgb(58, 95, 160));
+    assert_eq!(buf[(9, 1)].bg, Color::Rgb(58, 95, 160));
+    assert_ne!(buf[(5, 1)].bg, Color::Rgb(58, 95, 160));
+
+    // Ctrl+Y copies active selection
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+        AppAction::CopyClipboard("beta".into())
+    );
+
+    // Esc clears active selection
+    state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(state.selection.is_none());
+
+    // 2. Reverse multi-line drag from "Second" (col 5, row 3) up to "gamma" (col 11, row 1)
+    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), 11, 1));
+    let multi = state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 11, 1));
+    assert_eq!(multi, AppAction::CopyClipboard("gamma\n\nSecond".into()));
+
+    // 3. Double-click on "delta" (col 14, row 3) selects and copies the full word
+    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 14, 3));
+    state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), 14, 3));
+    let dbl = state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 14, 3));
+    assert_eq!(dbl, AppAction::CopyClipboard("delta".into()));
 }

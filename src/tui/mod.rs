@@ -2,6 +2,7 @@ pub mod app;
 pub mod render;
 
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,12 +32,49 @@ pub fn encode_osc52(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
-/// Write an OSC 52 clipboard sequence directly to stdout.
+/// Write text to the clipboard via OSC 52 (for SSH / modern terminals) and best-effort
+/// local Linux clipboard utilities (`wl-copy`, `xclip`, `xsel`) on desktop sessions.
 pub fn write_osc52_clipboard(text: &str) -> io::Result<()> {
     let seq = encode_osc52(text);
     let mut stdout = io::stdout();
     stdout.write_all(seq.as_bytes())?;
-    stdout.flush()
+    stdout.flush()?;
+
+    // Also populate desktop clipboard asynchronously (best-effort) so terminals that ignore
+    // OSC 52 (such as VTE/GNOME Terminal) still receive copied selections immediately.
+    let owned = text.to_string();
+    std::thread::spawn(move || {
+        copy_via_desktop_clipboard_cmd(&owned);
+    });
+    Ok(())
+}
+
+fn copy_via_desktop_clipboard_cmd(text: &str) {
+    let candidates: &[(&str, &[&str], &str)] = &[
+        ("wl-copy", &[], "WAYLAND_DISPLAY"),
+        ("xclip", &["-selection", "clipboard"], "DISPLAY"),
+        ("xsel", &["--clipboard", "--input"], "DISPLAY"),
+    ];
+    for &(bin, args, required_env) in candidates {
+        if std::env::var_os(required_env).is_none() {
+            continue;
+        }
+        // Close stdout/stderr so background clipboard holders (notably `xclip`) never block.
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+        return;
+    }
 }
 
 /// Restore terminal modes unconditionally. Safe to invoke multiple times (including from panic hook).
@@ -203,7 +241,9 @@ pub async fn run_tui(
                         state.dirty = false;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        state.handle_mouse_event(mouse);
+                        if let AppAction::CopyClipboard(text) = state.handle_mouse_event(mouse) {
+                            let _ = write_osc52_clipboard(&text);
+                        }
                         guard.terminal.draw(|f| render::draw(f, &mut state))?;
                         state.dirty = false;
                     }

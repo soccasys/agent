@@ -81,7 +81,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 - **Cancel / Quit:** `Esc` or `Ctrl+C` cancels an active turn immediately; `Ctrl+C` (idle) or `Ctrl+D` (idle, empty composer) exits cleanly.
 - **Collapse / Expand:** `Ctrl+T` toggles reasoning blocks; `Ctrl+O` toggles tool output previews.
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
-- **Clipboard:** `Ctrl+Y` or `/copy` copies the latest assistant Markdown response via OSC 52.
+- **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Slash Commands:** `/help`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation

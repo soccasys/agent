@@ -72,6 +72,7 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     state.last_total_lines = total_lines;
     state.last_viewport_height = viewport_height.max(1);
+    state.last_content_width = content_width;
 
     let max_scroll = total_lines.saturating_sub(viewport_height);
     if state.follow_bottom || state.scroll_offset > max_scroll {
@@ -105,8 +106,43 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         width: area.width.saturating_sub(1),
         height: area.height,
     };
+    state.transcript_rect = text_area;
     let paragraph = Paragraph::new(visible);
     frame.render_widget(paragraph, text_area);
+
+    // Apply visual highlight overlay for any active mouse text selection.
+    if let Some(sel) = state.selection
+        && sel.is_non_empty()
+    {
+        let (sel_start, sel_end) = sel.ordered();
+        let buf = frame.buffer_mut();
+        let sel_style = Style::default()
+            .bg(Color::Rgb(58, 95, 160))
+            .fg(Color::White);
+        for row_idx in 0..text_area.height as usize {
+            let global_line = start + row_idx;
+            if global_line < sel_start.line || global_line > sel_end.line {
+                continue;
+            }
+            let c_start = if global_line == sel_start.line {
+                sel_start.col
+            } else {
+                0
+            };
+            let c_end = if global_line == sel_end.line {
+                sel_end.col.min(text_area.width.saturating_sub(1) as usize)
+            } else {
+                text_area.width.saturating_sub(1) as usize
+            };
+            let y = text_area.y + row_idx as u16;
+            for c in c_start..=c_end {
+                let x = text_area.x + c as u16;
+                if x < text_area.x + text_area.width {
+                    buf[(x, y)].set_style(sel_style);
+                }
+            }
+        }
+    }
 
     if total_lines > viewport_height {
         let mut sb_state = ScrollbarState::new(max_scroll.max(1)).position(state.scroll_offset);

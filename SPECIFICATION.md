@@ -103,7 +103,7 @@ stateDiagram-v2
 
 - **FR-21 (Multi-Line Input Composer):** Provide a dedicated multi-line prompt input box supporting cursor movement, word/line editing, bracketed paste (preserving pasted newlines without prematurely submitting), explicit newline insertion (`Shift+Enter` or `Alt+Enter`), and submission (`Enter`).
 - **FR-22 (Transcript Viewport & Smart Auto-Follow):** The conversation transcript must support smooth vertical scrolling via keyboard (`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`) and mouse wheel. Auto-follow keeps the latest streamed line visible by default, automatically pauses when the user scrolls upward to inspect earlier messages, and resumes when scrolling back to the bottom or invoking a jump-to-bottom action.
-- **FR-23 (Clipboard Copy Ergonomics):** Because interactive TUI mouse handling can interfere with native terminal selection, `agent` must provide an explicit keybind and slash command to copy the most recent assistant Markdown response to the system clipboard (with visual toast/status confirmation).
+- **FR-23 (Transcript Text Selection & Clipboard Copy):** Users must be able to click-and-drag (including multi-line and reverse drag) or double-click a word directly in the transcript viewport to highlight text and automatically copy it to the system clipboard on release, in addition to an explicit keybind (`Ctrl+Y`) and `/copy` command for copying the active selection or latest assistant Markdown response (with visual status confirmation).
 - **FR-24 (Slash Commands):** The input composer must recognize built-in slash commands:
   - `/help`: Display available slash commands and keyboard shortcuts.
   - `/clear`: Reset in-memory conversation history and clear the transcript viewport.

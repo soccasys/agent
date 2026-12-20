@@ -1,8 +1,10 @@
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 
 use crate::agent::AgentEvent;
 use crate::markdown::{BlockRenderCache, render_markdown, wrap_plain_text};
@@ -377,6 +379,35 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i.min(s.len())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TranscriptPos {
+    /// 0-based global visual line index across the rendered transcript.
+    pub line: usize,
+    /// 0-based display cell column within the transcript viewport.
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: TranscriptPos,
+    pub focus: TranscriptPos,
+    pub dragging: bool,
+}
+
+impl TextSelection {
+    pub fn ordered(&self) -> (TranscriptPos, TranscriptPos) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_non_empty(&self) -> bool {
+        self.anchor != self.focus
+    }
+}
+
 pub struct AppState {
     pub model: String,
     pub base_url: String,
@@ -389,6 +420,10 @@ pub struct AppState {
     pub follow_bottom: bool,
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
+    pub last_content_width: u16,
+    pub transcript_rect: Rect,
+    pub selection: Option<TextSelection>,
+    last_click: Option<(Instant, TranscriptPos)>,
     pub reasoning_expanded_default: bool,
     pub tool_output_expanded_default: bool,
     pub telemetry: Option<TurnTelemetry>,
@@ -416,6 +451,10 @@ impl AppState {
             follow_bottom: true,
             last_total_lines: 0,
             last_viewport_height: 1,
+            last_content_width: 80,
+            transcript_rect: Rect::default(),
+            selection: None,
+            last_click: None,
             reasoning_expanded_default,
             tool_output_expanded_default: true,
             telemetry: None,
@@ -567,6 +606,10 @@ impl AppState {
                 if self.is_busy() {
                     return AppAction::CancelTurn;
                 }
+                if self.selection.take().is_some() {
+                    self.dirty = true;
+                    return AppAction::None;
+                }
                 if !self.composer.is_empty() {
                     self.composer.clear();
                     self.dirty = true;
@@ -581,15 +624,22 @@ impl AppState {
             }
             // Reasoning & tool collapse toggles
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+                self.selection = None;
                 self.toggle_reasoning_blocks();
                 return AppAction::None;
             }
             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
+                self.selection = None;
                 self.toggle_tool_blocks();
                 return AppAction::None;
             }
-            // Clipboard copy latest assistant Markdown
+            // Clipboard copy active selection (or latest assistant Markdown)
             (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
+                if let Some(selected) = self.extract_selection_text() {
+                    let count = selected.chars().count();
+                    self.set_toast(format!("Copied {count} chars to clipboard"));
+                    return AppAction::CopyClipboard(selected);
+                }
                 return self.copy_latest_action();
             }
             // Viewport scrolling
@@ -680,6 +730,7 @@ impl AppState {
                 return AppAction::None;
             }
             (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.selection = None;
                 self.composer.insert_char(c);
                 self.dirty = true;
                 return AppAction::None;
@@ -690,15 +741,219 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.selection = None;
         self.composer.insert_str(text);
         self.dirty = true;
     }
 
-    pub fn handle_mouse_event(&mut self, mouse: MouseEvent) {
+    pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> AppAction {
+        let rect = self.transcript_rect;
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(3),
-            MouseEventKind::ScrollDown => self.scroll_down(3),
-            _ => {}
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                if self.selection.is_some_and(|s| s.dragging) && rect.height > 0 {
+                    let pos = self.screen_to_transcript_pos(mouse.column, mouse.row);
+                    if let Some(sel) = &mut self.selection {
+                        sel.focus = pos;
+                    }
+                }
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                if self.selection.is_some_and(|s| s.dragging) && rect.height > 0 {
+                    let pos = self.screen_to_transcript_pos(mouse.column, mouse.row);
+                    if let Some(sel) = &mut self.selection {
+                        sel.focus = pos;
+                    }
+                }
+                AppAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect.width == 0
+                    || rect.height == 0
+                    || !rect.contains((mouse.column, mouse.row).into())
+                {
+                    if self.selection.take().is_some() {
+                        self.dirty = true;
+                    }
+                    self.last_click = None;
+                    return AppAction::None;
+                }
+
+                let pos = self.screen_to_transcript_pos(mouse.column, mouse.row);
+                let now = Instant::now();
+                let is_double_click = self
+                    .last_click
+                    .is_some_and(|(at, prev)| prev == pos && at.elapsed() <= Duration::from_millis(400));
+
+                if is_double_click {
+                    self.last_click = None;
+                    if let Some((start_col, end_col)) = self.word_bounds_at(pos) {
+                        self.selection = Some(TextSelection {
+                            anchor: TranscriptPos {
+                                line: pos.line,
+                                col: start_col,
+                            },
+                            focus: TranscriptPos {
+                                line: pos.line,
+                                col: end_col,
+                            },
+                            dragging: false,
+                        });
+                        self.dirty = true;
+                        if let Some(selected) = self.extract_selection_text() {
+                            let count = selected.chars().count();
+                            self.set_toast(format!("Copied {count} chars to clipboard"));
+                            return AppAction::CopyClipboard(selected);
+                        }
+                    }
+                    return AppAction::None;
+                }
+
+                self.last_click = Some((now, pos));
+                self.selection = Some(TextSelection {
+                    anchor: pos,
+                    focus: pos,
+                    dragging: true,
+                });
+                self.dirty = true;
+                AppAction::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(sel) = self.selection else {
+                    return AppAction::None;
+                };
+                if !sel.dragging || rect.width == 0 || rect.height == 0 {
+                    return AppAction::None;
+                }
+                if mouse.row < rect.y {
+                    self.scroll_up(1);
+                } else if mouse.row >= rect.y + rect.height {
+                    self.scroll_down(1);
+                }
+                let pos = self.screen_to_transcript_pos(mouse.column, mouse.row);
+                if let Some(sel_mut) = &mut self.selection {
+                    sel_mut.focus = pos;
+                }
+                self.dirty = true;
+                AppAction::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(mut sel) = self.selection else {
+                    return AppAction::None;
+                };
+                if !sel.dragging {
+                    return AppAction::None;
+                }
+                sel.dragging = false;
+                if rect.width > 0 && rect.height > 0 {
+                    sel.focus = self.screen_to_transcript_pos(mouse.column, mouse.row);
+                }
+                if sel.is_non_empty() {
+                    self.selection = Some(sel);
+                    self.dirty = true;
+                    if let Some(selected) = self.extract_selection_text() {
+                        let count = selected.chars().count();
+                        self.set_toast(format!("Copied {count} chars to clipboard"));
+                        return AppAction::CopyClipboard(selected);
+                    }
+                } else {
+                    self.selection = None;
+                    self.dirty = true;
+                }
+                AppAction::None
+            }
+            _ => AppAction::None,
+        }
+    }
+
+    fn screen_to_transcript_pos(&self, screen_x: u16, screen_y: u16) -> TranscriptPos {
+        let rect = self.transcript_rect;
+        let clamped_x = screen_x.clamp(rect.x, rect.x + rect.width.saturating_sub(1));
+        let clamped_y = screen_y.clamp(rect.y, rect.y + rect.height.saturating_sub(1));
+        let col = (clamped_x - rect.x) as usize;
+        let max_line = self.last_total_lines.saturating_sub(1);
+        let line = (self.scroll_offset + (clamped_y - rect.y) as usize).min(max_line);
+        TranscriptPos { line, col }
+    }
+
+    fn rendered_transcript_line(&mut self, target_line: usize) -> Option<String> {
+        let width = self.last_content_width.max(10);
+        let num_blocks = self.blocks.len();
+        let mut cursor = 0usize;
+        for (idx, block) in self.blocks.iter_mut().enumerate() {
+            let lines = block.render_lines(width);
+            let len = lines.len();
+            if target_line >= cursor && target_line < cursor + len {
+                return Some(lines[target_line - cursor].to_string());
+            }
+            cursor += len;
+            if idx + 1 < num_blocks {
+                if target_line == cursor {
+                    return Some(String::new());
+                }
+                cursor += 1;
+            }
+        }
+        None
+    }
+
+    fn word_bounds_at(&mut self, pos: TranscriptPos) -> Option<(usize, usize)> {
+        let line_text = self.rendered_transcript_line(pos.line)?;
+        let mut cells: Vec<(usize, usize, char)> = Vec::new();
+        let mut col = 0usize;
+        for ch in line_text.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let end = col + w.saturating_sub(1);
+            cells.push((col, end, ch));
+            col += w;
+        }
+        let target_idx = cells
+            .iter()
+            .position(|&(s, e, _)| pos.col >= s && pos.col <= e)?;
+        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+        let target_is_word = is_word(cells[target_idx].2);
+        if cells[target_idx].2.is_whitespace() {
+            return None;
+        }
+        let mut left = target_idx;
+        while left > 0 && is_word(cells[left - 1].2) == target_is_word && !cells[left - 1].2.is_whitespace() {
+            left -= 1;
+        }
+        let mut right = target_idx;
+        while right + 1 < cells.len()
+            && is_word(cells[right + 1].2) == target_is_word
+            && !cells[right + 1].2.is_whitespace()
+        {
+            right += 1;
+        }
+        Some((cells[left].0, cells[right].1))
+    }
+
+    /// Extract the selected text from the rendered transcript across all selected lines.
+    pub fn extract_selection_text(&mut self) -> Option<String> {
+        let sel = self.selection?;
+        let (start, end) = sel.ordered();
+        let mut out_lines = Vec::with_capacity(end.line - start.line + 1);
+
+        for line_idx in start.line..=end.line {
+            let text = self.rendered_transcript_line(line_idx).unwrap_or_default();
+            let col_start = if line_idx == start.line { start.col } else { 0 };
+            let col_end = if line_idx == end.line {
+                end.col
+            } else {
+                usize::MAX
+            };
+            let sliced = slice_by_display_cols(&text, col_start, col_end);
+            out_lines.push(sliced.trim_end().to_string());
+        }
+
+        let joined = out_lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
         }
     }
 
@@ -721,9 +976,10 @@ impl AppState {
                     self.push_notice(
                         NoticeKind::Info,
                         "Commands: /help, /clear, /copy, /quit\n\
+                         Selection: Click+drag or double-click text in transcript to select & auto-copy\n\
                          Keys: Enter=send | Shift+Enter / Alt+Enter / Ctrl+J=newline | \
                          Esc / Ctrl+C=cancel turn (Ctrl+C idle=quit) | Ctrl+T=toggle thinking | \
-                         Ctrl+O=toggle tool output | Ctrl+Y=copy last response | \
+                         Ctrl+O=toggle tool output | Ctrl+Y=copy selection or last response | \
                          PgUp/PgDn / Mouse Wheel=scroll | Ctrl+End=jump bottom",
                     );
                     self.scroll_to_bottom();
@@ -736,6 +992,7 @@ impl AppState {
                     }
                     self.composer.clear();
                     self.blocks.clear();
+                    self.selection = None;
                     self.telemetry = None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
@@ -973,4 +1230,27 @@ impl AppState {
             }
         }
     }
+}
+
+fn slice_by_display_cols(line: &str, col_start: usize, col_end_inclusive: usize) -> String {
+    if col_start > col_end_inclusive {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let char_end = col + w.saturating_sub(1);
+        if w > 0 && char_end >= col_start && col <= col_end_inclusive {
+            out.push(ch);
+        } else if w == 0 && !out.is_empty() && col <= col_end_inclusive {
+            // Preserve zero-width combining characters attached to already-included characters.
+            out.push(ch);
+        }
+        col += w;
+        if col > col_end_inclusive {
+            break;
+        }
+    }
+    out
 }
