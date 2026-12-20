@@ -99,7 +99,7 @@ sequenceDiagram
     loop SSE Chunks
         vLLM-->>Agent: delta (reasoning / content / tool_calls)
         Agent-->>TUI: AgentEvent::ReasoningDelta / ContentDelta
-        Note over TUI: Coalesce deltas; redraw at <= 33ms tick
+        Note over TUI: Coalesce deltas - redraw at <= 33ms tick
     end
     Agent->>Tool: Execute bash / fs / webfetch / explore / question
     Tool-->>Agent: Progress / Result (or oneshot QuestionResponse)
