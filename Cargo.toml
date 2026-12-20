@@ -3,6 +3,10 @@ name = "agent"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/soccasys/agent"
+readme = "README.md"
+keywords = ["llm", "agent", "vllm", "tui", "ratatui"]
+categories = ["command-line-utilities", "development-tools"]
 description = "Single-binary Rust terminal agent for local OpenAI-compatible vLLM servers with ratatui streaming Markdown and a native Linux namespace sandbox"
 
 [dependencies]

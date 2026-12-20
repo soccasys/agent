@@ -164,6 +164,10 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       ├── ci.yml               # Linux CI: unprivileged userns check, cargo test --locked, clippy
+│       └── release.yml          # Tagged v* builds (Linux x86_64 & aarch64), SHA256SUMS, draft GitHub Release
 ├── Cargo.toml
 ├── LICENSE
 ├── src/
