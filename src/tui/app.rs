@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::agent::AgentEvent;
 use crate::markdown::{BlockRenderCache, pad_surface_line, render_markdown, wrap_plain_text};
+use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
 use crate::theme;
 
@@ -17,6 +18,7 @@ pub enum AgentUiStatus {
     Thinking,
     Streaming,
     RunningBash(String),
+    AwaitingQuestion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub enum NoticeKind {
 pub enum AppAction {
     None,
     SubmitPrompt(String),
+    SubmitQuestion(QuestionResponse),
     CancelTurn,
     ClearHistory,
     CopyClipboard(String),
@@ -76,6 +79,12 @@ pub enum TranscriptBlock {
         output: String,
         truncated: bool,
         collapsed: bool,
+        version: u64,
+        cache: BlockRenderCache,
+    },
+    QuestionSummary {
+        answers: Vec<QuestionAnswer>,
+        dismissed: bool,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -302,6 +311,76 @@ impl TranscriptBlock {
                 ));
                 lines
             }),
+            TranscriptBlock::QuestionSummary {
+                answers,
+                dismissed,
+                version,
+                cache,
+            } => cache.get_or_render(w, false, *version, |width, _| {
+                let width = width as usize;
+                let bg = theme::BG_SURFACE;
+                let bar = Style::default().fg(theme::ACCENT_HEADING).bg(bg);
+                let mut lines = vec![pad_surface_line(
+                    vec![Span::styled("▎", bar)],
+                    width,
+                    bg,
+                )];
+                if *dismissed {
+                    lines.push(pad_surface_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled(
+                                "Question dismissed",
+                                Style::default()
+                                    .fg(theme::FG_MUTED)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ],
+                        width,
+                        bg,
+                    ));
+                } else {
+                    for (i, ans) in answers.iter().enumerate() {
+                        if i > 0 {
+                            lines.push(pad_surface_line(
+                                vec![Span::styled("▎", bar)],
+                                width,
+                                bg,
+                            ));
+                        }
+                        let header = format!("[{}] {}", ans.header, ans.question);
+                        lines.extend(wrap_plain_text(
+                            &header,
+                            width,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                        let answer_str = if ans.selected.is_empty() {
+                            "(no selection)".to_string()
+                        } else {
+                            ans.selected.join(", ")
+                        };
+                        lines.extend(wrap_plain_text(
+                            &answer_str,
+                            width,
+                            "▎ → ",
+                            Style::default().fg(theme::ACCENT_CODE).bg(bg),
+                            Style::default()
+                                .fg(theme::FG_BRIGHT)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                }
+                lines.push(pad_surface_line(
+                    vec![Span::styled("▎", bar)],
+                    width,
+                    bg,
+                ));
+                lines
+            }),
             TranscriptBlock::Notice {
                 kind,
                 text,
@@ -468,6 +547,211 @@ impl TextSelection {
     }
 }
 
+/// Interactive state for an active `question` tool prompt rendered in the TUI.
+#[derive(Debug, Clone)]
+pub struct QuestionPromptState {
+    pub call_id: String,
+    pub questions: Vec<QuestionItem>,
+    pub current: usize,
+    /// Highlighted option index per question (`options.len()` is the built-in "Type your own answer" row).
+    pub cursors: Vec<usize>,
+    /// Selected option indices per question.
+    pub selected: Vec<Vec<usize>>,
+    /// Free-form custom answer text per question.
+    pub custom_text: Vec<String>,
+    /// Whether the user has completed/answered each question in the batch.
+    pub answered: Vec<bool>,
+    /// Whether keyboard focus is currently inside the "Type your own answer" text field.
+    pub typing_custom: bool,
+}
+
+impl QuestionPromptState {
+    pub fn new(call_id: String, questions: Vec<QuestionItem>) -> Self {
+        let n = questions.len();
+        Self {
+            call_id,
+            questions,
+            current: 0,
+            cursors: vec![0; n],
+            selected: vec![Vec::new(); n],
+            custom_text: vec![String::new(); n],
+            answered: vec![false; n],
+            typing_custom: false,
+        }
+    }
+
+    pub fn current_item(&self) -> &QuestionItem {
+        &self.questions[self.current]
+    }
+
+    /// Index of the automatically appended "Type your own answer" row for the current question.
+    pub fn custom_row_index(&self) -> usize {
+        self.questions[self.current].options.len()
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.questions[self.current].options.len() + 1
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.typing_custom {
+            let single_line = text.replace(['\r', '\n'], " ");
+            self.custom_text[self.current].push_str(&single_line);
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<QuestionResponse> {
+        if self.typing_custom {
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    self.typing_custom = false;
+                }
+                (KeyCode::Enter, _) => {
+                    let typed = self.custom_text[self.current].trim().to_string();
+                    self.typing_custom = false;
+                    if !typed.is_empty() {
+                        let custom_idx = self.custom_row_index();
+                        if self.current_item().multiple {
+                            if !self.selected[self.current].contains(&custom_idx) {
+                                self.selected[self.current].push(custom_idx);
+                            }
+                            self.answered[self.current] = true;
+                            return self.advance_or_submit();
+                        } else {
+                            self.selected[self.current] = vec![custom_idx];
+                            self.answered[self.current] = true;
+                            return self.advance_or_submit();
+                        }
+                    }
+                }
+                (KeyCode::Backspace, _) => {
+                    self.custom_text[self.current].pop();
+                }
+                (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                    self.custom_text[self.current].push(c);
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        let total = self.total_rows();
+        let custom_idx = self.custom_row_index();
+        let is_multi = self.current_item().multiple;
+
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => return Some(QuestionResponse::Dismissed),
+            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                let c = &mut self.cursors[self.current];
+                *c = if *c == 0 { total - 1 } else { *c - 1 };
+            }
+            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                let c = &mut self.cursors[self.current];
+                *c = (*c + 1) % total;
+            }
+            (KeyCode::Tab, KeyModifiers::NONE) | (KeyCode::Right, _) if self.questions.len() > 1 => {
+                self.current = (self.current + 1) % self.questions.len();
+            }
+            (KeyCode::BackTab, _) | (KeyCode::Left, _) if self.questions.len() > 1 => {
+                self.current = if self.current == 0 {
+                    self.questions.len() - 1
+                } else {
+                    self.current - 1
+                };
+            }
+            (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) => {
+                let idx = (ch as usize) - ('1' as usize);
+                if idx < total {
+                    self.cursors[self.current] = idx;
+                    if idx == custom_idx {
+                        self.typing_custom = true;
+                    } else if is_multi {
+                        toggle_index(&mut self.selected[self.current], idx);
+                    } else {
+                        self.selected[self.current] = vec![idx];
+                        self.answered[self.current] = true;
+                        return self.advance_or_submit();
+                    }
+                }
+            }
+            (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                let cursor = self.cursors[self.current];
+                if cursor == custom_idx {
+                    self.typing_custom = true;
+                } else if is_multi {
+                    toggle_index(&mut self.selected[self.current], cursor);
+                }
+            }
+            (KeyCode::Enter, _) => {
+                let cursor = self.cursors[self.current];
+                if cursor == custom_idx {
+                    self.typing_custom = true;
+                    return None;
+                }
+                if is_multi {
+                    if self.selected[self.current].is_empty() {
+                        self.selected[self.current].push(cursor);
+                    }
+                    self.answered[self.current] = true;
+                    return self.advance_or_submit();
+                } else {
+                    self.selected[self.current] = vec![cursor];
+                    self.answered[self.current] = true;
+                    return self.advance_or_submit();
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn advance_or_submit(&mut self) -> Option<QuestionResponse> {
+        // Move to the next unanswered question if any remain.
+        if let Some(next) = (0..self.questions.len())
+            .map(|offset| (self.current + 1 + offset) % self.questions.len())
+            .find(|&idx| !self.answered[idx])
+        {
+            self.current = next;
+            return None;
+        }
+        Some(QuestionResponse::Answered(self.build_answers()))
+    }
+
+    fn build_answers(&self) -> Vec<QuestionAnswer> {
+        self.questions
+            .iter()
+            .enumerate()
+            .map(|(qi, item)| {
+                let custom_idx = item.options.len();
+                let mut labels = Vec::new();
+                for &sel_idx in &self.selected[qi] {
+                    if sel_idx < item.options.len() {
+                        labels.push(item.options[sel_idx].label.clone());
+                    } else if sel_idx == custom_idx {
+                        let typed = self.custom_text[qi].trim();
+                        if !typed.is_empty() {
+                            labels.push(typed.to_string());
+                        }
+                    }
+                }
+                QuestionAnswer {
+                    header: item.header.clone(),
+                    question: item.question.clone(),
+                    selected: labels,
+                }
+            })
+            .collect()
+    }
+}
+
+fn toggle_index(vec: &mut Vec<usize>, idx: usize) {
+    if let Some(pos) = vec.iter().position(|&v| v == idx) {
+        vec.remove(pos);
+    } else {
+        vec.push(idx);
+    }
+}
+
 pub struct AppState {
     pub model: String,
     pub base_url: String,
@@ -476,6 +760,7 @@ pub struct AppState {
     pub status: AgentUiStatus,
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
+    pub active_question: Option<QuestionPromptState>,
     pub scroll_offset: usize,
     pub follow_bottom: bool,
     pub last_total_lines: usize,
@@ -507,6 +792,7 @@ impl AppState {
             status: AgentUiStatus::Idle,
             blocks: Vec::new(),
             composer: ComposerState::default(),
+            active_question: None,
             scroll_offset: 0,
             follow_bottom: true,
             last_total_lines: 0,
@@ -540,6 +826,13 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         self.status != AgentUiStatus::Idle
+    }
+
+    pub fn open_question(&mut self, call_id: String, questions: Vec<QuestionItem>) {
+        self.finalize_active_streaming_blocks();
+        self.active_question = Some(QuestionPromptState::new(call_id, questions));
+        self.status = AgentUiStatus::AwaitingQuestion;
+        self.dirty = true;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
@@ -654,14 +947,42 @@ impl AppState {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> AppAction {
-        match (key.code, key.modifiers) {
-            // Instant cancellation when busy, quit when idle.
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                if self.is_busy() {
-                    return AppAction::CancelTurn;
-                }
-                return AppAction::Quit;
+        // Ctrl+C always cancels an active turn (including an active question prompt).
+        if matches!((key.code, key.modifiers), (KeyCode::Char('c'), KeyModifiers::CONTROL)) {
+            if self.is_busy() {
+                self.active_question = None;
+                return AppAction::CancelTurn;
             }
+            return AppAction::Quit;
+        }
+
+        // Route keyboard input into the interactive question prompt when active.
+        if let Some(q) = &mut self.active_question {
+            match (key.code, key.modifiers) {
+                (KeyCode::PageUp, _) => {
+                    let step = self.last_viewport_height.saturating_sub(2).max(5);
+                    self.scroll_up(step);
+                    return AppAction::None;
+                }
+                (KeyCode::PageDown, _) => {
+                    let step = self.last_viewport_height.saturating_sub(2).max(5);
+                    self.scroll_down(step);
+                    return AppAction::None;
+                }
+                _ => {
+                    let maybe_resp = q.handle_key(key);
+                    self.dirty = true;
+                    if let Some(resp) = maybe_resp {
+                        self.active_question = None;
+                        self.status = AgentUiStatus::Thinking;
+                        return AppAction::SubmitQuestion(resp);
+                    }
+                    return AppAction::None;
+                }
+            }
+        }
+
+        match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 if self.is_busy() {
                     return AppAction::CancelTurn;
@@ -801,6 +1122,11 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if let Some(q) = &mut self.active_question {
+            q.handle_paste(text);
+            self.dirty = true;
+            return;
+        }
         self.selection = None;
         self.composer.insert_str(text);
         self.dirty = true;
@@ -1214,6 +1540,16 @@ impl AppState {
                     });
                 }
             }
+            AgentEvent::QuestionAnswered { answers, dismissed } => {
+                self.active_question = None;
+                self.status = AgentUiStatus::Thinking;
+                self.blocks.push(TranscriptBlock::QuestionSummary {
+                    answers,
+                    dismissed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
             AgentEvent::TurnUsage {
                 prompt_tokens,
                 completion_tokens,
@@ -1252,14 +1588,17 @@ impl AppState {
                 );
             }
             AgentEvent::TurnCancelled => {
+                self.active_question = None;
                 self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Warning, "Turn cancelled by user.");
             }
             AgentEvent::TurnError(err) => {
+                self.active_question = None;
                 self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Error, err);
             }
             AgentEvent::TurnFinished => {
+                self.active_question = None;
                 self.finalize_active_streaming_blocks();
                 self.status = AgentUiStatus::Idle;
             }

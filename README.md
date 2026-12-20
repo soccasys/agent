@@ -8,7 +8,8 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Rich Streaming Markdown TUI:** Built with `ratatui`, `pulldown-cmark`, and `syntect` for responsive, flicker-free rendering of headings, lists, tables, and syntax-highlighted fenced code blocks as tokens stream in.
 - **Collapsible Reasoning Traces:** Streams model thinking (`reasoning`, `reasoning_content`, or `<think>...</think>`) into a distinct dimmed, collapsible block separate from the final Markdown answer.
 - **Zero-Dependency Native Linux Sandbox:** Runs each `bash` tool call in a fresh unprivileged Linux namespace container (`pivot_root` + minimal `/dev` via `nix`, no Docker/Podman/bwrap required) with only the project directory writable at `/work`, system directories and container root read-only, `$HOME` hidden, and network isolated by default.
-- **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
+- **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 + desktop clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
+- **Interactive `question` Tool:** Lets the model pause and ask structured single-select, multi-select, or batched clarifying questions directly in the TUI—complete with descriptions, quick number selection, and an automatic `"Type your own answer"` free-form option.
 
 ## Quick Start
 
@@ -82,6 +83,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 - **Collapse / Expand:** `Ctrl+T` toggles reasoning blocks; `Ctrl+O` toggles tool output previews.
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
+- **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
 - **Slash Commands:** `/help`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
@@ -103,6 +105,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 │   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
 │   ├── agent.rs                 # Agentic turn loop, tool orchestration, cancellation-safe history
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
+│   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting
 │   ├── theme.rs                 # Minimalist dark true-color palette shared by Markdown & TUI
 │   ├── sandbox/
 │   │   ├── mod.rs               # SandboxHost bounded runner, timeouts, middle/head truncation

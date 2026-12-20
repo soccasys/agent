@@ -9,6 +9,10 @@ use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, Role, StreamDelta, ToolCall, ToolCallAssembler,
     ToolDefinition, Usage,
 };
+use crate::question::{
+    QuestionAnswer, QuestionArgs, QuestionPrompter, QuestionResponse, format_answers_for_llm,
+    question_tool_definition, validate_question_args,
+};
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
 
 #[derive(Debug, Clone)]
@@ -37,6 +41,10 @@ pub enum AgentEvent {
         output_preview: String,
         truncated: bool,
     },
+    QuestionAnswered {
+        answers: Vec<QuestionAnswer>,
+        dismissed: bool,
+    },
     TurnUsage {
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -62,6 +70,7 @@ pub struct AgentOptions {
 pub struct Agent {
     llm: Arc<dyn LlmClient>,
     tools: Arc<dyn ToolExecutor>,
+    prompter: Option<Arc<dyn QuestionPrompter>>,
     options: AgentOptions,
     tool_defs: Vec<ToolDefinition>,
     messages: Vec<ChatMessage>,
@@ -78,6 +87,29 @@ impl Agent {
         Self {
             llm,
             tools,
+            prompter: None,
+            options,
+            tool_defs,
+            messages,
+        }
+    }
+
+    /// Construct an interactive `Agent` with both `bash` and `question` tools enabled.
+    pub fn with_question_prompter(
+        llm: Arc<dyn LlmClient>,
+        tools: Arc<dyn ToolExecutor>,
+        prompter: Arc<dyn QuestionPrompter>,
+        options: AgentOptions,
+    ) -> Self {
+        let tool_defs = vec![
+            bash_tool_definition(options.allow_network),
+            question_tool_definition(),
+        ];
+        let messages = vec![ChatMessage::system(options.system_prompt.clone())];
+        Self {
+            llm,
+            tools,
+            prompter: Some(prompter),
             options,
             tool_defs,
             messages,
@@ -285,30 +317,102 @@ impl Agent {
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
-        if tc.function.name != "bash" {
-            let msg = format!(
-                "Error: unknown tool '{}'. Only the 'bash' tool is available.",
-                tc.function.name
-            );
-            let _ = events
-                .send(AgentEvent::ToolStarted {
-                    call_id: tc.id.clone(),
-                    command: format!("<unknown tool: {}>", tc.function.name),
-                })
-                .await;
-            let _ = events
-                .send(AgentEvent::ToolFinished {
-                    call_id: tc.id.clone(),
-                    command: format!("<unknown tool: {}>", tc.function.name),
-                    status: ToolRunStatus::ExitCode(1),
-                    exit_code: Some(1),
-                    duration: Duration::ZERO,
-                    output_preview: msg.clone(),
-                    truncated: false,
-                })
-                .await;
+        match tc.function.name.as_str() {
+            "bash" => self.execute_bash_tool(tc, cancel, events).await,
+            "question" => self.execute_question_tool(tc, cancel, events).await,
+            other => {
+                let msg = format!(
+                    "Error: unknown tool '{other}'. Available tools: {}.",
+                    if self.prompter.is_some() {
+                        "bash, question"
+                    } else {
+                        "bash"
+                    }
+                );
+                let _ = events
+                    .send(AgentEvent::ToolStarted {
+                        call_id: tc.id.clone(),
+                        command: format!("<unknown tool: {other}>"),
+                    })
+                    .await;
+                let _ = events
+                    .send(AgentEvent::ToolFinished {
+                        call_id: tc.id.clone(),
+                        command: format!("<unknown tool: {other}>"),
+                        status: ToolRunStatus::ExitCode(1),
+                        exit_code: Some(1),
+                        duration: Duration::ZERO,
+                        output_preview: msg.clone(),
+                        truncated: false,
+                    })
+                    .await;
+                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg))
+            }
+        }
+    }
+
+    async fn execute_question_tool(
+        &self,
+        tc: &ToolCall,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(prompter) = &self.prompter else {
+            let msg = "Error: 'question' tool is not available in non-interactive mode.".to_string();
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+        };
+
+        let parsed: QuestionArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(args) => args,
+            Err(err) => {
+                let msg = format!(
+                    "Error: invalid JSON arguments for 'question' tool: {err}. Raw arguments: {}",
+                    tc.function.arguments
+                );
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+            }
+        };
+
+        if let Err(err) = validate_question_args(&parsed) {
+            let msg = format!("Error: invalid 'question' tool parameters: {err}");
             return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
         }
+
+        let response = prompter
+            .ask(tc.id.clone(), parsed.questions, cancel)
+            .await;
+
+        match &response {
+            QuestionResponse::Answered(answers) => {
+                let _ = events
+                    .send(AgentEvent::QuestionAnswered {
+                        answers: answers.clone(),
+                        dismissed: false,
+                    })
+                    .await;
+                let formatted = format_answers_for_llm(&response);
+                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), formatted))
+            }
+            QuestionResponse::Dismissed => {
+                let _ = events
+                    .send(AgentEvent::QuestionAnswered {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    })
+                    .await;
+                let formatted = format_answers_for_llm(&response);
+                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), formatted))
+            }
+            QuestionResponse::Cancelled => ToolStepOutcome::Cancelled,
+        }
+    }
+
+    async fn execute_bash_tool(
+        &self,
+        tc: &ToolCall,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
 
         let parsed: BashToolArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(args) => args,
@@ -675,5 +779,75 @@ mod tests {
             }
         }
         assert!(saw_limit);
+    }
+
+    struct MockPrompter {
+        response: QuestionResponse,
+    }
+
+    #[async_trait]
+    impl QuestionPrompter for MockPrompter {
+        async fn ask(
+            &self,
+            _call_id: String,
+            _questions: Vec<crate::question::QuestionItem>,
+            _cancel: CancellationToken,
+        ) -> QuestionResponse {
+            self.response.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn question_tool_returns_user_answers_and_maintains_valid_history() {
+        let args = serde_json::json!({
+            "questions": [{
+                "header": "Database",
+                "question": "Which database?",
+                "options": [
+                    {"label": "SQLite", "description": "Embedded file DB"},
+                    {"label": "Postgres", "description": "Server DB"}
+                ]
+            }]
+        })
+        .to_string();
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("call_q1".into()),
+                name: Some("question".into()),
+                arguments: Some(args),
+            })],
+            vec![Ok(StreamDelta::Content("Great, using SQLite.".into()))],
+        ]));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let prompter = Arc::new(MockPrompter {
+            response: QuestionResponse::Answered(vec![QuestionAnswer {
+                header: "Database".into(),
+                question: "Which database?".into(),
+                selected: vec!["SQLite".into()],
+            }]),
+        });
+
+        let mut agent = Agent::with_question_prompter(llm, tools, prompter, test_opts(5));
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("pick a db".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let tool_msg = &agent.messages()[3];
+        assert_eq!(tool_msg.role, Role::Tool);
+        assert!(tool_msg.content.as_deref().unwrap().contains("SQLite"));
+
+        let mut saw_answered = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::QuestionAnswered { dismissed: false, .. }) {
+                saw_answered = true;
+            }
+        }
+        assert!(saw_answered);
     }
 }

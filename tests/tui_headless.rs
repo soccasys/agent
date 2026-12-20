@@ -5,6 +5,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use agent::agent::AgentEvent;
+use agent::question::{QuestionAnswer, QuestionItem, QuestionOption, QuestionResponse};
 use agent::sandbox::ToolRunStatus;
 use agent::theme;
 use agent::tui::app::{AppAction, AppState};
@@ -263,4 +264,112 @@ fn mouse_drag_selection_highlights_and_copies_console_text() {
         oy + 2,
     ));
     assert_eq!(dbl, AppAction::CopyClipboard("delta".into()));
+}
+
+#[test]
+fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
+    let mut state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    let questions = vec![
+        QuestionItem {
+            header: "Storage".into(),
+            question: "Which storage backend should we use?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "SQLite (Recommended)".into(),
+                    description: "Embedded local file database".into(),
+                },
+                QuestionOption {
+                    label: "Postgres".into(),
+                    description: "Client-server SQL database".into(),
+                },
+            ],
+            multiple: false,
+        },
+        QuestionItem {
+            header: "Features".into(),
+            question: "Select optional features to include:".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Metrics".into(),
+                    description: "Prometheus metrics endpoint".into(),
+                },
+                QuestionOption {
+                    label: "Tracing".into(),
+                    description: "OpenTelemetry spans".into(),
+                },
+            ],
+            multiple: true,
+        },
+    ];
+
+    state.open_question("call_q".into(), questions.clone());
+
+    let backend = TestBackend::new(90, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen1 = buffer_text(&terminal);
+    assert!(screen1.contains("[1/2]"));
+    assert!(screen1.contains("Storage"));
+    assert!(screen1.contains("SQLite (Recommended)"));
+    assert!(screen1.contains("Type your own answer"));
+
+    // Select option 1 ("SQLite (Recommended)") with Enter -> advances to Q2
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(state.active_question.as_ref().unwrap().current, 1);
+
+    // On Q2 (multi-select): toggle "Metrics" (index 0) with Space, move down to custom row (index 2), type custom answer
+    state.handle_key_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)); // enter custom input mode
+    assert!(state.active_question.as_ref().unwrap().typing_custom);
+    state.handle_paste("Audit Log");
+    let submitted = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(
+        submitted,
+        AppAction::SubmitQuestion(QuestionResponse::Answered(vec![
+            QuestionAnswer {
+                header: "Storage".into(),
+                question: "Which storage backend should we use?".into(),
+                selected: vec!["SQLite (Recommended)".into()],
+            },
+            QuestionAnswer {
+                header: "Features".into(),
+                question: "Select optional features to include:".into(),
+                selected: vec!["Metrics".into(), "Audit Log".into()],
+            },
+        ]))
+    );
+    assert!(state.active_question.is_none());
+
+    // Applying QuestionAnswered appends the summary card to the transcript
+    if let AppAction::SubmitQuestion(QuestionResponse::Answered(answers)) = submitted {
+        state.apply_agent_event(AgentEvent::QuestionAnswered {
+            answers,
+            dismissed: false,
+        });
+    }
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after = buffer_text(&terminal);
+    assert!(after.contains("SQLite (Recommended)"));
+    assert!(after.contains("Metrics, Audit Log"));
+
+    // Dismissing via Esc yields Dismissed
+    state.open_question("call_q2".into(), questions);
+    let dismissed = state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        dismissed,
+        AppAction::SubmitQuestion(QuestionResponse::Dismissed)
+    );
 }

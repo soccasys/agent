@@ -7,8 +7,9 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::markdown::{pad_surface_line, wrap_plain_text};
 use crate::theme;
-use crate::tui::app::{AgentUiStatus, AppState};
+use crate::tui::app::{AgentUiStatus, AppState, QuestionPromptState};
 
 pub const MIN_TERMINAL_WIDTH: u16 = 40;
 pub const MIN_TERMINAL_HEIGHT: u16 = 10;
@@ -26,23 +27,34 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
         return;
     }
 
-    let composer_input_lines = state.composer.line_count().clamp(1, 6) as u16;
-    // Top pad (1) + input lines + spacer/footer (2) + bottom margin (1)
-    let composer_height = composer_input_lines + 3;
+    let bottom_panel_height = if let Some(q) = &state.active_question {
+        let content_w = area.width.saturating_sub(7).max(16) as usize;
+        let needed = estimate_question_panel_height(q, content_w);
+        // Never starve the transcript viewport; cap panel to at most 65% of terminal height.
+        let max_h = ((area.height as usize * 65) / 100).max(7);
+        needed.min(max_h) as u16
+    } else {
+        let composer_input_lines = state.composer.line_count().clamp(1, 6) as u16;
+        composer_input_lines + 3
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),              // Subtle top breathing room
-            Constraint::Min(3),                 // Transcript viewport
-            Constraint::Length(1),              // Gap above composer
-            Constraint::Length(composer_height), // Borderless surface composer
-            Constraint::Length(1),              // Bottom status strip
+            Constraint::Length(1),                   // Subtle top breathing room
+            Constraint::Min(3),                      // Transcript viewport
+            Constraint::Length(1),                   // Gap above composer/question panel
+            Constraint::Length(bottom_panel_height), // Borderless composer or Question panel
+            Constraint::Length(1),                   // Bottom status strip
         ])
         .split(area);
 
     draw_transcript(frame, chunks[1], state);
-    draw_composer(frame, chunks[3], state);
+    if let Some(q) = &state.active_question {
+        draw_question_panel(frame, chunks[3], q);
+    } else {
+        draw_composer(frame, chunks[3], state);
+    }
     draw_status_bar(frame, chunks[4], state);
 }
 
@@ -336,6 +348,18 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 ),
             ]
         }
+        AgentUiStatus::AwaitingQuestion => vec![
+            Span::styled(
+                "Awaiting answer…",
+                Style::default()
+                    .fg(theme::ACCENT_HEADING)
+                    .bg(theme::BG_SURFACE),
+            ),
+            Span::styled(
+                " · Esc dismiss · Ctrl+C cancel",
+                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+            ),
+        ],
     };
     frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
 
@@ -346,6 +370,284 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             frame.set_cursor_position((cx, cy));
         }
     }
+}
+
+fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> usize {
+    let item = q.current_item();
+    let q_lines = wrap_plain_text(
+        &item.question,
+        content_w,
+        "",
+        Style::default(),
+        Style::default(),
+    )
+    .len()
+    .max(1);
+    // Header/tabs (1) + blank (1) + question + blank (1) + 2 rows per option + custom row (1) + blank (1) + footer (1) + pad (1)
+    1 + 1 + q_lines + 1 + (item.options.len() * 2) + 1 + 1 + 1 + 1
+}
+
+/// Elevated borderless question panel matching the minimalist dark aesthetic.
+fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptState) {
+    let side_margin = 2u16;
+    let panel = Rect {
+        x: area.x + side_margin,
+        y: area.y,
+        width: area.width.saturating_sub(side_margin * 2).max(10),
+        height: area.height,
+    };
+
+    let bg = theme::BG_SURFACE;
+    let highlight_bg = ratatui::style::Color::Rgb(34, 38, 52);
+
+    frame.render_widget(Block::default().style(Style::default().bg(bg)), panel);
+    let buf = frame.buffer_mut();
+    for y in panel.y..panel.y + panel.height {
+        buf[(panel.x, y)]
+            .set_symbol("┃")
+            .set_style(Style::default().fg(theme::ACCENT_HEADING).bg(bg));
+    }
+
+    let inner_x = panel.x + 2;
+    let inner_w = panel.width.saturating_sub(3);
+    if inner_w < 8 || panel.height < 4 {
+        return;
+    }
+
+    let item = q.current_item();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let width = inner_w as usize;
+
+    // 1. Header / batch tabs row
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    if q.questions.len() > 1 {
+        tab_spans.push(Span::styled(
+            format!("[{}/{}] ", q.current + 1, q.questions.len()),
+            Style::default()
+                .fg(theme::ACCENT_HEADING)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    for (idx, qi) in q.questions.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::styled("  ·  ", Style::default().fg(theme::FG_DIM).bg(bg)));
+        }
+        let check = if q.answered[idx] { "✓ " } else { "" };
+        let style = if idx == q.current {
+            Style::default()
+                .fg(theme::ACCENT_HEADING)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD)
+        } else if q.answered[idx] {
+            Style::default().fg(theme::ACCENT_GREEN).bg(bg)
+        } else {
+            Style::default().fg(theme::FG_MUTED).bg(bg)
+        };
+        tab_spans.push(Span::styled(format!("{check}{}", qi.header), style));
+    }
+    if item.multiple {
+        tab_spans.push(Span::styled(
+            "  (multi-select)",
+            Style::default().fg(theme::FG_DIM).bg(bg),
+        ));
+    }
+    lines.push(pad_surface_line(tab_spans, width, bg));
+    lines.push(pad_surface_line(vec![], width, bg));
+
+    // 2. Question prompt text
+    lines.extend(wrap_plain_text(
+        &item.question,
+        width,
+        "",
+        Style::default().bg(bg),
+        Style::default()
+            .fg(theme::FG_BRIGHT)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(pad_surface_line(vec![], width, bg));
+
+    // 3. Preset options + descriptions
+    let cursor = q.cursors[q.current];
+    let selected = &q.selected[q.current];
+
+    for (idx, opt) in item.options.iter().enumerate() {
+        let is_cur = idx == cursor;
+        let is_sel = selected.contains(&idx);
+        let row_bg = if is_cur { highlight_bg } else { bg };
+        let pointer = if is_cur { "▸ " } else { "  " };
+        let marker = if item.multiple {
+            if is_sel { "[x] " } else { "[ ] " }
+        } else if is_sel {
+            "● "
+        } else {
+            ""
+        };
+        let num = format!("{}. ", idx + 1);
+        let label_style = if is_cur {
+            Style::default()
+                .fg(theme::FG_BRIGHT)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if is_sel {
+            Style::default()
+                .fg(theme::ACCENT_CODE)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::FG_PRIMARY).bg(row_bg)
+        };
+        lines.push(pad_surface_line(
+            vec![
+                Span::styled(
+                    pointer.to_string(),
+                    Style::default().fg(theme::ACCENT_HEADING).bg(row_bg),
+                ),
+                Span::styled(num, Style::default().fg(theme::FG_DIM).bg(row_bg)),
+                Span::styled(
+                    marker.to_string(),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme::ACCENT_CODE
+                        } else {
+                            theme::FG_DIM
+                        })
+                        .bg(row_bg),
+                ),
+                Span::styled(opt.label.clone(), label_style),
+            ],
+            width,
+            row_bg,
+        ));
+        if !opt.description.trim().is_empty() {
+            lines.extend(wrap_plain_text(
+                &opt.description,
+                width,
+                "     ",
+                Style::default().bg(row_bg),
+                Style::default().fg(theme::FG_MUTED).bg(row_bg),
+            ));
+        }
+    }
+
+    // 4. Built-in "Type your own answer" row
+    let custom_idx = q.custom_row_index();
+    let is_custom_cur = cursor == custom_idx;
+    let custom_bg = if is_custom_cur || q.typing_custom {
+        highlight_bg
+    } else {
+        bg
+    };
+    let custom_line_idx = lines.len();
+    let custom_prefix = format!(
+        "{}{}. ",
+        if is_custom_cur || q.typing_custom {
+            "▸ "
+        } else {
+            "  "
+        },
+        custom_idx + 1
+    );
+    let custom_val = &q.custom_text[q.current];
+    let mut custom_spans = vec![Span::styled(
+        custom_prefix.clone(),
+        Style::default().fg(theme::ACCENT_HEADING).bg(custom_bg),
+    )];
+    let mut cursor_col_opt: Option<usize> = None;
+    if q.typing_custom {
+        custom_spans.push(Span::styled(
+            "Custom: ",
+            Style::default()
+                .fg(theme::ACCENT_BLUE)
+                .bg(custom_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        custom_spans.push(Span::styled(
+            custom_val.clone(),
+            Style::default().fg(theme::FG_BRIGHT).bg(custom_bg),
+        ));
+        cursor_col_opt = Some(
+            UnicodeWidthStr::width(custom_prefix.as_str())
+                + "Custom: ".len()
+                + UnicodeWidthStr::width(custom_val.as_str()),
+        );
+    } else if !custom_val.trim().is_empty() {
+        custom_spans.push(Span::styled(
+            format!("Type your own answer: {custom_val}"),
+            Style::default().fg(theme::ACCENT_CODE).bg(custom_bg),
+        ));
+    } else {
+        custom_spans.push(Span::styled(
+            "Type your own answer",
+            Style::default()
+                .fg(if is_custom_cur {
+                    theme::FG_BRIGHT
+                } else {
+                    theme::FG_MUTED
+                })
+                .bg(custom_bg)
+                .add_modifier(Modifier::ITALIC),
+        ));
+    }
+    lines.push(pad_surface_line(custom_spans, width, custom_bg));
+
+    let body_h = panel.height.saturating_sub(2) as usize;
+    let body_area = Rect {
+        x: inner_x,
+        y: panel.y + 1,
+        width: inner_w,
+        height: body_h as u16,
+    };
+
+    // Keep the currently focused row visible if the question panel had to cap height.
+    let scroll_y = if lines.len() > body_h {
+        let target_row = if is_custom_cur || q.typing_custom {
+            custom_line_idx
+        } else {
+            (4 + cursor * 2).min(lines.len().saturating_sub(1))
+        };
+        target_row.saturating_sub(body_h.saturating_sub(2)) as u16
+    } else {
+        0
+    };
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(bg))
+            .scroll((scroll_y, 0)),
+        body_area,
+    );
+
+    if let Some(col) = cursor_col_opt {
+        let cy_rel = custom_line_idx.saturating_sub(scroll_y as usize);
+        if cy_rel < body_h {
+            let cx = body_area.x + (col as u16).min(body_area.width.saturating_sub(1));
+            let cy = body_area.y + cy_rel as u16;
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+
+    // 5. Keybind hint footer inside panel
+    let hint = if q.typing_custom {
+        "Enter submit custom answer · Esc back to choices"
+    } else if item.multiple {
+        "↑↓ navigate · Space toggle · Enter confirm · 1-9 jump · Tab switch · Esc dismiss"
+    } else if q.questions.len() > 1 {
+        "↑↓ navigate · Enter select · 1-9 select · Tab switch · Esc dismiss"
+    } else {
+        "↑↓ navigate · Enter select · 1-9 select · Esc dismiss"
+    };
+    let footer_area = Rect {
+        x: inner_x,
+        y: panel.y + panel.height - 1,
+        width: inner_w,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(hint, Style::default().fg(theme::FG_DIM).bg(bg))),
+        footer_area,
+    );
 }
 
 fn draw_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {

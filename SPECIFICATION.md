@@ -109,6 +109,9 @@ stateDiagram-v2
   - `/clear`: Reset in-memory conversation history and clear the transcript viewport.
   - `/copy`: Copy the latest assistant response to the system clipboard.
   - `/quit` (or `/exit`): Terminate any active work cleanly and exit the TUI.
+- **FR-25 (Interactive `question` Tool):** In interactive TUI sessions, the agent exposes a built-in `question` tool allowing the model to ask one or more structured clarifying questions (`header`, `question`, `options: [{ label, description }]`, optional `multiple: bool`).
+  - *The "Why":* Rather than guessing ambiguous requirements or burying multiple questions inside long prose, structured prompts let the user resolve key choices in seconds.
+  - *The "What":* When invoked, the agent loop suspends and displays an interactive question panel in the TUI with single-select or multi-select controls, tab switching for batched questions, an automatically appended `"Type your own answer"` free-form entry, `Esc` to dismiss without answering, and `Ctrl+C` to cancel the turn. Submitted answers are rendered as a compact Q&A summary card in the transcript and returned to the LLM as the tool result.
 
 ### 3.6 UI/UX Standards & Guidelines
 
@@ -130,7 +133,7 @@ stateDiagram-v2
 The following capabilities are **deliberately out of scope** for v1 to keep the implementation lean, auditable, and focused:
 
 - **Persistent Sessions & History Storage:** No SQLite/JSONL history database, session picker, or cross-launch resume.
-- **Additional Built-In Tools or MCP Support:** No dedicated file-read/edit tools, LSP integration, web search, or Model Context Protocol (MCP) client/server orchestration—`bash` is the sole tool in v1.
+- **Additional Built-In Tools or MCP Support:** No dedicated file-read/edit tools, LSP integration, web search, or Model Context Protocol (MCP) client/server orchestration—`bash` and interactive `question` are the only built-in tools in v1.
 - **Per-Command Confirmation Prompts:** No interactive Allow/Deny modal or command allowlist engine; safety relies on the native container boundary and instant user abort.
 - **Multi-Agent Orchestration & Planning:** No background agent schedulers, task trackers, or multi-persona workflows.
 - **External Container Backends:** No Docker, Podman, or `bubblewrap` wrapper backends.

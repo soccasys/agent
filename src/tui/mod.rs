@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -18,11 +19,12 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions, UiCommand};
 use crate::llm::LlmClient;
+use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
 use crate::tui::app::{AppAction, AppState};
 
@@ -123,6 +125,41 @@ pub fn install_panic_hook() {
     }));
 }
 
+struct PendingQuestion {
+    call_id: String,
+    questions: Vec<QuestionItem>,
+    responder: oneshot::Sender<QuestionResponse>,
+}
+
+struct TuiQuestionPrompter {
+    tx: mpsc::Sender<PendingQuestion>,
+}
+
+#[async_trait]
+impl QuestionPrompter for TuiQuestionPrompter {
+    async fn ask(
+        &self,
+        call_id: String,
+        questions: Vec<QuestionItem>,
+        cancel: CancellationToken,
+    ) -> QuestionResponse {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let req = PendingQuestion {
+            call_id,
+            questions,
+            responder: resp_tx,
+        };
+        if self.tx.send(req).await.is_err() {
+            return QuestionResponse::Cancelled;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => QuestionResponse::Cancelled,
+            res = resp_rx => res.unwrap_or(QuestionResponse::Cancelled),
+        }
+    }
+}
+
 pub async fn run_tui(
     llm: Arc<dyn LlmClient>,
     tools: Arc<dyn ToolExecutor>,
@@ -144,13 +181,15 @@ pub async fn run_tui(
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
+    let (q_tx, mut q_rx) = mpsc::channel::<PendingQuestion>(4);
+    let prompter = Arc::new(TuiQuestionPrompter { tx: q_tx });
 
     // Shared active turn cancellation slot so Esc / Ctrl+C cancels immediately without queuing.
     let cancel_slot = Arc::new(std::sync::Mutex::new(Option::<CancellationToken>::None));
     let worker_cancel_slot = Arc::clone(&cancel_slot);
 
     let agent_handle = tokio::spawn(async move {
-        let mut agent = Agent::new(llm, tools, agent_opts);
+        let mut agent = Agent::with_question_prompter(llm, tools, prompter, agent_opts);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 UiCommand::SubmitPrompt(prompt) => {
@@ -167,6 +206,7 @@ pub async fn run_tui(
         }
     });
 
+    let mut pending_question_responder: Option<oneshot::Sender<QuestionResponse>> = None;
     let mut term_events = EventStream::new();
     let mut render_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 FPS coalescing
     render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -186,11 +226,22 @@ pub async fn run_tui(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                if let Some(resp_tx) = pending_question_responder.take() {
+                    let _ = resp_tx.send(QuestionResponse::Cancelled);
+                }
                 if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
                     tok.cancel();
                 }
                 let _ = cmd_tx.send(UiCommand::Shutdown).await;
                 break;
+            }
+            maybe_q = q_rx.recv() => {
+                if let Some(pending) = maybe_q {
+                    pending_question_responder = Some(pending.responder);
+                    state.open_question(pending.call_id, pending.questions);
+                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    state.dirty = false;
+                }
             }
             maybe_ev = ev_rx.recv() => {
                 match maybe_ev {
@@ -212,7 +263,15 @@ pub async fn run_tui(
                             AppAction::SubmitPrompt(prompt) => {
                                 let _ = cmd_tx.send(UiCommand::SubmitPrompt(prompt)).await;
                             }
+                            AppAction::SubmitQuestion(resp) => {
+                                if let Some(resp_tx) = pending_question_responder.take() {
+                                    let _ = resp_tx.send(resp);
+                                }
+                            }
                             AppAction::CancelTurn => {
+                                if let Some(resp_tx) = pending_question_responder.take() {
+                                    let _ = resp_tx.send(QuestionResponse::Cancelled);
+                                }
                                 if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
                                     tok.cancel();
                                 }
@@ -224,6 +283,9 @@ pub async fn run_tui(
                                 let _ = write_osc52_clipboard(&text);
                             }
                             AppAction::Quit => {
+                                if let Some(resp_tx) = pending_question_responder.take() {
+                                    let _ = resp_tx.send(QuestionResponse::Cancelled);
+                                }
                                 if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
                                     tok.cancel();
                                 }
