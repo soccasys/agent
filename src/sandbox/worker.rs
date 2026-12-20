@@ -21,6 +21,8 @@ pub struct SandboxSpec {
     pub command: String,
     pub allow_network: bool,
     pub ro_binds: Vec<PathBuf>,
+    #[serde(default)]
+    pub ro_bind_targets: Vec<(PathBuf, PathBuf)>,
     pub extra_paths: Vec<String>,
     pub extra_envs: Vec<String>,
 }
@@ -216,6 +218,42 @@ fn exec_inside_pid1(
                 .map_err(|e| format!("failed creating ro_bind file {}: {e}", target.display()))?;
         }
         bind_mount_readonly(host_bind, &target)?;
+    }
+
+    // Read-only bind mounts with explicit container target paths (e.g. /skills/<id>).
+    for (host_src, container_dst) in &spec.ro_bind_targets {
+        if !host_src.exists() {
+            continue;
+        }
+        let rel = container_dst
+            .strip_prefix("/")
+            .unwrap_or(container_dst.as_path());
+        if rel.as_os_str().is_empty()
+            || rel == Path::new("work")
+            || rel.starts_with("work/")
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let target = new_root.join(rel);
+        if host_src.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| {
+                format!("failed creating ro_bind_target dir {}: {e}", target.display())
+            })?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed creating ro_bind_target parent {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            File::create(&target).map_err(|e| {
+                format!("failed creating ro_bind_target file {}: {e}", target.display())
+            })?;
+        }
+        bind_mount_readonly(host_src, &target)?;
     }
 
     // Mount project workspace read-write at /work.

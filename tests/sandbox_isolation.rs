@@ -21,6 +21,7 @@ fn default_settings(allow_network: bool, ro_binds: Vec<PathBuf>) -> SandboxSetti
         default_output_bytes: 256 * 1024,
         max_output_bytes: 1024 * 1024,
         ro_binds,
+        ro_bind_targets: vec![],
         extra_paths: vec![],
         extra_envs: vec![],
     }
@@ -301,4 +302,52 @@ async fn invalid_utf8_binary_output_does_not_panic() {
 
     assert_eq!(out.status, ToolRunStatus::Success);
     assert!(out.display_output.contains("hello"));
+}
+
+#[tokio::test]
+async fn skill_ro_bind_targets_are_readable_and_strictly_readonly() {
+    let ws = TempDir::new().unwrap();
+    let skill_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(skill_dir.path().join("references")).unwrap();
+    std::fs::write(
+        skill_dir.path().join("references/blueprints.md"),
+        "blueprint-content-ok",
+    )
+    .unwrap();
+
+    let mut settings = default_settings(false, vec![]);
+    settings.ro_bind_targets = vec![(
+        skill_dir.path().to_path_buf(),
+        PathBuf::from("/skills/project-docs"),
+    )];
+
+    let host = SandboxHost::with_worker_exe(ws.path().to_path_buf(), settings, worker_bin());
+
+    let read_out = host
+        .execute_bash(
+            bash("cat /skills/project-docs/references/blueprints.md"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_out.status,
+        ToolRunStatus::Success,
+        "skill read failed: {}",
+        read_out.display_output
+    );
+    assert_eq!(read_out.display_output.trim(), "blueprint-content-ok");
+
+    let write_out = host
+        .execute_bash(
+            bash("touch /skills/project-docs/pwn"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        write_out.status,
+        ToolRunStatus::Success,
+        "writing into /skills/project-docs unexpectedly succeeded"
+    );
 }

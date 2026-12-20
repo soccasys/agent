@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -7,6 +8,7 @@ use ratatui::backend::TestBackend;
 use agent::agent::AgentEvent;
 use agent::question::{QuestionAnswer, QuestionItem, QuestionOption, QuestionResponse};
 use agent::sandbox::ToolRunStatus;
+use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
 use agent::tui::app::{AppAction, AppState};
 use agent::tui::render;
@@ -372,4 +374,54 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
         dismissed,
         AppAction::SubmitQuestion(QuestionResponse::Dismissed)
     );
+}
+
+#[test]
+fn slash_skills_list_and_direct_skill_invocation() {
+    let reg = Arc::new(SkillRegistry::from_skills(vec![Skill {
+        id: "grill-me".into(),
+        name: "Grill Me".into(),
+        description: "Pressure-test designs".into(),
+        body: "Challenge assumptions sharply.".into(),
+        host_dir: std::path::PathBuf::from("/tmp/grill-me"),
+        files: vec![],
+    }]));
+
+    let mut state = AppState::with_skills(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+        reg,
+    );
+
+    // /skills lists discovered skills
+    state.handle_paste("/skills");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let list_screen = buffer_text(&terminal);
+    assert!(list_screen.contains("/grill-me"));
+    assert!(list_screen.contains("Grill Me"));
+
+    // /grill-me <prompt> injects <skill_content> and submits directly
+    state.handle_paste("/grill-me review my auth design");
+    match state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)) {
+        AppAction::SubmitPrompt(prompt) => {
+            assert!(prompt.contains("<skill_content name=\"Grill Me\">"));
+            assert!(prompt.contains("Base directory: /skills/grill-me"));
+            assert!(prompt.contains("review my auth design"));
+        }
+        other => panic!("expected SubmitPrompt, got {other:?}"),
+    }
+
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after_screen = buffer_text(&terminal);
+    assert!(after_screen.contains("skill grill-me"));
 }

@@ -10,6 +10,7 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Zero-Dependency Native Linux Sandbox:** Runs each `bash` tool call in a fresh unprivileged Linux namespace container (`pivot_root` + minimal `/dev` via `nix`, no Docker/Podman/bwrap required) with only the project directory writable at `/work`, system directories and container root read-only, `$HOME` hidden, and network isolated by default.
 - **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 + desktop clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
 - **Interactive `question` Tool:** Lets the model pause and ask structured single-select, multi-select, or batched clarifying questions directly in the TUI—complete with descriptions, quick number selection, and an automatic `"Type your own answer"` free-form option.
+- **Skills Support:** Discovers `<id>/SKILL.md` skills from `<workspace>/.agent/skills`, `~/.config/agent/skills`, and explicit `--skills-dir` / `skills.paths` directories, exposes them via both the `skill` tool and `/<skill-id>` slash commands, and bind-mounts companion files read-only at `/skills/<id>` inside the sandbox.
 
 ## Quick Start
 
@@ -40,6 +41,14 @@ cargo run -- \
   --ro-bind ~/.cargo \
   --ro-bind ~/.rustup \
   --extra-path "$HOME/.cargo/bin"
+```
+
+To share an existing skills directory (for example `~/.config/opencode/skills`):
+
+```bash
+cargo run -- \
+  --base-url http://192.168.1.8:8000/v1 \
+  --skills-dir ~/.config/opencode/skills
 ```
 
 ### Run Tests
@@ -74,6 +83,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--ro-bind <PATH>` | Additional host path mounted read-only inside the sandbox (repeatable) |
 | `--extra-path <DIR>` | Extra directory prepended to container `PATH` (repeatable) |
 | `--extra-env <KEY=VALUE>` | Extra environment variable injected into container (repeatable) |
+| `--skills-dir <PATH>` | Additional skills directory to scan for `<id>/SKILL.md` (repeatable; also `AGENT_SKILLS_DIRS` or TOML `skills.paths`) |
 | `--reasoning-expanded [true\|false]` | Start with reasoning blocks expanded (default: `false`) |
 
 ### TUI Keybindings & Slash Commands
@@ -84,7 +94,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
-- **Slash Commands:** `/help`, `/clear`, `/copy`, `/quit` (or `/exit`).
+- **Slash Commands:** `/help`, `/skills`, `/<skill-id> [prompt]`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
 
@@ -106,6 +116,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 │   ├── agent.rs                 # Agentic turn loop, tool orchestration, cancellation-safe history
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
 │   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting
+│   ├── skills.rs                # Skill discovery (<id>/SKILL.md), catalog/content formatting, `skill` tool schema
 │   ├── theme.rs                 # Minimalist dark true-color palette shared by Markdown & TUI
 │   ├── sandbox/
 │   │   ├── mod.rs               # SandboxHost bounded runner, timeouts, middle/head truncation

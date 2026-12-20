@@ -8,6 +8,7 @@ use agent::config::{AppConfig, CliArgs};
 use agent::llm::{OpenAiClient, resolve_model};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
+use agent::skills::SkillRegistry;
 use agent::tui::run_tui;
 
 fn main() -> anyhow::Result<()> {
@@ -18,7 +19,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     let cli = CliArgs::parse();
-    let cfg = AppConfig::load(&cli).context("failed to load configuration")?;
+    let mut cfg = AppConfig::load(&cli).context("failed to load configuration")?;
+
+    let skills = Arc::new(SkillRegistry::discover(
+        &cfg.workspace,
+        cfg.skills.user_dir.as_deref(),
+        &cfg.skills.extra_dirs,
+    ));
+    cfg.sandbox.ro_bind_targets = skills.sandbox_ro_mounts();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -56,6 +64,7 @@ fn main() -> anyhow::Result<()> {
         run_tui(
             llm_client,
             sandbox,
+            skills,
             agent_opts,
             cfg.llm.base_url,
             cfg.workspace.display().to_string(),

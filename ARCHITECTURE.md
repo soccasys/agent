@@ -42,6 +42,7 @@ flowchart TD
 | `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` and streaming `POST /v1/chat/completions`, `SseFramer`, `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
 | `src/agent.rs` | Conversation history, turn state machine, streaming delta/reasoning/tool-call orchestration (`bash` + `question`), turn-limit and cancellation-safe atomic history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
 | `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting for the LLM. | No TUI, no HTTP, no sandbox. |
+| `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file listing), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded process runner, and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
 | `src/markdown.rs` | Pure conversion from Markdown text + terminal width into cached `ratatui::text::Line<'static>` with `syntect` highlighting, incomplete-fence stabilization, and table wrapping. | No async runtime, no I/O, no terminal control. |
 | `src/tui/` (`mod.rs`, `app.rs`, `render.rs`) | `AppState`, `ratatui` widget rendering, virtualized scroll viewport with smart auto-follow, multi-line composer, slash commands, terminal RAII restoration, and OSC 52 clipboard emission. | No direct HTTP or Linux container syscalls. |
@@ -264,6 +265,9 @@ ro_binds = []                           # Optional host paths mounted read-only 
 extra_paths = []                        # Optional PATH prefixes inside container (e.g. ["/home/user/.cargo/bin"])
 extra_envs = []                         # Optional "KEY=VALUE" entries injected into container env
 
+[skills]
+paths = []                              # Optional extra skill directories (e.g. ["~/.config/opencode/skills"])
+
 [ui]
 reasoning_expanded = false              # Initial expand/collapse state for reasoning blocks
 ```
@@ -278,6 +282,7 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_MODEL` | `llm.model` | Explicit model ID (bypasses auto-discovery) |
 | `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking inside sandbox |
 | `AGENT_MAX_TURNS` | `agent.max_turns` | Positive integer |
+| `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
 
 ### 7.4 `bash` Tool JSON Schema (Sent to vLLM)
 

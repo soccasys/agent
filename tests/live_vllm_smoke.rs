@@ -38,6 +38,7 @@ async fn live_vllm_model_discovery_and_sandboxed_bash_roundtrip() {
             default_output_bytes: 256 * 1024,
             max_output_bytes: 1024 * 1024,
             ro_binds: vec![],
+            ro_bind_targets: vec![],
             extra_paths: vec![],
             extra_envs: vec![],
         },

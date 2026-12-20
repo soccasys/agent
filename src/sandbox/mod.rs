@@ -175,6 +175,7 @@ impl ToolExecutor for SandboxHost {
             command: args.command.clone(),
             allow_network: self.settings.allow_network,
             ro_binds: self.settings.ro_binds.clone(),
+            ro_bind_targets: self.settings.ro_bind_targets.clone(),
             extra_paths: self.settings.extra_paths.clone(),
             extra_envs: self.settings.extra_envs.clone(),
         };

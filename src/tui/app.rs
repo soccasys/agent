@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -10,6 +11,7 @@ use crate::agent::AgentEvent;
 use crate::markdown::{BlockRenderCache, pad_surface_line, render_markdown, wrap_plain_text};
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
+use crate::skills::{SkillRegistry, format_skill_content};
 use crate::theme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +87,12 @@ pub enum TranscriptBlock {
     QuestionSummary {
         answers: Vec<QuestionAnswer>,
         dismissed: bool,
+        version: u64,
+        cache: BlockRenderCache,
+    },
+    SkillLoaded {
+        id: String,
+        name: String,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -380,6 +388,28 @@ impl TranscriptBlock {
                     bg,
                 ));
                 lines
+            }),
+            TranscriptBlock::SkillLoaded {
+                id,
+                name,
+                version,
+                cache,
+            } => cache.get_or_render(w, false, *version, |_, _| {
+                vec![Line::from(vec![
+                    Span::styled(
+                        "✦ skill ",
+                        Style::default()
+                            .fg(theme::ACCENT_HEADING)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        id.clone(),
+                        Style::default()
+                            .fg(theme::ACCENT_CODE)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" ({name})"), Style::default().fg(theme::FG_MUTED)),
+                ])]
             }),
             TranscriptBlock::Notice {
                 kind,
@@ -761,6 +791,7 @@ pub struct AppState {
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
     pub active_question: Option<QuestionPromptState>,
+    pub skills: Arc<SkillRegistry>,
     pub scroll_offset: usize,
     pub follow_bottom: bool,
     pub last_total_lines: usize,
@@ -784,6 +815,24 @@ impl AppState {
         workspace_display: String,
         reasoning_expanded_default: bool,
     ) -> Self {
+        Self::with_skills(
+            model,
+            base_url,
+            allow_network,
+            workspace_display,
+            reasoning_expanded_default,
+            Arc::new(SkillRegistry::empty()),
+        )
+    }
+
+    pub fn with_skills(
+        model: String,
+        base_url: String,
+        allow_network: bool,
+        workspace_display: String,
+        reasoning_expanded_default: bool,
+        skills: Arc<SkillRegistry>,
+    ) -> Self {
         let mut state = Self {
             model,
             base_url,
@@ -793,6 +842,7 @@ impl AppState {
             blocks: Vec::new(),
             composer: ComposerState::default(),
             active_question: None,
+            skills: Arc::clone(&skills),
             scroll_offset: 0,
             follow_bottom: true,
             last_total_lines: 0,
@@ -807,10 +857,15 @@ impl AppState {
             toast: None,
             dirty: true,
         };
+        let skills_note = if skills.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} skill(s) loaded (/skills)", skills.len())
+        };
         state.push_notice(
             NoticeKind::Info,
             format!(
-                "Connected to {} ({}). Workspace: {} [sandbox: {}]. Type /help for commands.",
+                "Connected to {} ({}). Workspace: {} [sandbox: {}]{skills_note}. Type /help for commands.",
                 state.base_url,
                 state.model,
                 state.workspace_display,
@@ -821,6 +876,9 @@ impl AppState {
                 }
             ),
         );
+        for warning in skills.warnings() {
+            state.push_notice(NoticeKind::Warning, warning.clone());
+        }
         state
     }
 
@@ -1361,13 +1419,34 @@ impl AppState {
                     self.composer.clear();
                     self.push_notice(
                         NoticeKind::Info,
-                        "Commands: /help, /clear, /copy, /quit\n\
+                        "Commands: /help, /skills, /<skill-id> [prompt], /clear, /copy, /quit\n\
                          Selection: Click+drag or double-click text in transcript to select & auto-copy\n\
                          Keys: Enter=send | Shift+Enter / Alt+Enter / Ctrl+J=newline | \
                          Esc / Ctrl+C=cancel turn (Ctrl+C idle=quit) | Ctrl+T=toggle thinking | \
                          Ctrl+O=toggle tool output | Ctrl+Y=copy selection or last response | \
                          PgUp/PgDn / Mouse Wheel=scroll | Ctrl+End=jump bottom",
                     );
+                    self.scroll_to_bottom();
+                    return AppAction::None;
+                }
+                "/skills" => {
+                    self.composer.clear();
+                    if self.skills.is_empty() {
+                        self.push_notice(
+                            NoticeKind::Info,
+                            "No skills discovered. Add <id>/SKILL.md under <workspace>/.agent/skills, \
+                             ~/.config/agent/skills, or pass --skills-dir <PATH>.",
+                        );
+                    } else {
+                        let mut lines = vec![format!(
+                            "Discovered {} skill(s) (invoke via /<id> [prompt] or let the model load them):",
+                            self.skills.len()
+                        )];
+                        for s in self.skills.iter() {
+                            lines.push(format!("  /{} — {} : {}", s.id, s.name, s.description));
+                        }
+                        self.push_notice(NoticeKind::Info, lines.join("\n"));
+                    }
                     self.scroll_to_bottom();
                     return AppAction::None;
                 }
@@ -1389,8 +1468,43 @@ impl AppState {
                     self.composer.clear();
                     return self.copy_latest_action();
                 }
-                _ => {
-                    self.set_toast(format!("Unknown command: {cmd} (try /help)"));
+                other => {
+                    let skill_id = other.trim_start_matches('/');
+                    if let Some(skill) = self.skills.get(skill_id).cloned() {
+                        if self.is_busy() {
+                            self.set_toast("Agent is busy — press Esc or Ctrl+C to cancel first");
+                            return AppAction::None;
+                        }
+                        let cmd_owned = other.to_string();
+                        let full = self.composer.take();
+                        let rest = full
+                            .trim()
+                            .strip_prefix(&cmd_owned)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        self.blocks.push(TranscriptBlock::User {
+                            text: full.trim().to_string(),
+                            version: 1,
+                            cache: BlockRenderCache::default(),
+                        });
+                        self.blocks.push(TranscriptBlock::SkillLoaded {
+                            id: skill.id.clone(),
+                            name: skill.name.clone(),
+                            version: 1,
+                            cache: BlockRenderCache::default(),
+                        });
+                        self.follow_bottom = true;
+                        self.dirty = true;
+                        let injected = format_skill_content(&skill);
+                        let llm_prompt = if rest.is_empty() {
+                            format!("{injected}\n\nPlease apply this skill.")
+                        } else {
+                            format!("{injected}\n\n{rest}")
+                        };
+                        return AppAction::SubmitPrompt(llm_prompt);
+                    }
+                    self.set_toast(format!("Unknown command: {cmd} (try /help or /skills)"));
                     return AppAction::None;
                 }
             }
@@ -1546,6 +1660,14 @@ impl AppState {
                 self.blocks.push(TranscriptBlock::QuestionSummary {
                     answers,
                     dismissed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            AgentEvent::SkillLoaded { id, name } => {
+                self.blocks.push(TranscriptBlock::SkillLoaded {
+                    id,
+                    name,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });

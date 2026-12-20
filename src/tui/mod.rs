@@ -26,6 +26,7 @@ use crate::agent::{Agent, AgentEvent, AgentOptions, UiCommand};
 use crate::llm::LlmClient;
 use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
+use crate::skills::SkillRegistry;
 use crate::tui::app::{AppAction, AppState};
 
 /// Encode text as a standard OSC 52 terminal clipboard escape sequence.
@@ -163,6 +164,7 @@ impl QuestionPrompter for TuiQuestionPrompter {
 pub async fn run_tui(
     llm: Arc<dyn LlmClient>,
     tools: Arc<dyn ToolExecutor>,
+    skills: Arc<SkillRegistry>,
     agent_opts: AgentOptions,
     base_url: String,
     workspace_display: String,
@@ -171,12 +173,13 @@ pub async fn run_tui(
     install_panic_hook();
     let mut guard = TerminalGuard::enter()?;
 
-    let mut state = AppState::new(
+    let mut state = AppState::with_skills(
         agent_opts.model.clone(),
         base_url,
         agent_opts.allow_network,
         workspace_display,
         reasoning_expanded,
+        Arc::clone(&skills),
     );
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
@@ -189,7 +192,7 @@ pub async fn run_tui(
     let worker_cancel_slot = Arc::clone(&cancel_slot);
 
     let agent_handle = tokio::spawn(async move {
-        let mut agent = Agent::with_question_prompter(llm, tools, prompter, agent_opts);
+        let mut agent = Agent::with_interactive_skills(llm, tools, prompter, skills, agent_opts);
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 UiCommand::SubmitPrompt(prompt) => {

@@ -103,6 +103,10 @@ pub struct CliArgs {
     #[arg(long = "extra-env")]
     pub extra_envs: Vec<String>,
 
+    /// Additional skill directories to scan for <id>/SKILL.md (repeatable)
+    #[arg(long = "skills-dir")]
+    pub skills_dirs: Vec<PathBuf>,
+
     /// Start with reasoning blocks expanded
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub reasoning_expanded: Option<bool>,
@@ -118,7 +122,16 @@ struct FileConfig {
     #[serde(default)]
     sandbox: FileSandboxConfig,
     #[serde(default)]
+    skills: FileSkillsConfig,
+    #[serde(default)]
     ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSkillsConfig {
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -166,8 +179,15 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     pub agent: AgentConfig,
     pub sandbox: SandboxSettings,
+    pub skills: SkillsConfig,
     pub ui: UiConfig,
     pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SkillsConfig {
+    pub user_dir: Option<PathBuf>,
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +214,8 @@ pub struct SandboxSettings {
     pub default_output_bytes: usize,
     pub max_output_bytes: usize,
     pub ro_binds: Vec<PathBuf>,
+    /// Read-only bind mounts with explicit `(host_src, container_dst)` paths (used for `/skills/<id>`).
+    pub ro_bind_targets: Vec<(PathBuf, PathBuf)>,
     pub extra_paths: Vec<String>,
     pub extra_envs: Vec<String>,
 }
@@ -422,6 +444,22 @@ impl AppConfig {
             .or(file.ui.reasoning_expanded)
             .unwrap_or(false);
 
+        let user_skills_dir = resolve_user_skills_dir(env, home);
+        let mut skill_extra_dirs: Vec<PathBuf> = file
+            .skills
+            .paths
+            .iter()
+            .map(|p| expand_tilde(Path::new(p), home))
+            .collect();
+        if let Some(env_dirs) = non_empty_env(env, "AGENT_SKILLS_DIRS") {
+            for part in env_dirs.split(':').filter(|s| !s.trim().is_empty()) {
+                skill_extra_dirs.push(expand_tilde(Path::new(part.trim()), home));
+            }
+        }
+        for p in &cli.skills_dirs {
+            skill_extra_dirs.push(expand_tilde(p, home));
+        }
+
         Ok(Self {
             llm: LlmConfig {
                 base_url,
@@ -440,8 +478,13 @@ impl AppConfig {
                 default_output_bytes,
                 max_output_bytes,
                 ro_binds,
+                ro_bind_targets: Vec::new(),
                 extra_paths,
                 extra_envs,
+            },
+            skills: SkillsConfig {
+                user_dir: user_skills_dir,
+                extra_dirs: skill_extra_dirs,
             },
             ui: UiConfig { reasoning_expanded },
             workspace,
@@ -467,6 +510,16 @@ pub fn default_system_prompt(allow_network: bool) -> String {
            (a free-form 'Type your own answer' option is added automatically). Use it when requirements or preferences are ambiguous instead of guessing.\n\
          - Format your final responses in clean Markdown."
     )
+}
+
+fn resolve_user_skills_dir<F>(env: &F, home: Option<&Path>) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = non_empty_env(env, "XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("agent").join("skills"));
+    }
+    home.map(|h| h.join(".config").join("agent").join("skills"))
 }
 
 fn resolve_config_path<F>(cli: &CliArgs, env: &F, home: Option<&Path>) -> Option<(PathBuf, bool)>

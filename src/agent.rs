@@ -14,6 +14,7 @@ use crate::question::{
     question_tool_definition, validate_question_args,
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
+use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -45,6 +46,10 @@ pub enum AgentEvent {
         answers: Vec<QuestionAnswer>,
         dismissed: bool,
     },
+    SkillLoaded {
+        id: String,
+        name: String,
+    },
     TurnUsage {
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -71,7 +76,9 @@ pub struct Agent {
     llm: Arc<dyn LlmClient>,
     tools: Arc<dyn ToolExecutor>,
     prompter: Option<Arc<dyn QuestionPrompter>>,
+    skills: Arc<SkillRegistry>,
     options: AgentOptions,
+    effective_system_prompt: String,
     tool_defs: Vec<ToolDefinition>,
     messages: Vec<ChatMessage>,
 }
@@ -82,35 +89,60 @@ impl Agent {
         tools: Arc<dyn ToolExecutor>,
         options: AgentOptions,
     ) -> Self {
-        let tool_defs = vec![bash_tool_definition(options.allow_network)];
-        let messages = vec![ChatMessage::system(options.system_prompt.clone())];
-        Self {
-            llm,
-            tools,
-            prompter: None,
-            options,
-            tool_defs,
-            messages,
-        }
+        Self::build(llm, tools, None, Arc::new(SkillRegistry::empty()), options)
     }
 
-    /// Construct an interactive `Agent` with both `bash` and `question` tools enabled.
+    /// Construct an interactive `Agent` with `bash`, `question`, and optional discovered `skills`.
     pub fn with_question_prompter(
         llm: Arc<dyn LlmClient>,
         tools: Arc<dyn ToolExecutor>,
         prompter: Arc<dyn QuestionPrompter>,
         options: AgentOptions,
     ) -> Self {
-        let tool_defs = vec![
-            bash_tool_definition(options.allow_network),
-            question_tool_definition(),
-        ];
-        let messages = vec![ChatMessage::system(options.system_prompt.clone())];
+        Self::build(
+            llm,
+            tools,
+            Some(prompter),
+            Arc::new(SkillRegistry::empty()),
+            options,
+        )
+    }
+
+    /// Construct an interactive `Agent` with `bash`, `question`, and a `SkillRegistry`.
+    pub fn with_interactive_skills(
+        llm: Arc<dyn LlmClient>,
+        tools: Arc<dyn ToolExecutor>,
+        prompter: Arc<dyn QuestionPrompter>,
+        skills: Arc<SkillRegistry>,
+        options: AgentOptions,
+    ) -> Self {
+        Self::build(llm, tools, Some(prompter), skills, options)
+    }
+
+    fn build(
+        llm: Arc<dyn LlmClient>,
+        tools: Arc<dyn ToolExecutor>,
+        prompter: Option<Arc<dyn QuestionPrompter>>,
+        skills: Arc<SkillRegistry>,
+        options: AgentOptions,
+    ) -> Self {
+        let mut tool_defs = vec![bash_tool_definition(options.allow_network)];
+        if prompter.is_some() {
+            tool_defs.push(question_tool_definition());
+        }
+        let mut effective_system_prompt = options.system_prompt.clone();
+        if !skills.is_empty() {
+            tool_defs.push(skills.skill_tool_definition());
+            effective_system_prompt.push_str(&skills.format_catalog_for_system_prompt());
+        }
+        let messages = vec![ChatMessage::system(effective_system_prompt.clone())];
         Self {
             llm,
             tools,
-            prompter: Some(prompter),
+            prompter,
+            skills,
             options,
+            effective_system_prompt,
             tool_defs,
             messages,
         }
@@ -123,7 +155,7 @@ impl Agent {
     pub fn clear_history(&mut self) {
         self.messages.clear();
         self.messages
-            .push(ChatMessage::system(self.options.system_prompt.clone()));
+            .push(ChatMessage::system(self.effective_system_prompt.clone()));
     }
 
     /// Execute one full user prompt (potentially spanning multiple autonomous bash tool calls).
@@ -320,14 +352,18 @@ impl Agent {
         match tc.function.name.as_str() {
             "bash" => self.execute_bash_tool(tc, cancel, events).await,
             "question" => self.execute_question_tool(tc, cancel, events).await,
+            "skill" => self.execute_skill_tool(tc, events).await,
             other => {
+                let mut available = vec!["bash"];
+                if self.prompter.is_some() {
+                    available.push("question");
+                }
+                if !self.skills.is_empty() {
+                    available.push("skill");
+                }
                 let msg = format!(
                     "Error: unknown tool '{other}'. Available tools: {}.",
-                    if self.prompter.is_some() {
-                        "bash, question"
-                    } else {
-                        "bash"
-                    }
+                    available.join(", ")
                 );
                 let _ = events
                     .send(AgentEvent::ToolStarted {
@@ -405,6 +441,46 @@ impl Agent {
             }
             QuestionResponse::Cancelled => ToolStepOutcome::Cancelled,
         }
+    }
+
+    async fn execute_skill_tool(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let parsed: SkillToolArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(args) => args,
+            Err(err) => {
+                let msg = format!(
+                    "Error: invalid JSON arguments for 'skill' tool: {err}. Expected {{\"id\": \"<skill-id>\"}}."
+                );
+                return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+            }
+        };
+
+        let Some(skill) = self.skills.get(&parsed.id) else {
+            let valid: Vec<&str> = self.skills.iter().map(|s| s.id.as_str()).collect();
+            let msg = format!(
+                "Error: unknown skill '{}'. Available skills: {}",
+                parsed.id,
+                if valid.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    valid.join(", ")
+                }
+            );
+            return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+        };
+
+        let _ = events
+            .send(AgentEvent::SkillLoaded {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+            })
+            .await;
+
+        let payload = format_skill_content(skill);
+        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), payload))
     }
 
     async fn execute_bash_tool(
@@ -849,5 +925,64 @@ mod tests {
             }
         }
         assert!(saw_answered);
+    }
+
+    #[tokio::test]
+    async fn skill_tool_loads_skill_content_and_emits_event() {
+        let skill = crate::skills::Skill {
+            id: "grill-me".into(),
+            name: "Grill Me".into(),
+            description: "Pressure test ideas".into(),
+            body: "# Grill Me\nBe direct and sharp.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/grill-me"),
+            files: vec!["references/checklist.md".into()],
+        };
+        let registry = Arc::new(SkillRegistry::from_skills(vec![skill]));
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("call_sk1".into()),
+                name: Some("skill".into()),
+                arguments: Some(r#"{"id":"grill-me"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::Content("Let's stress-test your idea.".into()))],
+        ]));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let prompter = Arc::new(MockPrompter {
+            response: QuestionResponse::Dismissed,
+        });
+
+        let mut agent =
+            Agent::with_interactive_skills(llm, tools, prompter, registry, test_opts(5));
+        assert!(
+            agent.messages()[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("<id>grill-me</id>")
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("grill my idea".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let tool_msg = &agent.messages()[3];
+        assert_eq!(tool_msg.role, Role::Tool);
+        let body = tool_msg.content.as_deref().unwrap();
+        assert!(body.contains("<skill_content name=\"Grill Me\">"));
+        assert!(body.contains("Base directory: /skills/grill-me"));
+
+        let mut saw_skill_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::SkillLoaded { ref id, .. } if id == "grill-me") {
+                saw_skill_event = true;
+            }
+        }
+        assert!(saw_skill_event);
     }
 }
