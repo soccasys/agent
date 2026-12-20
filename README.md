@@ -86,6 +86,46 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--skills-dir <PATH>` | Additional skills directory to scan for `<id>/SKILL.md` (repeatable; also `AGENT_SKILLS_DIRS` or TOML `skills.paths`) |
 | `--reasoning-expanded [true\|false]` | Start with reasoning blocks expanded (default: `false`) |
 
+### Configuration File & Environment Variables
+
+Settings resolve in strict precedence: **CLI flags > environment variables > TOML config file > built-in defaults**.
+
+By default, `agent` checks `$XDG_CONFIG_HOME/agent/config.toml` and falls back to `~/.config/agent/config.toml` (override with `--config <PATH>` or `AGENT_CONFIG`). Unknown keys are rejected at startup.
+
+Example `~/.config/agent/config.toml`:
+
+```toml
+[llm]
+base_url = "http://192.168.1.8:8000/v1"
+# model = ""                # omit to auto-discover via GET /v1/models
+# api_key = ""
+# system_prompt = ""
+# temperature = 0.2
+# max_tokens = 8192
+
+[agent]
+max_turns = 20
+
+[sandbox]
+allow_network = false
+default_timeout_secs = 120
+max_timeout_secs = 600
+default_max_lines = 1000
+default_output_bytes = 262144
+max_output_bytes = 1048576
+ro_binds = ["~/.cargo", "~/.rustup"]
+extra_paths = ["/home/user/.cargo/bin"]
+extra_envs = []
+
+[skills]
+paths = ["~/.config/opencode/skills"]
+
+[ui]
+reasoning_expanded = false
+```
+
+Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, and `AGENT_SKILLS_DIRS` (colon-separated).
+
 ### TUI Keybindings & Slash Commands
 
 - **Submit / Newline:** `Enter` sends prompt; `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts a newline; bracketed paste preserves newlines.
