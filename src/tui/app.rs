@@ -5,14 +5,19 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::AgentEvent;
-use crate::markdown::{BlockRenderCache, pad_surface_line, render_markdown, wrap_plain_text};
+use crate::markdown::{
+    BlockRenderCache, pad_surface_line, render_markdown_with_rail, wrap_plain_text_padded,
+};
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
 use crate::skills::{SkillRegistry, format_skill_content};
 use crate::theme;
+use crate::tui::layout::{
+    self, CARD_PAD_RIGHT, RAIL_INDENT, TEXT_RAIL_OFFSET,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentUiStatus {
@@ -143,9 +148,10 @@ impl TranscriptBlock {
                     width,
                     bg,
                 )];
-                lines.extend(wrap_plain_text(
+                lines.extend(wrap_plain_text_padded(
                     text,
                     width,
+                    CARD_PAD_RIGHT,
                     "┃ ",
                     bar,
                     Style::default().fg(theme::FG_BRIGHT).bg(bg),
@@ -178,11 +184,15 @@ impl TranscriptBlock {
                     let header_style = Style::default()
                         .fg(theme::FG_DIM)
                         .add_modifier(Modifier::ITALIC);
-                    let mut lines = vec![Line::from(Span::styled(header, header_style))];
+                    let mut lines = vec![Line::from(vec![
+                        Span::raw(RAIL_INDENT),
+                        Span::styled(header, header_style),
+                    ])];
                     if !is_collapsed && !text.is_empty() {
-                        lines.extend(wrap_plain_text(
+                        lines.extend(wrap_plain_text_padded(
                             text,
                             width as usize,
+                            CARD_PAD_RIGHT,
                             "▎ ",
                             Style::default().fg(theme::FG_DIM),
                             Style::default()
@@ -201,16 +211,17 @@ impl TranscriptBlock {
                 cache,
             } => cache.get_or_render(w, *streaming, *version, |width, is_streaming| {
                 let mut lines = if text.is_empty() && is_streaming {
-                    vec![Line::from(Span::styled(
-                        "…",
-                        Style::default().fg(theme::FG_DIM),
-                    ))]
+                    vec![Line::from(vec![
+                        Span::raw(RAIL_INDENT),
+                        Span::styled("…", Style::default().fg(theme::FG_DIM)),
+                    ])]
                 } else {
-                    render_markdown(text, width, is_streaming)
+                    render_markdown_with_rail(text, width, TEXT_RAIL_OFFSET, is_streaming)
                 };
                 if !is_streaming && let Some(meta) = footer.as_deref() {
                     lines.push(Line::default());
                     lines.push(Line::from(vec![
+                        Span::raw(RAIL_INDENT),
                         Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE)),
                         Span::styled(format!(" · {meta}"), Style::default().fg(theme::FG_MUTED)),
                     ]));
@@ -252,55 +263,82 @@ impl TranscriptBlock {
                     bg,
                 )];
 
-                // Command row inside subtle dark card (matches `$ cmd` panel aesthetic)
-                let mut cmd_suffix = String::new();
+                // Build compact metadata badges (status, timing, truncation, collapse count).
+                let mut meta_parts: Vec<String> = Vec::new();
                 if !status_label.is_empty() {
-                    cmd_suffix.push_str(&format!("  [{status_label}]"));
+                    meta_parts.push(format!("[{status_label}]"));
                 }
                 if let Some(d) = duration {
-                    cmd_suffix.push_str(&format!("  ({:.2}s)", d.as_secs_f64()));
+                    meta_parts.push(format!("{:.2}s", d.as_secs_f64()));
                 }
                 if *truncated {
-                    cmd_suffix.push_str("  (truncated)");
+                    meta_parts.push("truncated".to_string());
                 }
                 if is_collapsed && !output.is_empty() {
-                    cmd_suffix.push_str(&format!("  [{} lines · Ctrl+O]", output.lines().count()));
+                    meta_parts.push(format!("{} lines · Ctrl+O", output.lines().count()));
                 }
+                let meta_text = meta_parts.join(" · ");
+                let meta_style = Style::default()
+                    .fg(if status_label.is_empty() {
+                        theme::FG_DIM
+                    } else {
+                        accent_color
+                    })
+                    .bg(bg);
 
-                let cmd_wrapped = wrap_plain_text(
-                    command,
-                    width,
-                    "▎ $ ",
-                    Style::default().fg(theme::FG_MUTED).bg(bg),
-                    Style::default().fg(theme::FG_BRIGHT).bg(bg),
-                );
-                lines.extend(cmd_wrapped);
+                // Flex-like header row: right-align short metadata on the `$ cmd` line when it
+                // fits cleanly with symmetric right padding; otherwise wrap and stack below.
+                let prefix = "▎ $ ";
+                let prefix_w = UnicodeWidthStr::width(prefix);
+                let cmd_w = UnicodeWidthStr::width(command.as_str());
+                let meta_w = UnicodeWidthStr::width(meta_text.as_str());
+                let fits_inline = !command.contains('\n')
+                    && !meta_text.is_empty()
+                    && prefix_w + cmd_w + 2 + meta_w + CARD_PAD_RIGHT <= width;
 
-                if !cmd_suffix.is_empty() {
+                if fits_inline {
+                    let spacer = width - (prefix_w + cmd_w + meta_w + CARD_PAD_RIGHT);
                     lines.push(pad_surface_line(
                         vec![
-                            Span::styled("▎ ", bar),
+                            Span::styled(prefix, Style::default().fg(theme::FG_MUTED).bg(bg)),
                             Span::styled(
-                                cmd_suffix.trim_start().to_string(),
-                                Style::default().fg(if status_label.is_empty() {
-                                    theme::FG_DIM
-                                } else {
-                                    accent_color
-                                }).bg(bg),
+                                command.clone(),
+                                Style::default().fg(theme::FG_BRIGHT).bg(bg),
                             ),
+                            Span::styled(" ".repeat(spacer), Style::default().bg(bg)),
+                            Span::styled(meta_text, meta_style),
                         ],
                         width,
                         bg,
                     ));
+                } else {
+                    let cmd_wrapped = wrap_plain_text_padded(
+                        command,
+                        width,
+                        CARD_PAD_RIGHT,
+                        prefix,
+                        Style::default().fg(theme::FG_MUTED).bg(bg),
+                        Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                    );
+                    lines.extend(cmd_wrapped);
+
+                    if !meta_text.is_empty() {
+                        lines.push(pad_surface_line(
+                            vec![Span::styled("▎ ", bar), Span::styled(meta_text, meta_style)],
+                            width,
+                            bg,
+                        ));
+                    }
                 }
 
-                if !is_collapsed && !output.is_empty() {
+                let trimmed_output = output.trim_end_matches('\n');
+                if !is_collapsed && !trimmed_output.is_empty() {
                     lines.push(pad_surface_line(
                         vec![Span::styled("▎", bar)],
                         width,
                         bg,
                     ));
-                    let all_lines: Vec<&str> = output.lines().collect();
+                    let all_lines: Vec<&str> = trimmed_output.lines().collect();
                     const MAX_PREVIEW_LINES: usize = 16;
                     if all_lines.len() > MAX_PREVIEW_LINES {
                         let hidden = all_lines.len() - MAX_PREVIEW_LINES;
@@ -316,17 +354,19 @@ impl TranscriptBlock {
                             bg,
                         ));
                         let tail = all_lines[all_lines.len() - MAX_PREVIEW_LINES..].join("\n");
-                        lines.extend(wrap_plain_text(
+                        lines.extend(wrap_plain_text_padded(
                             &tail,
                             width,
+                            CARD_PAD_RIGHT,
                             "▎ ",
                             bar,
                             Style::default().fg(theme::FG_MUTED).bg(bg),
                         ));
                     } else {
-                        lines.extend(wrap_plain_text(
-                            output,
+                        lines.extend(wrap_plain_text_padded(
+                            trimmed_output,
                             width,
+                            CARD_PAD_RIGHT,
                             "▎ ",
                             bar,
                             Style::default().fg(theme::FG_MUTED).bg(bg),
@@ -380,9 +420,10 @@ impl TranscriptBlock {
                             ));
                         }
                         let header = format!("[{}] {}", ans.header, ans.question);
-                        lines.extend(wrap_plain_text(
+                        lines.extend(wrap_plain_text_padded(
                             &header,
                             width,
+                            CARD_PAD_RIGHT,
                             "▎ ",
                             bar,
                             Style::default().fg(theme::FG_MUTED).bg(bg),
@@ -392,9 +433,10 @@ impl TranscriptBlock {
                         } else {
                             ans.selected.join(", ")
                         };
-                        lines.extend(wrap_plain_text(
+                        lines.extend(wrap_plain_text_padded(
                             &answer_str,
                             width,
+                            CARD_PAD_RIGHT,
                             "▎ → ",
                             Style::default().fg(theme::ACCENT_CODE).bg(bg),
                             Style::default()
@@ -418,6 +460,7 @@ impl TranscriptBlock {
                 cache,
             } => cache.get_or_render(w, false, *version, |_, _| {
                 vec![Line::from(vec![
+                    Span::raw(RAIL_INDENT),
                     Span::styled(
                         "✦ skill ",
                         Style::default()
@@ -442,33 +485,17 @@ impl TranscriptBlock {
                 cache,
             } => cache.get_or_render(w, false, *version, |width, _| {
                 let width = width as usize;
-                let accent = if *is_error {
-                    theme::ACCENT_RED
-                } else if diff_preview.is_some() {
-                    theme::ACCENT_GREEN
-                } else {
-                    theme::FG_DIM
-                };
+                let bg = theme::BG_SURFACE;
+                let parsed = parse_tool_activity(tool_name, summary, *is_error);
+                let bar = Style::default().fg(parsed.bar_color).bg(bg);
+
                 if let Some(diff) = diff_preview {
-                    let bg = theme::BG_SURFACE;
-                    let bar = Style::default().fg(accent).bg(bg);
-                    let mut lines = vec![
-                        pad_surface_line(vec![Span::styled("▎", bar)], width, bg),
-                        pad_surface_line(
-                            vec![
-                                Span::styled("▎ ", bar),
-                                Span::styled(
-                                    summary.clone(),
-                                    Style::default()
-                                        .fg(theme::FG_BRIGHT)
-                                        .bg(bg)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                            ],
-                            width,
-                            bg,
-                        ),
-                    ];
+                    let mut lines = vec![pad_surface_line(
+                        vec![Span::styled("▎", bar)],
+                        width,
+                        bg,
+                    )];
+                    lines.extend(render_tool_activity_header(&parsed, width, bg, true));
                     if !diff.trim().is_empty() {
                         lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
                         for dline in diff.lines().take(28) {
@@ -481,11 +508,12 @@ impl TranscriptBlock {
                             } else {
                                 (theme::FG_MUTED, bg)
                             };
-                            lines.extend(wrap_plain_text(
+                            lines.extend(wrap_plain_text_padded(
                                 dline,
                                 width,
+                                CARD_PAD_RIGHT,
                                 "▎ ",
-                                Style::default().fg(accent).bg(row_bg),
+                                Style::default().fg(parsed.bar_color).bg(row_bg),
                                 Style::default().fg(fg).bg(row_bg),
                             ));
                         }
@@ -493,22 +521,9 @@ impl TranscriptBlock {
                     lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
                     lines
                 } else {
-                    let icon = if *is_error { "✖ " } else { "· " };
-                    vec![Line::from(vec![
-                        Span::styled(icon, Style::default().fg(accent)),
-                        Span::styled(
-                            summary.clone(),
-                            Style::default().fg(if *is_error {
-                                theme::ACCENT_RED
-                            } else {
-                                theme::FG_MUTED
-                            }),
-                        ),
-                        Span::styled(
-                            format!("  [{tool_name}]"),
-                            Style::default().fg(theme::FG_DIM),
-                        ),
-                    ])]
+                    // Compact 1-row elevated surface strip matching the bash card language
+                    // (color-coded left bar, aligned verb column, crisp target, right-aligned meta).
+                    render_tool_activity_header(&parsed, width, bg, false)
                 }
             }),
             TranscriptBlock::ExploreCard {
@@ -543,33 +558,59 @@ impl TranscriptBlock {
                         .unwrap_or_default();
                     format!("done ({st} steps{dur})")
                 };
-                lines.push(pad_surface_line(
-                    vec![
-                        Span::styled("▎ ", bar),
-                        Span::styled(
-                            "explore ",
-                            Style::default()
-                                .fg(accent)
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(meta, Style::default().fg(theme::FG_MUTED).bg(bg)),
-                    ],
-                    width,
-                    bg,
-                ));
-                lines.extend(wrap_plain_text(
-                    mission,
-                    width,
-                    "▎ ",
-                    bar,
-                    Style::default().fg(theme::FG_BRIGHT).bg(bg),
-                ));
+                let verb = "explore  ";
+                let prefix_w = 2 + UnicodeWidthStr::width(verb);
+                let mission_w = UnicodeWidthStr::width(mission.as_str());
+                let meta_w = UnicodeWidthStr::width(meta.as_str());
+                let verb_style = Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD);
+                let meta_style = Style::default().fg(theme::FG_MUTED).bg(bg);
+
+                if !mission.contains('\n')
+                    && prefix_w + mission_w + 2 + meta_w + CARD_PAD_RIGHT <= width
+                {
+                    let spacer = width - (prefix_w + mission_w + meta_w + CARD_PAD_RIGHT);
+                    lines.push(pad_surface_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled(verb, verb_style),
+                            Span::styled(
+                                mission.clone(),
+                                Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                            ),
+                            Span::styled(" ".repeat(spacer), Style::default().bg(bg)),
+                            Span::styled(meta, meta_style),
+                        ],
+                        width,
+                        bg,
+                    ));
+                } else {
+                    lines.push(pad_surface_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled(verb, verb_style),
+                            Span::styled(meta, meta_style),
+                        ],
+                        width,
+                        bg,
+                    ));
+                    lines.extend(wrap_plain_text_padded(
+                        mission,
+                        width,
+                        CARD_PAD_RIGHT,
+                        "▎ ",
+                        bar,
+                        Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                    ));
+                }
                 if live_status.is_none() && !preview.trim().is_empty() {
                     lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
-                    lines.extend(wrap_plain_text(
+                    lines.extend(wrap_plain_text_padded(
                         preview,
                         width,
+                        CARD_PAD_RIGHT,
                         "▎ ",
                         bar,
                         Style::default().fg(theme::FG_MUTED).bg(bg),
@@ -590,13 +631,14 @@ impl TranscriptBlock {
                     NoticeKind::Error => theme::ACCENT_RED,
                 };
                 let prefix = match kind {
-                    NoticeKind::Info => "",
-                    NoticeKind::Warning => "⚠ ",
-                    NoticeKind::Error => "✖ ",
+                    NoticeKind::Info => RAIL_INDENT,
+                    NoticeKind::Warning => "  ⚠ ",
+                    NoticeKind::Error => "  ✖ ",
                 };
-                wrap_plain_text(
+                wrap_plain_text_padded(
                     text,
                     width as usize,
+                    CARD_PAD_RIGHT,
                     prefix,
                     Style::default().fg(color),
                     Style::default().fg(color),
@@ -604,6 +646,314 @@ impl TranscriptBlock {
             }),
         }
     }
+}
+
+/// Minimum display width for the tool verb column inside elevated `ToolActivity` strips so
+/// file paths, patterns, and URLs align on a consistent secondary vertical rail.
+const TOOL_VERB_COL_WIDTH: usize = 6;
+
+struct ParsedToolActivity {
+    tool_name: String,
+    verb: String,
+    target: String,
+    meta: String,
+    verb_color: ratatui::style::Color,
+    bar_color: ratatui::style::Color,
+    bold_verb: bool,
+    is_error: bool,
+}
+
+fn parse_tool_activity(tool_name: &str, summary: &str, is_error: bool) -> ParsedToolActivity {
+    let (canonical_verb, default_verb_color, default_bar_color, default_bold, strip_prefixes): (
+        &str,
+        ratatui::style::Color,
+        ratatui::style::Color,
+        bool,
+        &[&str],
+    ) = match tool_name {
+        "read_file" => (
+            "read",
+            theme::ACCENT_BLUE,
+            theme::FG_DIM,
+            false,
+            &["read ", "read_file "],
+        ),
+        "read_image" => (
+            "image",
+            theme::ACCENT_CODE,
+            theme::FG_DIM,
+            false,
+            &["read_image ", "image "],
+        ),
+        "glob" => ("glob", theme::ACCENT_BLUE, theme::FG_DIM, false, &["glob "]),
+        "grep" => ("grep", theme::ACCENT_BLUE, theme::FG_DIM, false, &["grep "]),
+        "webfetch" => (
+            "fetch",
+            theme::ACCENT_LINK,
+            theme::FG_DIM,
+            false,
+            &["webfetch ", "fetch "],
+        ),
+        "edit_file" => (
+            "edit",
+            theme::ACCENT_GREEN,
+            theme::ACCENT_GREEN,
+            true,
+            &["edit ", "edit_file "],
+        ),
+        "write_file" => (
+            "write",
+            theme::ACCENT_GREEN,
+            theme::ACCENT_GREEN,
+            true,
+            &["write ", "write_file "],
+        ),
+        other => (other, theme::FG_MUTED, theme::FG_DIM, false, &[]),
+    };
+
+    let (verb_color, bar_color, bold_verb) = if is_error {
+        (theme::ACCENT_RED, theme::ACCENT_RED, true)
+    } else {
+        (default_verb_color, default_bar_color, default_bold)
+    };
+
+    let mut body = summary.trim();
+    for pfx in strip_prefixes {
+        if let Some(rest) = body.strip_prefix(pfx) {
+            body = rest.trim_start();
+            break;
+        }
+    }
+
+    let (mut target, mut meta) = split_trailing_parens(body);
+    if target.is_empty() && !meta.is_empty() {
+        target = std::mem::take(&mut meta);
+    }
+
+    ParsedToolActivity {
+        tool_name: tool_name.to_string(),
+        verb: canonical_verb.to_string(),
+        target,
+        meta,
+        verb_color,
+        bar_color,
+        bold_verb,
+        is_error,
+    }
+}
+
+/// Split `"path/to/file (meta)"` into `("path/to/file", "meta")` using balanced parenthesis
+/// matching from the end, preserving any parentheses inside the target path itself.
+fn split_trailing_parens(s: &str) -> (String, String) {
+    let trimmed = s.trim();
+    if !trimmed.ends_with(')') {
+        return (trimmed.to_string(), String::new());
+    }
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for (idx, ch) in trimmed.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = open_idx else {
+        return (trimmed.to_string(), String::new());
+    };
+    let head = trimmed[..start].trim_end();
+    let inner = trimmed[start + 1..trimmed.len() - 1].trim();
+    (head.to_string(), inner.to_string())
+}
+
+fn style_tool_meta_spans(
+    tool_name: &str,
+    meta: &str,
+    is_error: bool,
+    bg: ratatui::style::Color,
+) -> (Vec<Span<'static>>, usize) {
+    if meta.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if is_error {
+        let w = UnicodeWidthStr::width(meta);
+        return (
+            vec![Span::styled(
+                meta.to_string(),
+                Style::default().fg(theme::ACCENT_RED).bg(bg),
+            )],
+            w,
+        );
+    }
+    if matches!(tool_name, "edit_file" | "write_file")
+        && (meta.contains('+') || meta.contains('-'))
+    {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut width = 0usize;
+        let tokens: Vec<&str> = meta.split_whitespace().collect();
+        for (idx, raw) in tokens.iter().enumerate() {
+            let (tok, had_comma) = match raw.strip_suffix(',') {
+                Some(stripped) => (stripped, true),
+                None => (*raw, false),
+            };
+            if idx > 0 {
+                let sep = if tokens[idx - 1].ends_with(',') {
+                    " · "
+                } else {
+                    " "
+                };
+                width += UnicodeWidthStr::width(sep);
+                spans.push(Span::styled(sep, Style::default().fg(theme::FG_DIM).bg(bg)));
+            }
+            let style = if tok.starts_with('+') && tok[1..].chars().all(|c| c.is_ascii_digit()) {
+                Style::default().fg(theme::DIFF_ADD_FG).bg(bg)
+            } else if tok.starts_with('-') && tok[1..].chars().all(|c| c.is_ascii_digit()) {
+                if tok == "-0" {
+                    Style::default().fg(theme::FG_DIM).bg(bg)
+                } else {
+                    Style::default().fg(theme::DIFF_DEL_FG).bg(bg)
+                }
+            } else {
+                Style::default().fg(theme::FG_DIM).bg(bg)
+            };
+            let _ = had_comma;
+            width += UnicodeWidthStr::width(tok);
+            spans.push(Span::styled(tok.to_string(), style));
+        }
+        return (spans, width);
+    }
+
+    let w = UnicodeWidthStr::width(meta);
+    (
+        vec![Span::styled(
+            meta.to_string(),
+            Style::default().fg(theme::FG_DIM).bg(bg),
+        )],
+        w,
+    )
+}
+
+fn render_tool_activity_header(
+    parsed: &ParsedToolActivity,
+    width: usize,
+    bg: ratatui::style::Color,
+    emphasize_target: bool,
+) -> Vec<Line<'static>> {
+    let bar = Style::default().fg(parsed.bar_color).bg(bg);
+    let mut verb_style = Style::default().fg(parsed.verb_color).bg(bg);
+    if parsed.bold_verb {
+        verb_style = verb_style.add_modifier(Modifier::BOLD);
+    }
+
+    let verb_label = if parsed.is_error {
+        format!("✖ {}", parsed.verb)
+    } else {
+        parsed.verb.clone()
+    };
+    let verb_w = UnicodeWidthStr::width(verb_label.as_str());
+    let pad_cols = TOOL_VERB_COL_WIDTH.saturating_sub(verb_w) + 1;
+    let verb_padded = format!("{verb_label}{}", " ".repeat(pad_cols));
+    let verb_col_w = UnicodeWidthStr::width(verb_padded.as_str());
+
+    let mut target_style = Style::default()
+        .fg(if parsed.is_error {
+            theme::ACCENT_RED
+        } else if emphasize_target {
+            theme::FG_BRIGHT
+        } else {
+            theme::FG_PRIMARY
+        })
+        .bg(bg);
+    if emphasize_target && !parsed.is_error {
+        target_style = target_style.add_modifier(Modifier::BOLD);
+    }
+
+    let (meta_spans, meta_w) =
+        style_tool_meta_spans(&parsed.tool_name, &parsed.meta, parsed.is_error, bg);
+    let prefix_w = 2 + verb_col_w; // "▎ " + padded verb column
+    let target_w = UnicodeWidthStr::width(parsed.target.as_str());
+
+    let fits_single_row = !parsed.target.contains('\n')
+        && if meta_w > 0 {
+            prefix_w + target_w + 2 + meta_w + CARD_PAD_RIGHT <= width
+        } else {
+            prefix_w + target_w + CARD_PAD_RIGHT <= width
+        };
+
+    if fits_single_row {
+        let mut row = vec![
+            Span::styled("▎ ", bar),
+            Span::styled(verb_padded, verb_style),
+            Span::styled(parsed.target.clone(), target_style),
+        ];
+        if meta_w > 0 {
+            let spacer = width - (prefix_w + target_w + meta_w + CARD_PAD_RIGHT);
+            row.push(Span::styled(" ".repeat(spacer), Style::default().bg(bg)));
+            row.extend(meta_spans);
+        }
+        return vec![pad_surface_line(row, width, bg)];
+    }
+
+    // Wrapped fallback when target + metadata exceed available width.
+    let mut lines = Vec::new();
+    if parsed.target.is_empty() {
+        let mut row = vec![Span::styled("▎ ", bar), Span::styled(verb_padded, verb_style)];
+        row.extend(meta_spans);
+        lines.push(pad_surface_line(row, width, bg));
+        return lines;
+    }
+
+    let full_prefix = format!("▎ {verb_padded}");
+    let cont_prefix = format!("▎ {}", " ".repeat(verb_col_w));
+    let wrapped = wrap_plain_text_padded(
+        &parsed.target,
+        width,
+        CARD_PAD_RIGHT,
+        &full_prefix,
+        verb_style,
+        target_style,
+    );
+    // Replace the leading `"▎ "` span styling on wrapped lines so the bar uses `bar` style and
+    // continuation rows indent cleanly under the target column.
+    for (idx, line) in wrapped.into_iter().enumerate() {
+        let raw_text = line.to_string();
+        let content_part = raw_text
+            .strip_prefix(&full_prefix)
+            .unwrap_or(raw_text.as_str())
+            .trim_end();
+        if idx == 0 {
+            lines.push(pad_surface_line(
+                vec![
+                    Span::styled("▎ ", bar),
+                    Span::styled(verb_padded.clone(), verb_style),
+                    Span::styled(content_part.to_string(), target_style),
+                ],
+                width,
+                bg,
+            ));
+        } else {
+            lines.push(pad_surface_line(
+                vec![
+                    Span::styled(cont_prefix.clone(), bar),
+                    Span::styled(content_part.to_string(), target_style),
+                ],
+                width,
+                bg,
+            ));
+        }
+    }
+    if meta_w > 0 {
+        let mut meta_row = vec![Span::styled(cont_prefix, bar)];
+        meta_row.extend(meta_spans);
+        lines.push(pad_surface_line(meta_row, width, bg));
+    }
+    lines
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1495,8 +1845,12 @@ impl AppState {
 
     fn rendered_transcript_line(&mut self, target_line: usize) -> Option<String> {
         let width = self.last_content_width.max(10);
-        let num_blocks = self.blocks.len();
         let mut cursor = 0usize;
+        let gaps: Vec<usize> = self
+            .blocks
+            .windows(2)
+            .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
+            .collect();
         for (idx, block) in self.blocks.iter_mut().enumerate() {
             let lines = block.render_lines(width);
             let len = lines.len();
@@ -1504,11 +1858,11 @@ impl AppState {
                 return Some(lines[target_line - cursor].to_string());
             }
             cursor += len;
-            if idx + 1 < num_blocks {
-                if target_line == cursor {
+            if let Some(&gap) = gaps.get(idx) {
+                if target_line >= cursor && target_line < cursor + gap {
                     return Some(String::new());
                 }
-                cursor += 1;
+                cursor += gap;
             }
         }
         None
@@ -1554,13 +1908,23 @@ impl AppState {
 
         for line_idx in start.line..=end.line {
             let text = self.rendered_transcript_line(line_idx).unwrap_or_default();
-            let col_start = if line_idx == start.line { start.col } else { 0 };
+            // On continuation lines of a multi-line selection, skip the shared 2-column left
+            // rail/border gutter (`"  "`, `"▎ "`, `"┃ "`) so copied text stays clean.
+            let col_start = if line_idx == start.line {
+                start.col
+            } else {
+                TEXT_RAIL_OFFSET
+            };
             let col_end = if line_idx == end.line {
                 end.col
             } else {
                 usize::MAX
             };
-            let sliced = slice_by_display_cols(&text, col_start, col_end);
+            let sliced = if col_start > col_end {
+                String::new()
+            } else {
+                slice_by_display_cols(&text, col_start, col_end)
+            };
             out_lines.push(sliced.trim_end().to_string());
         }
 

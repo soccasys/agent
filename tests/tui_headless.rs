@@ -11,6 +11,7 @@ use agent::sandbox::ToolRunStatus;
 use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
 use agent::tui::app::{AppAction, AppState};
+use agent::tui::layout::{self, TEXT_RAIL_OFFSET};
 use agent::tui::render;
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -201,11 +202,12 @@ fn mouse_drag_selection_highlights_and_copies_console_text() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
 
-    // Transcript starts at `transcript_rect` (x = 2, y = 1):
-    // line 0 (screen y = 1): "Alpha beta gamma"
+    // Transcript starts at `transcript_rect` (x = 2, y = 1) with prose aligned on the
+    // shared text rail at `x + TEXT_RAIL_OFFSET`:
+    // line 0 (screen y = 1): "  Alpha beta gamma"
     // line 1 (screen y = 2): ""
-    // line 2 (screen y = 3): "Second line delta"
-    let ox = state.transcript_rect.x;
+    // line 2 (screen y = 3): "  Second line delta"
+    let ox = state.transcript_rect.x + TEXT_RAIL_OFFSET as u16;
     let oy = state.transcript_rect.y;
 
     // 1. Forward single-line drag over "beta" (cols 6..=9 on line 0)
@@ -471,7 +473,8 @@ fn renders_diff_card_explore_progress_and_compact_command() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("edit src/lib.rs (+1 -1)"));
+    assert!(screen.contains("edit   src/lib.rs"));
+    assert!(screen.contains("+1 -1"));
     assert!(screen.contains("+new"));
     assert!(screen.contains("explore"));
     assert!(screen.contains("done (3 steps"));
@@ -509,5 +512,140 @@ fn renders_vision_badge_and_read_image_activity_card() {
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
     let screen = buffer_text(&terminal);
     assert!(screen.contains("· vision"));
-    assert!(screen.contains("read_image assets/ui.png (PNG 1280x720, 48 KiB)"));
+    assert!(screen.contains("image  assets/ui.png"));
+    assert!(screen.contains("PNG 1280x720, 48 KiB"));
+}
+
+#[test]
+fn verifies_css_box_model_alignment_semantic_gaps_and_inline_bash_meta() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.blocks.clear();
+
+    // Consecutive compact tool strips stack tightly (GAP_TIGHT = 0), while transitioning to
+    // canvas `Thought` inserts GAP_NORMAL = 1 so elevated surfaces breathe.
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "g1".into(),
+        tool_name: "glob".into(),
+        summary: "glob *.rs (2 matches)".into(),
+        diff_preview: None,
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "r1".into(),
+        tool_name: "read_file".into(),
+        summary: "read README.md (1-40 of 210)".into(),
+        diff_preview: None,
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::ReasoningDelta("checking files".into()));
+
+    // Bash card with short command -> timing should appear inline on the `$ cmd` header row
+    state.apply_agent_event(AgentEvent::ToolStarted {
+        call_id: "b1".into(),
+        command: "echo hello".into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolFinished {
+        call_id: "b1".into(),
+        command: "echo hello".into(),
+        status: ToolRunStatus::Success,
+        exit_code: Some(0),
+        duration: Duration::from_millis(30),
+        output_preview: "hello\n".into(),
+        truncated: false,
+    });
+
+    // Assistant prose + new User turn (2-line section gap before User)
+    state.apply_agent_event(AgentEvent::ContentDelta("All set.".into()));
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    state.handle_paste("Next step?");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SubmitPrompt("Next step?".into())
+    );
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let buf = terminal.backend().buffer();
+    let grid = layout::PageGrid::compute(buf.area);
+    assert_eq!(grid.outer_margin, layout::OUTER_MARGIN_WIDE);
+    assert_eq!(state.transcript_rect.x, grid.content_x);
+    assert_eq!(state.transcript_rect.width, grid.content_width);
+
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    let find_row = |needle: &str| -> usize {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("expected row containing '{needle}' in:\n{}", rows.join("\n")))
+    };
+
+    // 1. Consecutive compact tool strips sit on consecutive rows (GAP_TIGHT = 0) with aligned
+    //    verb & target columns on BG_SURFACE, followed by GAP_NORMAL = 1 before canvas Thought.
+    let glob_y = find_row("glob   *.rs");
+    let read_y = find_row("read   README.md");
+    let thought_y = find_row("Thought");
+    assert_eq!(read_y, glob_y + 1);
+    assert_eq!(thought_y, read_y + 2);
+
+    let rail_x = (grid.content_x + TEXT_RAIL_OFFSET as u16) as usize;
+    assert_eq!(buf[(grid.content_x, glob_y as u16)].symbol(), "▎");
+    assert_eq!(buf[(grid.content_x, read_y as u16)].symbol(), "▎");
+    assert_eq!(buf[(rail_x as u16, glob_y as u16)].bg, theme::BG_SURFACE);
+    assert_eq!(buf[(rail_x as u16, read_y as u16)].bg, theme::BG_SURFACE);
+    assert_eq!(buf[(rail_x as u16, thought_y as u16)].symbol(), "▸");
+    assert!(rows[glob_y].contains("2 matches"));
+    assert!(rows[read_y].contains("1-40 of 210"));
+
+    // 2. Bash card has GAP_NORMAL = 1 above it, left bar at content_x, `$` on rail_x,
+    //    and inline right-aligned `0.03s` on the exact same row with 2-col right padding.
+    let bash_cmd_y = find_row("$ echo hello");
+    assert_eq!(bash_cmd_y, thought_y + 3); // 1 blank gap + 1 card top-pad row + cmd row
+    assert_eq!(buf[(grid.content_x, bash_cmd_y as u16)].symbol(), "▎");
+    assert_eq!(buf[(rail_x as u16, bash_cmd_y as u16)].symbol(), "$");
+    assert!(
+        rows[bash_cmd_y].contains("0.03s"),
+        "expected inline 0.03s on bash header row: {}",
+        rows[bash_cmd_y]
+    );
+    // Card background extends cleanly to the exact right edge of content_rect.
+    let right_edge_x = grid.content_x + grid.content_width - 1;
+    assert_eq!(buf[(right_edge_x, glob_y as u16)].bg, theme::BG_SURFACE);
+    assert_eq!(buf[(right_edge_x, bash_cmd_y as u16)].bg, theme::BG_SURFACE);
+    assert_eq!(buf[(right_edge_x + 1, bash_cmd_y as u16)].bg, theme::BG_CANVAS);
+
+    // 3. Assistant prose aligns on rail_x, followed by GAP_SECTION = 2 before the new User card.
+    let prose_y = find_row("All set.");
+    assert_eq!(buf[(rail_x as u16, prose_y as u16)].symbol(), "A");
+    let user_y = find_row("Next step?");
+    assert_eq!(user_y, prose_y + 4); // 2 blank section-gap rows + 1 card top-pad row + text row
+    assert_eq!(buf[(grid.content_x, user_y as u16)].symbol(), "┃");
+    assert_eq!(buf[(rail_x as u16, user_y as u16)].symbol(), "N");
+
+    // 4. Composer card shares exact left/right edges with transcript cards, has symmetric
+    //    3-row height for 1-line prompt, caption directly below on canvas, and 1 blank gap
+    //    above the bottom status bar.
+    let composer_y = find_row("Ask anything about your workspace");
+    let caption_y = find_row("qwen3 · offline");
+    let status_y = (buf.area.height - 1) as usize;
+    assert_eq!(buf[(grid.content_x, composer_y as u16)].symbol(), "┃");
+    assert_eq!(buf[(right_edge_x, composer_y as u16)].bg, theme::BG_SURFACE);
+    assert_eq!(buf[(right_edge_x + 1, composer_y as u16)].bg, theme::BG_CANVAS);
+    assert_eq!(caption_y, composer_y + 2); // 1 bottom-pad row inside card, then caption row
+    assert_eq!(buf[(rail_x as u16, caption_y as u16)].bg, theme::BG_CANVAS);
+    assert_eq!(status_y, caption_y + 2); // 1 blank canvas gap above status bar
 }

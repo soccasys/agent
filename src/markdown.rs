@@ -104,6 +104,19 @@ pub fn stabilize_streaming_markdown(input: &str) -> Cow<'_, str> {
 
 /// Render Markdown text into wrapped, styled `ratatui` lines constrained to `width` terminal columns.
 pub fn render_markdown(input: &str, width: u16, streaming: bool) -> Vec<Line<'static>> {
+    render_markdown_with_rail(input, width, 0, streaming)
+}
+
+/// Render Markdown text inside a `width`-column container using a shared left/right text rail
+/// (`rail_indent` columns for prose, headings, lists, tables, and rules), while full-bleed fenced
+/// code blocks span `0..width` with their `▎` accent bar in the left gutter so code aligns on the
+/// same reading rail as surrounding prose.
+pub fn render_markdown_with_rail(
+    input: &str,
+    width: u16,
+    rail_indent: usize,
+    streaming: bool,
+) -> Vec<Line<'static>> {
     let width = width.max(10) as usize;
     let effective = if streaming {
         stabilize_streaming_markdown(input)
@@ -117,7 +130,7 @@ pub fn render_markdown(input: &str, width: u16, streaming: bool) -> Vec<Line<'st
     opts.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(&effective, opts);
-    let mut renderer = MarkdownRenderer::new(width);
+    let mut renderer = MarkdownRenderer::new(width, rail_indent);
     for event in parser {
         renderer.handle_event(event);
     }
@@ -144,9 +157,22 @@ pub fn wrap_plain_text(
     prefix_style: Style,
     text_style: Style,
 ) -> Vec<Line<'static>> {
+    wrap_plain_text_padded(text, width, 0, prefix, prefix_style, text_style)
+}
+
+/// Wrap plain text into styled `Line`s reserving `right_pad` columns of inner right padding
+/// while still filling elevated card backgrounds (`text_style.bg`) across the full `width`.
+pub fn wrap_plain_text_padded(
+    text: &str,
+    width: usize,
+    right_pad: usize,
+    prefix: &str,
+    prefix_style: Style,
+    text_style: Style,
+) -> Vec<Line<'static>> {
     let width = width.max(8);
     let prefix_w = UnicodeWidthStr::width(prefix);
-    let content_w = width.saturating_sub(prefix_w).max(4);
+    let content_w = width.saturating_sub(prefix_w + right_pad).max(4);
     let mut out = Vec::new();
 
     if text.is_empty() {
@@ -211,6 +237,7 @@ struct TableState {
 
 struct MarkdownRenderer {
     width: usize,
+    rail_indent: usize,
     lines: Vec<Line<'static>>,
     style_stack: Vec<Style>,
     inline_spans: Vec<Span<'static>>,
@@ -226,9 +253,10 @@ struct MarkdownRenderer {
 }
 
 impl MarkdownRenderer {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, rail_indent: usize) -> Self {
         Self {
             width,
+            rail_indent,
             lines: Vec::new(),
             style_stack: vec![Style::default().fg(theme::FG_PRIMARY)],
             inline_spans: Vec::new(),
@@ -242,6 +270,11 @@ impl MarkdownRenderer {
             link_url: None,
             table: None,
         }
+    }
+
+    /// Inner width available for prose/tables/rules after symmetric left/right rail margins.
+    fn prose_width(&self) -> usize {
+        self.width.saturating_sub(self.rail_indent * 2).max(8)
     }
 
     fn current_style(&self) -> Style {
@@ -350,11 +383,13 @@ impl MarkdownRenderer {
             Event::Rule => {
                 self.flush_inline(false);
                 self.ensure_blank_line();
-                let rule = "─".repeat(self.width.min(72));
-                self.lines.push(Line::from(Span::styled(
-                    rule,
-                    Style::default().fg(theme::FG_DIM),
-                )));
+                let rule = "─".repeat(self.prose_width().min(72));
+                let mut spans = Vec::with_capacity(2);
+                if self.rail_indent > 0 {
+                    spans.push(Span::raw(" ".repeat(self.rail_indent)));
+                }
+                spans.push(Span::styled(rule, Style::default().fg(theme::FG_DIM)));
+                self.lines.push(Line::from(spans));
                 self.lines.push(Line::default());
             }
             Event::TaskListMarker(checked) => {
@@ -536,6 +571,12 @@ impl MarkdownRenderer {
         let mut first_prefix = Vec::new();
         let mut cont_prefix = Vec::new();
 
+        if self.rail_indent > 0 {
+            let rail = " ".repeat(self.rail_indent);
+            first_prefix.push(Span::raw(rail.clone()));
+            cont_prefix.push(Span::raw(rail));
+        }
+
         for _ in 0..self.blockquote_depth {
             first_prefix.push(Span::styled("▎ ", Style::default().fg(theme::FG_DIM)));
             cont_prefix.push(Span::styled("▎ ", Style::default().fg(theme::FG_DIM)));
@@ -556,7 +597,8 @@ impl MarkdownRenderer {
             cont_prefix.push(Span::raw(" ".repeat(marker_w)));
         }
 
-        let wrapped = wrap_styled_spans(spans, self.width, &first_prefix, &cont_prefix);
+        let wrap_limit = self.width.saturating_sub(self.rail_indent).max(8);
+        let wrapped = wrap_styled_spans(spans, wrap_limit, &first_prefix, &cont_prefix);
         self.lines.extend(wrapped);
 
         if add_blank_after {
@@ -564,8 +606,9 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Render a fenced code block as a clean elevated charcoal surface with a subtle left bar
-    /// and no right-side border so mouse selection copies clean source code.
+    /// Render a fenced code block as a clean elevated charcoal surface with a subtle left bar,
+    /// symmetric inner padding (`padding: 1 2`), and no right-side border so mouse selection
+    /// copies clean source code.
     fn render_code_block(&mut self, lang: &str, code: &str) {
         let assets = highlight_assets();
         let syntax = if lang.is_empty() {
@@ -579,20 +622,20 @@ impl MarkdownRenderer {
 
         let bg = theme::BG_SURFACE;
         let bar_style = Style::default().fg(theme::FG_DIM).bg(bg);
-        let inner_w = self.width.saturating_sub(3).max(8);
+        let right_pad = self.rail_indent.max(2);
+        let inner_w = self.width.saturating_sub(2 + right_pad).max(8);
 
+        self.lines.push(pad_surface_line(
+            vec![Span::styled("▎", bar_style)],
+            self.width,
+            bg,
+        ));
         if !lang.is_empty() {
             self.lines.push(pad_surface_line(
                 vec![
                     Span::styled("▎ ", bar_style),
                     Span::styled(lang.to_string(), Style::default().fg(theme::FG_MUTED).bg(bg)),
                 ],
-                self.width,
-                bg,
-            ));
-        } else {
-            self.lines.push(pad_surface_line(
-                vec![Span::styled("▎", bar_style)],
                 self.width,
                 bg,
             ));
@@ -660,7 +703,7 @@ impl MarkdownRenderer {
 
         // Column separators " │ " take 3 columns between adjacent columns.
         let overhead = num_cols.saturating_sub(1) * 3;
-        let budget = self.width.saturating_sub(overhead).max(num_cols * 2);
+        let budget = self.prose_width().saturating_sub(overhead).max(num_cols * 2);
         let total_content: usize = col_widths.iter().sum();
         if total_content > budget {
             let mut remaining = total_content - budget;
@@ -689,6 +732,7 @@ impl MarkdownRenderer {
             self.lines.extend(render_minimal_table_row(
                 &table.headers,
                 &col_widths,
+                self.rail_indent,
                 header_style,
                 sep_style,
             ));
@@ -699,13 +743,19 @@ impl MarkdownRenderer {
                     rule.push_str("─┼─");
                 }
             }
-            self.lines.push(Line::from(Span::styled(rule, sep_style)));
+            let mut rule_spans = Vec::with_capacity(2);
+            if self.rail_indent > 0 {
+                rule_spans.push(Span::raw(" ".repeat(self.rail_indent)));
+            }
+            rule_spans.push(Span::styled(rule, sep_style));
+            self.lines.push(Line::from(rule_spans));
         }
 
         for row in &table.rows {
             self.lines.extend(render_minimal_table_row(
                 row,
                 &col_widths,
+                self.rail_indent,
                 cell_style,
                 sep_style,
             ));
@@ -745,6 +795,7 @@ impl MarkdownRenderer {
 fn render_minimal_table_row(
     cells: &[String],
     widths: &[usize],
+    rail_indent: usize,
     cell_style: Style,
     sep_style: Style,
 ) -> Vec<Line<'static>> {
@@ -761,7 +812,10 @@ fn render_minimal_table_row(
     let mut lines = Vec::with_capacity(row_height);
 
     for line_idx in 0..row_height {
-        let mut spans = Vec::with_capacity(widths.len() * 2);
+        let mut spans = Vec::with_capacity(widths.len() * 2 + 1);
+        if rail_indent > 0 {
+            spans.push(Span::raw(" ".repeat(rail_indent)));
+        }
         for (col_idx, &w) in widths.iter().enumerate() {
             let text = wrapped_cells[col_idx]
                 .get(line_idx)

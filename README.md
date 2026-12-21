@@ -197,6 +197,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   └── tui/
 │       ├── mod.rs               # Terminal lifecycle guard, crossterm/tokio event loop, OSC 52
 │       ├── app.rs               # Pure AppState, composer, scroll state, slash commands
+│       ├── layout.rs            # CSS-inspired box-model tokens, responsive gutters, semantic vertical gaps
 │       └── render.rs            # Virtualized ratatui transcript, composer, status bar
 └── tests/
     ├── llm_sse_integration.rs   # Local mock HTTP/SSE server & model discovery integration tests

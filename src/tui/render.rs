@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -10,9 +10,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::markdown::{pad_surface_line, wrap_plain_text};
 use crate::theme;
 use crate::tui::app::{AgentUiStatus, AppState, QuestionPromptState};
+use crate::tui::layout::{
+    self, CARD_PAD_Y, FrameLayout, PageGrid, TEXT_RAIL_OFFSET,
+};
 
-pub const MIN_TERMINAL_WIDTH: u16 = 40;
-pub const MIN_TERMINAL_HEIGHT: u16 = 10;
+pub use crate::tui::layout::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 
 pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
@@ -27,35 +29,24 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
         return;
     }
 
-    let bottom_panel_height = if let Some(q) = &state.active_question {
-        let content_w = area.width.saturating_sub(7).max(16) as usize;
+    let grid = PageGrid::compute(area);
+    let question_panel_height = state.active_question.as_ref().map(|q| {
+        let content_w = grid.text_rail_rect(0, 1).width as usize;
         let needed = estimate_question_panel_height(q, content_w);
         // Never starve the transcript viewport; cap panel to at most 65% of terminal height.
         let max_h = ((area.height as usize * 65) / 100).max(7);
         needed.min(max_h) as u16
-    } else {
-        let composer_input_lines = state.composer.line_count().clamp(1, 6) as u16;
-        composer_input_lines + 3
-    };
+    });
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),                   // Subtle top breathing room
-            Constraint::Min(3),                      // Transcript viewport
-            Constraint::Length(1),                   // Gap above composer/question panel
-            Constraint::Length(bottom_panel_height), // Borderless composer or Question panel
-            Constraint::Length(1),                   // Bottom status strip
-        ])
-        .split(area);
+    let layout = FrameLayout::compute(area, state.composer.line_count(), question_panel_height);
 
-    draw_transcript(frame, chunks[1], state);
-    if let Some(q) = &state.active_question {
-        draw_question_panel(frame, chunks[3], q);
-    } else {
-        draw_composer(frame, chunks[3], state);
+    draw_transcript(frame, layout.grid, layout.transcript_band, state);
+    if let (Some(q), Some(panel)) = (&state.active_question, layout.question_panel) {
+        draw_question_panel(frame, layout.grid, panel, q);
+    } else if let (Some(card), Some(caption)) = (layout.composer_card, layout.composer_caption) {
+        draw_composer(frame, layout.grid, card, caption, state);
     }
-    draw_status_bar(frame, chunks[4], state);
+    draw_status_bar(frame, layout.grid, layout.status_bar, state);
 }
 
 fn draw_min_size_guard(frame: &mut Frame<'_>, area: Rect) {
@@ -84,17 +75,18 @@ fn draw_min_size_guard(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(msg, area);
 }
 
-fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
-    // Generous 2-column horizontal margin for calm editorial reading.
-    let side_margin = 2u16;
-    let text_area = Rect {
-        x: area.x + side_margin,
-        y: area.y,
-        width: area.width.saturating_sub(side_margin * 2 + 1).max(10),
-        height: area.height,
-    };
+fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mut AppState) {
+    // Transcript uses the exact same horizontal content column as composer, cards, and status bar.
+    let text_area = grid.content_rect(band.y, band.height);
     let content_width = text_area.width;
     let viewport_height = text_area.height as usize;
+
+    // Precompute semantic vertical gaps between adjacent blocks (shared with app.rs hit-testing).
+    let gaps: Vec<usize> = state
+        .blocks
+        .windows(2)
+        .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
+        .collect();
 
     // Gather total visual line count and slice only visible rows O(H).
     let num_blocks = state.blocks.len();
@@ -104,8 +96,8 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         let len = block.render_lines(content_width).len();
         block_ranges.push((total_lines, len));
         total_lines += len;
-        if idx + 1 < num_blocks {
-            total_lines += 1; // blank separator between blocks
+        if let Some(&gap) = gaps.get(idx) {
+            total_lines += gap;
         }
     }
 
@@ -130,10 +122,12 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             let local_end = (end - *block_start).min(*block_len);
             visible.extend_from_slice(&lines[local_start..local_end]);
         }
-        if idx + 1 < block_ranges.len() {
-            let sep_pos = block_end;
-            if sep_pos >= start && sep_pos < end {
-                visible.push(Line::default());
+        if let Some(&gap) = gaps.get(idx) {
+            for offset in 0..gap {
+                let sep_pos = block_end + offset;
+                if sep_pos >= start && sep_pos < end {
+                    visible.push(Line::default());
+                }
             }
         }
     }
@@ -156,16 +150,20 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             if global_line < sel_start.line || global_line > sel_end.line {
                 continue;
             }
+            // Match `extract_selection_text`: continuation lines start at the shared text rail.
             let c_start = if global_line == sel_start.line {
                 sel_start.col
             } else {
-                0
+                TEXT_RAIL_OFFSET
             };
             let c_end = if global_line == sel_end.line {
                 sel_end.col.min(text_area.width.saturating_sub(1) as usize)
             } else {
                 text_area.width.saturating_sub(1) as usize
             };
+            if c_start > c_end {
+                continue;
+            }
             let y = text_area.y + row_idx as u16;
             for c in c_start..=c_end {
                 let x = text_area.x + c as u16;
@@ -176,6 +174,7 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         }
     }
 
+    // Tuck vertical scrollbar into the right outer gutter so cards align with the composer.
     if total_lines > viewport_height {
         let mut sb_state = ScrollbarState::new(max_scroll.max(1)).position(state.scroll_offset);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -183,10 +182,14 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .track_style(Style::default().fg(theme::BG_SURFACE))
             .begin_symbol(None)
             .end_symbol(None);
-        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+        frame.render_stateful_widget(
+            scrollbar,
+            grid.scrollbar_rect(band.y, band.height),
+            &mut sb_state,
+        );
     }
 
-    if !state.follow_bottom && max_scroll > 0 && area.height >= 2 {
+    if !state.follow_bottom && max_scroll > 0 && band.height >= 2 {
         let pill = " ↓ Ctrl+End to jump to bottom ";
         let pill_w = pill.len() as u16;
         if text_area.width > pill_w + 2 {
@@ -210,17 +213,16 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 }
 
-/// Borderless elevated charcoal composer with a crisp colored vertical left bar
-/// and subtle model/status caption underneath.
-fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let side_margin = 2u16;
-    let panel = Rect {
-        x: area.x + side_margin,
-        y: area.y,
-        width: area.width.saturating_sub(side_margin * 2).max(10),
-        height: area.height,
-    };
-
+/// Borderless elevated charcoal composer wrapping only the input with symmetric vertical/horizontal
+/// padding (`padding: 1 2`) and a left accent bar, paired with a text-rail-aligned metadata
+/// caption directly underneath on the canvas.
+fn draw_composer(
+    frame: &mut Frame<'_>,
+    grid: PageGrid,
+    panel: Rect,
+    caption_area: Rect,
+    state: &AppState,
+) {
     let accent = if state.is_busy() {
         theme::ACCENT_YELLOW
     } else {
@@ -241,67 +243,52 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .set_style(Style::default().fg(accent).bg(theme::BG_SURFACE));
     }
 
-    let inner_x = panel.x + 2;
-    let inner_w = panel.width.saturating_sub(3);
-    if inner_w == 0 || panel.height < 2 {
-        return;
+    let input_h = panel.height.saturating_sub(CARD_PAD_Y * 2).max(1);
+    let input_area = grid.text_rail_rect(panel.y + CARD_PAD_Y, input_h);
+
+    if input_area.width > 0 && panel.height > CARD_PAD_Y * 2 {
+        let (cursor_line, cursor_col) = state.composer.cursor_line_col();
+        let visible_rows = input_area.height as usize;
+        let vertical_scroll = cursor_line.saturating_sub(visible_rows.saturating_sub(1)) as u16;
+
+        let (display_text, text_style) = if state.composer.is_empty() && !state.is_busy() {
+            (
+                "Ask anything about your workspace…".to_string(),
+                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+            )
+        } else {
+            (
+                state.composer.text().to_string(),
+                Style::default().fg(theme::FG_BRIGHT).bg(theme::BG_SURFACE),
+            )
+        };
+
+        frame.render_widget(
+            Paragraph::new(display_text)
+                .style(text_style)
+                .scroll((vertical_scroll, 0)),
+            input_area,
+        );
+
+        if !state.is_busy() {
+            let cx = input_area.x + (cursor_col as u16).min(input_area.width.saturating_sub(1));
+            let cy = input_area.y + (cursor_line as u16).saturating_sub(vertical_scroll);
+            if cy < input_area.y + input_area.height {
+                frame.set_cursor_position((cx, cy));
+            }
+        }
     }
 
-    let input_h = panel.height.saturating_sub(2).max(1);
-    let input_area = Rect {
-        x: inner_x,
-        y: panel.y + 1,
-        width: inner_w,
-        height: input_h,
-    };
-
-    let (cursor_line, cursor_col) = state.composer.cursor_line_col();
-    let visible_rows = input_area.height as usize;
-    let vertical_scroll = cursor_line.saturating_sub(visible_rows.saturating_sub(1)) as u16;
-
-    let (display_text, text_style) = if state.composer.is_empty() && !state.is_busy() {
-        (
-            "Ask anything about your workspace…".to_string(),
-            Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-        )
-    } else {
-        (
-            state.composer.text().to_string(),
-            Style::default().fg(theme::FG_BRIGHT).bg(theme::BG_SURFACE),
-        )
-    };
-
-    frame.render_widget(
-        Paragraph::new(display_text)
-            .style(text_style)
-            .scroll((vertical_scroll, 0)),
-        input_area,
-    );
-
-    // Subtle bottom metadata line inside the composer surface (matches OpenCode footer row).
-    let footer_y = panel.y + panel.height - 1;
-    let footer_area = Rect {
-        x: inner_x,
-        y: footer_y,
-        width: inner_w,
-        height: 1,
-    };
-    let footer_spans = match &state.status {
+    // Model/mode/activity caption on the canvas directly below the composer, aligned to text rail.
+    let bg = theme::BG_CANVAS;
+    let caption_spans = match &state.status {
         AgentUiStatus::Idle => {
             let mut spans = vec![
-                Span::styled(
-                    "agent",
-                    Style::default()
-                        .fg(theme::ACCENT_BLUE)
-                        .bg(theme::BG_SURFACE),
-                ),
-                Span::styled(
-                    " · ",
-                    Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-                ),
+                Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE).bg(bg)),
+                Span::styled(" · ", Style::default().fg(theme::FG_DIM).bg(bg)),
                 Span::styled(
                     state.model.clone(),
-                    Style::default().fg(theme::FG_MUTED).bg(theme::BG_SURFACE),
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
                 ),
                 Span::styled(
                     if state.allow_network {
@@ -315,56 +302,33 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                         } else {
                             theme::FG_DIM
                         })
-                        .bg(theme::BG_SURFACE),
+                        .bg(bg),
                 ),
             ];
             if state.vision_enabled {
                 spans.push(Span::styled(
                     " · vision",
-                    Style::default()
-                        .fg(theme::ACCENT_CODE)
-                        .bg(theme::BG_SURFACE),
+                    Style::default().fg(theme::ACCENT_CODE).bg(bg),
                 ));
             }
             spans
         }
         AgentUiStatus::Thinking => vec![
-            Span::styled(
-                "Thinking…",
-                Style::default()
-                    .fg(theme::ACCENT_YELLOW)
-                    .bg(theme::BG_SURFACE),
-            ),
-            Span::styled(
-                " · Esc to cancel",
-                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-            ),
+            Span::styled("Thinking…", Style::default().fg(theme::ACCENT_YELLOW).bg(bg)),
+            Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
         ],
         AgentUiStatus::Streaming => vec![
-            Span::styled(
-                "Streaming…",
-                Style::default()
-                    .fg(theme::ACCENT_BLUE)
-                    .bg(theme::BG_SURFACE),
-            ),
-            Span::styled(
-                " · Esc to cancel",
-                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-            ),
+            Span::styled("Streaming…", Style::default().fg(theme::ACCENT_BLUE).bg(bg)),
+            Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
         ],
         AgentUiStatus::RunningBash(cmd) => {
             let short = truncate_display(cmd, 36);
             vec![
                 Span::styled(
                     format!("Running bash: {short}"),
-                    Style::default()
-                        .fg(theme::ACCENT_YELLOW)
-                        .bg(theme::BG_SURFACE),
+                    Style::default().fg(theme::ACCENT_YELLOW).bg(bg),
                 ),
-                Span::styled(
-                    " · Esc to cancel",
-                    Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-                ),
+                Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
             ]
         }
         AgentUiStatus::Exploring(mission) => {
@@ -372,50 +336,30 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             vec![
                 Span::styled(
                     format!("Exploring: {short}"),
-                    Style::default()
-                        .fg(theme::ACCENT_BLUE)
-                        .bg(theme::BG_SURFACE),
+                    Style::default().fg(theme::ACCENT_BLUE).bg(bg),
                 ),
-                Span::styled(
-                    " · Esc to cancel",
-                    Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-                ),
+                Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
             ]
         }
         AgentUiStatus::Compacting => vec![
             Span::styled(
                 "Compacting context…",
-                Style::default()
-                    .fg(theme::ACCENT_YELLOW)
-                    .bg(theme::BG_SURFACE),
+                Style::default().fg(theme::ACCENT_YELLOW).bg(bg),
             ),
-            Span::styled(
-                " · Esc to cancel",
-                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
-            ),
+            Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
         ],
         AgentUiStatus::AwaitingQuestion => vec![
             Span::styled(
                 "Awaiting answer…",
-                Style::default()
-                    .fg(theme::ACCENT_HEADING)
-                    .bg(theme::BG_SURFACE),
+                Style::default().fg(theme::ACCENT_HEADING).bg(bg),
             ),
             Span::styled(
                 " · Esc dismiss · Ctrl+C cancel",
-                Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+                Style::default().fg(theme::FG_DIM).bg(bg),
             ),
         ],
     };
-    frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
-
-    if !state.is_busy() {
-        let cx = input_area.x + (cursor_col as u16).min(input_area.width.saturating_sub(1));
-        let cy = input_area.y + (cursor_line as u16).saturating_sub(vertical_scroll);
-        if cy < input_area.y + input_area.height {
-            frame.set_cursor_position((cx, cy));
-        }
-    }
+    frame.render_widget(Paragraph::new(Line::from(caption_spans)), caption_area);
 }
 
 fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> usize {
@@ -429,20 +373,18 @@ fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> 
     )
     .len()
     .max(1);
-    // Header/tabs (1) + blank (1) + question + blank (1) + 2 rows per option + custom row (1) + blank (1) + footer (1) + pad (1)
-    1 + 1 + q_lines + 1 + (item.options.len() * 2) + 1 + 1 + 1 + 1
+    // pad-top (1) + header/tabs (1) + blank (1) + question + blank (1) + 2 rows per option
+    // + custom row (1) + blank (1) + footer (1) + pad-bottom (1)
+    1 + 1 + 1 + q_lines + 1 + (item.options.len() * 2) + 1 + 1 + 1 + 1
 }
 
-/// Elevated borderless question panel matching the minimalist dark aesthetic.
-fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptState) {
-    let side_margin = 2u16;
-    let panel = Rect {
-        x: area.x + side_margin,
-        y: area.y,
-        width: area.width.saturating_sub(side_margin * 2).max(10),
-        height: area.height,
-    };
-
+/// Elevated borderless question panel matching the symmetric card box model (`padding: 1 2`).
+fn draw_question_panel(
+    frame: &mut Frame<'_>,
+    grid: PageGrid,
+    panel: Rect,
+    q: &QuestionPromptState,
+) {
     let bg = theme::BG_SURFACE;
     let highlight_bg = ratatui::style::Color::Rgb(34, 38, 52);
 
@@ -454,9 +396,10 @@ fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptStat
             .set_style(Style::default().fg(theme::ACCENT_HEADING).bg(bg));
     }
 
-    let inner_x = panel.x + 2;
-    let inner_w = panel.width.saturating_sub(3);
-    if inner_w < 8 || panel.height < 4 {
+    let inner_rail = grid.text_rail_rect(panel.y + CARD_PAD_Y, 1);
+    let inner_x = inner_rail.x;
+    let inner_w = inner_rail.width;
+    if inner_w < 8 || panel.height < 5 {
         return;
     }
 
@@ -477,7 +420,10 @@ fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptStat
     }
     for (idx, qi) in q.questions.iter().enumerate() {
         if idx > 0 {
-            tab_spans.push(Span::styled("  ·  ", Style::default().fg(theme::FG_DIM).bg(bg)));
+            tab_spans.push(Span::styled(
+                "  ·  ",
+                Style::default().fg(theme::FG_DIM).bg(bg),
+            ));
         }
         let check = if q.answered[idx] { "✓ " } else { "" };
         let style = if idx == q.current {
@@ -638,10 +584,11 @@ fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptStat
     }
     lines.push(pad_surface_line(custom_spans, width, custom_bg));
 
-    let body_h = panel.height.saturating_sub(2) as usize;
+    // Reserve symmetric top/bottom padding (`CARD_PAD_Y`) plus 1 footer row and 1 blank gap above footer.
+    let body_h = panel.height.saturating_sub(CARD_PAD_Y * 2 + 2).max(1) as usize;
     let body_area = Rect {
         x: inner_x,
-        y: panel.y + 1,
+        y: panel.y + CARD_PAD_Y,
         width: inner_w,
         height: body_h as u16,
     };
@@ -674,19 +621,17 @@ fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptStat
         }
     }
 
-    // 5. Keybind hint footer inside panel
+    // 5. Keybind hint footer inside panel (inset above bottom padding row).
     let hint = if q.typing_custom {
         "Enter submit custom answer · Esc back to choices"
     } else if item.multiple {
         "↑↓ navigate · Space toggle · Enter confirm · 1-9 jump · Tab switch · Esc dismiss"
-    } else if q.questions.len() > 1 {
-        "↑↓ navigate · Enter select · 1-9 select · Tab switch · Esc dismiss"
     } else {
-        "↑↓ navigate · Enter select · 1-9 select · Esc dismiss"
+        "↑↓ navigate · Enter select · 1-9 select · Tab switch · Esc dismiss"
     };
     let footer_area = Rect {
         x: inner_x,
-        y: panel.y + panel.height - 1,
+        y: panel.y + panel.height.saturating_sub(1 + CARD_PAD_Y),
         width: inner_w,
         height: 1,
     };
@@ -696,7 +641,7 @@ fn draw_question_panel(frame: &mut Frame<'_>, area: Rect, q: &QuestionPromptStat
     );
 }
 
-fn draw_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn draw_status_bar(frame: &mut Frame<'_>, grid: PageGrid, area: Rect, state: &AppState) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG_STATUS)),
         area,
@@ -752,12 +697,8 @@ fn draw_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
     ));
 
-    let inner = Rect {
-        x: area.x + 2,
-        y: area.y,
-        width: area.width.saturating_sub(4),
-        height: 1,
-    };
+    // Align status bar inner content cleanly with the shared page content column.
+    let inner = grid.content_rect(area.y, 1);
 
     let right_line = Line::from(right_spans);
     let right_w = right_line.width() as u16;

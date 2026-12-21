@@ -1,4 +1,5 @@
 pub mod app;
+pub mod layout;
 pub mod render;
 
 use std::io::{self, Write};
