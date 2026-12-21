@@ -1,6 +1,6 @@
 # Architecture (How)
 
-> **Status:** Implemented v0.1.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
+> **Status:** Implemented v0.2.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
 
 ## Document Overview
 

@@ -1,6 +1,6 @@
 # Specification (What & Why)
 
-> **Status:** v0.1.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
+> **Status:** v0.2.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
 
 ## 1. Problem Statement & Motivation
 
