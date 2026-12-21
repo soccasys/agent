@@ -5,9 +5,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use agent::images::encode_image_attachment;
 use agent::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, OpenAiClient, StreamDelta, ToolCallAssembler,
-    resolve_model,
+    resolve_model, resolve_model_info,
 };
 
 async fn spawn_mock_http_server(
@@ -196,4 +197,170 @@ async fn http_error_surfaces_api_status() {
         Ok(_) => panic!("expected ApiStatus 503, got Ok"),
         Err(other) => panic!("expected ApiStatus 503, got Err({other:?})"),
     }
+}
+
+#[tokio::test]
+async fn vision_capability_discovery_and_multimodal_wire_request() {
+    use std::sync::{Arc, Mutex};
+
+    let captured_body = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_body);
+
+    let base = spawn_mock_http_server(move |req| {
+        if req.starts_with("GET /v1/models") {
+            let body = r#"{"object":"list","data":[{"id":"qwen3-vl","max_model_len":131072,"capabilities":{"vision":true}}]}"#;
+            return vec![
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .into_bytes(),
+            ];
+        }
+        if let Some((_, body)) = req.split_once("\r\n\r\n") {
+            *captured_clone.lock().unwrap() = body.to_string();
+        }
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I see a PNG.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+            )
+            .into_bytes(),
+        ]
+    })
+    .await;
+
+    let client = OpenAiClient::new(&base, None).unwrap();
+    let info = resolve_model_info(&client, None, &base).await.unwrap();
+    assert_eq!(info.id, "qwen3-vl");
+    assert_eq!(info.max_model_len, Some(131072));
+    assert_eq!(info.supports_vision, Some(true));
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&16u32.to_be_bytes());
+    png.extend_from_slice(&16u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+    let att = encode_image_attachment("icon.png", &png, 4096, Some("low".into())).unwrap();
+    let req = ChatRequest {
+        model: info.id,
+        messages: vec![ChatMessage::user_with_images(&[att])],
+        tools: vec![],
+        temperature: None,
+        max_tokens: None,
+    };
+
+    let mut stream = client
+        .chat_stream(req, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let StreamDelta::Content(c) = item.unwrap() {
+            text.push_str(&c);
+        }
+    }
+    assert_eq!(text, "I see a PNG.");
+
+    let wire: serde_json::Value =
+        serde_json::from_str(&captured_body.lock().unwrap()).expect("valid JSON request body");
+    let parts = wire["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], "text");
+    assert!(parts[0]["text"].as_str().unwrap().contains("icon.png"));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert!(
+        parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert_eq!(parts[1]["image_url"]["detail"], "low");
+}
+
+#[tokio::test]
+async fn tokenize_probe_detects_vllm_vision_and_text_only_models() {
+    let http_json = |status: &str, body: &str| {
+        vec![
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes(),
+        ]
+    };
+
+    // 1. Vision model (vanilla vLLM /v1/models omits vision field; /tokenize expands image tokens)
+    let base_vision = spawn_mock_http_server(move |req| {
+        if req.starts_with("GET /v1/models") {
+            return http_json(
+                "200 OK",
+                r#"{"object":"list","data":[{"id":"nvidia/Qwen3.8-Flash-Next-FP4-Local","max_model_len":262144}]}"#,
+            );
+        }
+        if req.starts_with("POST /tokenize") {
+            if req.contains("\"image_url\"") {
+                return http_json("200 OK", r#"{"count":119}"#);
+            }
+            return http_json("200 OK", r#"{"count":53}"#);
+        }
+        http_json("404 Not Found", r#"{"error":"not found"}"#)
+    })
+    .await;
+    let client = OpenAiClient::new(&base_vision, None).unwrap();
+    let info = resolve_model_info(&client, None, &base_vision).await.unwrap();
+    assert_eq!(info.supports_vision, Some(true));
+
+    // 2. Text-only model rejecting image_url on /tokenize with HTTP 400
+    let base_text_err = spawn_mock_http_server(move |req| {
+        if req.starts_with("GET /v1/models") {
+            return http_json("200 OK", r#"{"object":"list","data":[{"id":"llama3-text"}]}"#);
+        }
+        if req.starts_with("POST /tokenize") {
+            if req.contains("\"image_url\"") {
+                return http_json("400 Bad Request", r#"{"error":"At most 0 image(s) allowed"}"#);
+            }
+            return http_json("200 OK", r#"{"count":12}"#);
+        }
+        http_json("404 Not Found", r#"{"error":"not found"}"#)
+    })
+    .await;
+    let client = OpenAiClient::new(&base_text_err, None).unwrap();
+    let info = resolve_model_info(&client, None, &base_text_err).await.unwrap();
+    assert_eq!(info.supports_vision, Some(false));
+
+    // 3. Text-only model silently dropping image_url (same token count)
+    let base_text_drop = spawn_mock_http_server(move |req| {
+        if req.starts_with("GET /v1/models") {
+            return http_json("200 OK", r#"{"object":"list","data":[{"id":"silent-text"}]}"#);
+        }
+        if req.starts_with("POST /tokenize") {
+            return http_json("200 OK", r#"{"count":12}"#);
+        }
+        http_json("404 Not Found", r#"{"error":"not found"}"#)
+    })
+    .await;
+    let client = OpenAiClient::new(&base_text_drop, None).unwrap();
+    let info = resolve_model_info(&client, None, &base_text_drop).await.unwrap();
+    assert_eq!(info.supports_vision, Some(false));
+
+    // 4. Server without /tokenize endpoint (404) -> unknown (None)
+    let base_no_tok = spawn_mock_http_server(move |req| {
+        if req.starts_with("GET /v1/models") {
+            return http_json("200 OK", r#"{"object":"list","data":[{"id":"unknown-srv"}]}"#);
+        }
+        http_json("404 Not Found", r#"{"error":"not found"}"#)
+    })
+    .await;
+    let client = OpenAiClient::new(&base_no_tok, None).unwrap();
+    let info = resolve_model_info(&client, None, &base_no_tok).await.unwrap();
+    assert_eq!(info.supports_vision, None);
 }

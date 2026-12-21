@@ -287,28 +287,47 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         height: 1,
     };
     let footer_spans = match &state.status {
-        AgentUiStatus::Idle => vec![
-            Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE).bg(theme::BG_SURFACE)),
-            Span::styled(" · ", Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE)),
-            Span::styled(
-                state.model.clone(),
-                Style::default().fg(theme::FG_MUTED).bg(theme::BG_SURFACE),
-            ),
-            Span::styled(
-                if state.allow_network {
-                    " · net"
-                } else {
-                    " · offline"
-                },
-                Style::default()
-                    .fg(if state.allow_network {
-                        theme::ACCENT_YELLOW
+        AgentUiStatus::Idle => {
+            let mut spans = vec![
+                Span::styled(
+                    "agent",
+                    Style::default()
+                        .fg(theme::ACCENT_BLUE)
+                        .bg(theme::BG_SURFACE),
+                ),
+                Span::styled(
+                    " · ",
+                    Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+                ),
+                Span::styled(
+                    state.model.clone(),
+                    Style::default().fg(theme::FG_MUTED).bg(theme::BG_SURFACE),
+                ),
+                Span::styled(
+                    if state.allow_network {
+                        " · net"
                     } else {
-                        theme::FG_DIM
-                    })
-                    .bg(theme::BG_SURFACE),
-            ),
-        ],
+                        " · offline"
+                    },
+                    Style::default()
+                        .fg(if state.allow_network {
+                            theme::ACCENT_YELLOW
+                        } else {
+                            theme::FG_DIM
+                        })
+                        .bg(theme::BG_SURFACE),
+                ),
+            ];
+            if state.vision_enabled {
+                spans.push(Span::styled(
+                    " · vision",
+                    Style::default()
+                        .fg(theme::ACCENT_CODE)
+                        .bg(theme::BG_SURFACE),
+                ));
+            }
+            spans
+        }
         AgentUiStatus::Thinking => vec![
             Span::styled(
                 "Thinking…",

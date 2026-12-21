@@ -189,6 +189,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
         Arc::clone(&launch.skills),
     );
     state.max_context_tokens = launch.agent_opts.max_context_tokens;
+    state.vision_enabled = launch.agent_opts.vision_enabled;
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);

@@ -484,3 +484,30 @@ fn renders_diff_card_explore_progress_and_compact_command() {
         AppAction::Compact
     );
 }
+
+#[test]
+fn renders_vision_badge_and_read_image_activity_card() {
+    let mut state = AppState::new(
+        "qwen3-vl".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.vision_enabled = true;
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "img1".into(),
+        tool_name: "read_image".into(),
+        summary: "read_image assets/ui.png (PNG 1280x720, 48 KiB)".into(),
+        diff_preview: None,
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let backend = TestBackend::new(96, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("· vision"));
+    assert!(screen.contains("read_image assets/ui.png (PNG 1280x720, 48 KiB)"));
+}

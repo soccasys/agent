@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::llm::{ChatMessage, Role, ToolCall};
+use crate::llm::{ChatMessage, ContentPart, MessageContent, Role, ToolCall};
 
 /// Tool names whose outputs are pure/idempotent snapshots and safe to deduplicate
 /// when superseded by a later identical call.
-const DEDUP_SAFE_TOOLS: &[&str] = &["read_file", "glob", "grep", "webfetch"];
+const DEDUP_SAFE_TOOLS: &[&str] = &["read_file", "read_image", "glob", "grep", "webfetch"];
 
 pub const COMPACTION_SYSTEM_INSTRUCTION: &str = concat!(
     "You are compacting an ongoing coding agent session whose context window is nearly full. ",
@@ -58,13 +58,138 @@ pub fn deduplicate_read_only_tool_outputs(messages: &mut [ChatMessage]) -> usize
             && *idx < latest
         {
             let marker = format!("[Output truncated: superseded by later identical call to {name}]");
-            if messages[*idx].content.as_deref() != Some(marker.as_str()) {
-                messages[*idx].content = Some(marker);
+            if messages[*idx].content_text() != Some(marker.as_str()) {
+                messages[*idx].content = Some(MessageContent::Text(marker));
                 replaced += 1;
             }
         }
     }
     replaced
+}
+
+/// Prune superseded duplicate image attachments and enforce a rolling `max_images` cap
+/// across conversation history (keeping the newest `max_images` `ImageUrl` parts intact).
+/// Any multipart message with zero remaining images is collapsed back to plain `MessageContent::Text`.
+pub fn prune_images_in_history(messages: &mut [ChatMessage], max_images: usize) -> usize {
+    // 1. Collect all (msg_idx, part_idx, optional_source_key) in chronological order.
+    let mut locations: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        if let Some(MessageContent::Parts(parts)) = &msg.content {
+            for (part_idx, part) in parts.iter().enumerate() {
+                if matches!(part, ContentPart::ImageUrl { .. }) {
+                    let source_key = part_idx
+                        .checked_sub(1)
+                        .and_then(|prev| parts.get(prev))
+                        .and_then(|p| match p {
+                            ContentPart::Text { text } => extract_attachment_source(text),
+                            ContentPart::ImageUrl { .. } => None,
+                        });
+                    locations.push((msg_idx, part_idx, source_key));
+                }
+            }
+        }
+    }
+
+    if locations.is_empty() {
+        return 0;
+    }
+
+    // 2. Walk newest -> oldest: drop duplicate sources first, then enforce rolling cap.
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut kept = 0usize;
+    let mut to_replace: Vec<(usize, usize, &'static str)> = Vec::new();
+
+    for &(msg_idx, part_idx, ref source_key) in locations.iter().rev() {
+        if let Some(src) = source_key
+            && !seen_sources.insert(src.clone())
+        {
+            to_replace.push((
+                msg_idx,
+                part_idx,
+                "[Image data omitted: superseded by later read]",
+            ));
+            continue;
+        }
+        if kept < max_images {
+            kept += 1;
+        } else {
+            to_replace.push((
+                msg_idx,
+                part_idx,
+                "[Image data omitted from earlier turn to stay within context image limit]",
+            ));
+        }
+    }
+
+    let replaced = to_replace.len();
+    for (msg_idx, part_idx, placeholder) in to_replace {
+        if let Some(MessageContent::Parts(parts)) = &mut messages[msg_idx].content
+            && let Some(slot) = parts.get_mut(part_idx)
+        {
+            *slot = ContentPart::Text {
+                text: placeholder.to_string(),
+            };
+        }
+    }
+
+    // 3. Collapse any multipart messages that no longer carry images into plain text.
+    for msg in messages.iter_mut() {
+        collapse_text_only_parts(msg);
+    }
+
+    replaced
+}
+
+/// Strip all `ImageUrl` parts before running tool-free context compaction so summarization
+/// never wastes vision tokens or violates server `--limit-mm-per-prompt` ceilings.
+pub fn strip_images_for_compaction(messages: &mut [ChatMessage]) -> usize {
+    let mut stripped = 0usize;
+    for msg in messages.iter_mut() {
+        if let Some(MessageContent::Parts(parts)) = &mut msg.content {
+            for part in parts.iter_mut() {
+                if matches!(part, ContentPart::ImageUrl { .. }) {
+                    *part = ContentPart::Text {
+                        text: "[Image data omitted during compaction]".to_string(),
+                    };
+                    stripped += 1;
+                }
+            }
+        }
+        collapse_text_only_parts(msg);
+    }
+    stripped
+}
+
+fn extract_attachment_source(caption: &str) -> Option<String> {
+    let rest = caption.strip_prefix("[Tool image attachment: ")?;
+    let end = rest.rfind(" (").or_else(|| rest.rfind(']'))?;
+    let source = rest[..end].trim();
+    if source.is_empty() {
+        None
+    } else {
+        Some(source.to_string())
+    }
+}
+
+fn collapse_text_only_parts(msg: &mut ChatMessage) {
+    let should_collapse = matches!(
+        &msg.content,
+        Some(MessageContent::Parts(parts))
+            if !parts.iter().any(|p| matches!(p, ContentPart::ImageUrl { .. }))
+    );
+    if should_collapse
+        && let Some(MessageContent::Parts(parts)) = msg.content.take()
+    {
+        let joined = parts
+            .into_iter()
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text),
+                ContentPart::ImageUrl { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        msg.content = Some(MessageContent::Text(joined));
+    }
 }
 
 /// Build a fresh, structurally valid message history after context compaction.
@@ -238,14 +363,58 @@ mod tests {
         assert_eq!(count, 1);
         assert!(
             msgs[3]
-                .content
-                .as_deref()
+                .content_text()
                 .unwrap()
                 .contains("superseded by later identical call to read_file")
         );
-        assert_eq!(msgs[5].content.as_deref(), Some("first ls"));
-        assert_eq!(msgs[7].content.as_deref(), Some("new file content"));
-        assert_eq!(msgs[9].content.as_deref(), Some("second ls"));
+        assert_eq!(msgs[5].content_text(), Some("first ls"));
+        assert_eq!(msgs[7].content_text(), Some("new file content"));
+        assert_eq!(msgs[9].content_text(), Some("second ls"));
+    }
+
+    #[test]
+    fn prunes_duplicate_and_older_images_and_strips_for_compaction() {
+        use crate::images::{ImageAttachment, ImageFormat, ImageMetadata};
+
+        let make_img = |src: &str| ImageAttachment {
+            source: src.into(),
+            mime_type: "image/png".into(),
+            data_url: format!("data:image/png;base64,fake_{src}"),
+            metadata: ImageMetadata {
+                format: ImageFormat::Png,
+                width: Some(100),
+                height: Some(100),
+                byte_len: 1024,
+            },
+            detail: None,
+        };
+
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user_with_images(&[make_img("a.png")]),
+            ChatMessage::user_with_images(&[make_img("b.png")]),
+            ChatMessage::user_with_images(&[make_img("c.png")]),
+            ChatMessage::user_with_images(&[make_img("a.png")]), // supersedes msgs[1]
+        ];
+
+        // Cap at 2 images: keeps c.png and latest a.png; prunes older a.png (dup) and b.png (cap).
+        let pruned = prune_images_in_history(&mut msgs, 2);
+        assert_eq!(pruned, 2);
+        assert!(msgs[1].content_text().unwrap().contains("superseded"));
+        assert!(msgs[1].content_text().unwrap().contains("a.png"));
+        assert!(msgs[2].content_text().unwrap().contains("context image limit"));
+        assert!(msgs[3].content.as_ref().unwrap().has_images());
+        assert!(msgs[4].content.as_ref().unwrap().has_images());
+
+        // Compaction strips all remaining images and collapses to plain text.
+        let stripped = strip_images_for_compaction(&mut msgs);
+        assert_eq!(stripped, 2);
+        for m in &msgs {
+            if let Some(c) = &m.content {
+                assert!(!c.has_images());
+            }
+        }
+        assert!(msgs[4].content_text().unwrap().contains("a.png"));
     }
 
     #[test]

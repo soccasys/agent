@@ -8,12 +8,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
     COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
-    deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+    deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
+    strip_images_for_compaction,
 };
 use crate::fs_tools::{
     GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, glob_tool_definition, grep_tool_definition,
     read_file_tool_definition,
 };
+use crate::images::{ImageAttachment, ReadImageArgs, read_image_tool_definition};
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, StreamDelta, ToolCall, ToolCallAssembler,
     ToolDefinition, ToolFunctionDef,
@@ -53,6 +55,9 @@ pub struct ExploreOptions {
     pub allow_network: bool,
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
+    pub vision_enabled: bool,
+    pub max_image_bytes: usize,
+    pub max_images_in_context: usize,
 }
 
 pub struct ExploreRunner {
@@ -87,14 +92,17 @@ impl ExploreRunner {
         F: FnMut(String) + Send,
     {
         let started = Instant::now();
-        let system_prompt = build_explorer_system_prompt(&args);
-        let tool_defs = vec![
+        let system_prompt = build_explorer_system_prompt(&args, self.options.vision_enabled);
+        let mut tool_defs = vec![
             read_file_tool_definition(),
             glob_tool_definition(),
             grep_tool_definition(),
             bash_tool_definition_with_mode(self.options.allow_network, true),
             report_findings_tool_definition(),
         ];
+        if self.options.vision_enabled {
+            tool_defs.insert(1, read_image_tool_definition());
+        }
 
         let mut messages = vec![
             ChatMessage::system(system_prompt.clone()),
@@ -130,8 +138,9 @@ impl ExploreRunner {
             steps_taken = step + 1;
             let step_tag = self.format_step_tag(steps_taken);
 
-            // 1. Deduplicate superseded read-only tool outputs.
+            // 1. Deduplicate superseded read-only tool outputs and enforce rolling image cap.
             deduplicate_read_only_tool_outputs(&mut messages);
+            prune_images_in_history(&mut messages, self.options.max_images_in_context);
 
             // 2. Auto-compact subagent context if threshold reached.
             if let Some(trigger) = compact_trigger
@@ -283,6 +292,7 @@ impl ExploreRunner {
             );
 
             let mut staged_results = Vec::with_capacity(tool_calls.len());
+            let mut staged_images: Vec<ImageAttachment> = Vec::new();
             let mut reported_findings: Option<String> = None;
 
             for tc in &tool_calls {
@@ -300,7 +310,12 @@ impl ExploreRunner {
                     .execute_subagent_tool(tc, steps_taken, cancel.clone(), &mut on_progress)
                     .await
                 {
-                    SubToolOutcome::Result(msg) => staged_results.push(msg),
+                    SubToolOutcome::Result(msg, img) => {
+                        staged_results.push(msg);
+                        if let Some(att) = img {
+                            staged_images.push(att);
+                        }
+                    }
                     SubToolOutcome::Reported(findings) => {
                         reported_findings = Some(findings);
                         staged_results.push(ChatMessage::tool_result(
@@ -322,6 +337,9 @@ impl ExploreRunner {
 
             messages.push(assistant_msg);
             messages.extend(staged_results);
+            if !staged_images.is_empty() {
+                messages.push(ChatMessage::user_with_images(&staged_images));
+            }
 
             if let Some(findings) = reported_findings {
                 return ExploreOutcome {
@@ -385,47 +403,96 @@ impl ExploreRunner {
                     on_progress(format!("{step_tag}: reporting findings"));
                     SubToolOutcome::Reported(args.findings)
                 }
-                Ok(_) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    "Error: `findings` must not be empty.",
-                )),
-                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    format!("Error: invalid JSON for report_findings: {e}"),
-                )),
+                Ok(_) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(tc.id.clone(), "Error: `findings` must not be empty."),
+                    None,
+                ),
+                Err(e) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!("Error: invalid JSON for report_findings: {e}"),
+                    ),
+                    None,
+                ),
             },
             "read_file" => match serde_json::from_str::<ReadFileArgs>(&tc.function.arguments) {
                 Ok(args) => {
                     on_progress(format!("{step_tag}: read {}", args.path));
                     let out = self.fs_tools.read_file(args);
-                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                    SubToolOutcome::Result(
+                        ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+                        None,
+                    )
                 }
-                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    format!("Error: invalid read_file args: {e}"),
-                )),
+                Err(e) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!("Error: invalid read_file args: {e}"),
+                    ),
+                    None,
+                ),
             },
+            "read_image" => {
+                if !self.options.vision_enabled {
+                    return SubToolOutcome::Result(
+                        ChatMessage::tool_result(
+                            tc.id.clone(),
+                            "Error: read_image is not available because vision is disabled.",
+                        ),
+                        None,
+                    );
+                }
+                match serde_json::from_str::<ReadImageArgs>(&tc.function.arguments) {
+                    Ok(args) => {
+                        on_progress(format!("{step_tag}: read_image {}", args.path));
+                        let out = self.fs_tools.read_image(args, self.options.max_image_bytes);
+                        SubToolOutcome::Result(
+                            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+                            out.attachment,
+                        )
+                    }
+                    Err(e) => SubToolOutcome::Result(
+                        ChatMessage::tool_result(
+                            tc.id.clone(),
+                            format!("Error: invalid read_image args: {e}"),
+                        ),
+                        None,
+                    ),
+                }
+            }
             "glob" => match serde_json::from_str::<GlobArgs>(&tc.function.arguments) {
                 Ok(args) => {
                     on_progress(format!("{step_tag}: glob {}", args.pattern));
                     let out = self.fs_tools.glob(args);
-                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                    SubToolOutcome::Result(
+                        ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+                        None,
+                    )
                 }
-                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    format!("Error: invalid glob args: {e}"),
-                )),
+                Err(e) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!("Error: invalid glob args: {e}"),
+                    ),
+                    None,
+                ),
             },
             "grep" => match serde_json::from_str::<GrepArgs>(&tc.function.arguments) {
                 Ok(args) => {
                     on_progress(format!("{step_tag}: grep '{}'", args.pattern));
                     let out = self.fs_tools.grep(args);
-                    SubToolOutcome::Result(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+                    SubToolOutcome::Result(
+                        ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+                        None,
+                    )
                 }
-                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    format!("Error: invalid grep args: {e}"),
-                )),
+                Err(e) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!("Error: invalid grep args: {e}"),
+                    ),
+                    None,
+                ),
             },
             "bash" => match serde_json::from_str::<BashToolArgs>(&tc.function.arguments) {
                 Ok(args) => {
@@ -435,27 +502,43 @@ impl ExploreRunner {
                         Ok(out) if out.status == ToolRunStatus::Cancelled => {
                             SubToolOutcome::Cancelled
                         }
-                        Ok(out) => SubToolOutcome::Result(ChatMessage::tool_result(
-                            tc.id.clone(),
-                            out.llm_output,
-                        )),
-                        Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                            tc.id.clone(),
-                            format!("Error executing read-only bash: {e}"),
-                        )),
+                        Ok(out) => SubToolOutcome::Result(
+                            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+                            None,
+                        ),
+                        Err(e) => SubToolOutcome::Result(
+                            ChatMessage::tool_result(
+                                tc.id.clone(),
+                                format!("Error executing read-only bash: {e}"),
+                            ),
+                            None,
+                        ),
                     }
                 }
-                Err(e) => SubToolOutcome::Result(ChatMessage::tool_result(
-                    tc.id.clone(),
-                    format!("Error: invalid bash args: {e}"),
-                )),
-            },
-            other => SubToolOutcome::Result(ChatMessage::tool_result(
-                tc.id.clone(),
-                format!(
-                    "Error: tool '{other}' is not available in read-only explore mode. Available tools: read_file, glob, grep, bash (read-only), report_findings."
+                Err(e) => SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!("Error: invalid bash args: {e}"),
+                    ),
+                    None,
                 ),
-            )),
+            },
+            other => {
+                let avail = if self.options.vision_enabled {
+                    "read_file, read_image, glob, grep, bash (read-only), report_findings"
+                } else {
+                    "read_file, glob, grep, bash (read-only), report_findings"
+                };
+                SubToolOutcome::Result(
+                    ChatMessage::tool_result(
+                        tc.id.clone(),
+                        format!(
+                            "Error: tool '{other}' is not available in read-only explore mode. Available tools: {avail}."
+                        ),
+                    ),
+                    None,
+                )
+            }
         }
     }
 
@@ -465,6 +548,7 @@ impl ExploreRunner {
         cancel: CancellationToken,
     ) -> Result<String, LlmError> {
         let mut req_msgs = messages.to_vec();
+        strip_images_for_compaction(&mut req_msgs);
         req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
         let req = ChatRequest {
             model: self.options.model.clone(),
@@ -485,12 +569,12 @@ impl ExploreRunner {
 }
 
 enum SubToolOutcome {
-    Result(ChatMessage),
+    Result(ChatMessage, Option<ImageAttachment>),
     Reported(String),
     Cancelled,
 }
 
-fn build_explorer_system_prompt(args: &ExploreArgs) -> String {
+fn build_explorer_system_prompt(args: &ExploreArgs, vision_enabled: bool) -> String {
     let mut prompt = format!(
         "You are a focused, READ-ONLY codebase exploration subagent.\n\
          Your mission is to investigate the workspace thoroughly and return a concise, factual report.\n\n\
@@ -503,13 +587,18 @@ fn build_explorer_system_prompt(args: &ExploreArgs) -> String {
             args.files.join(", ")
         ));
     }
-    prompt.push_str(
+    let read_tools = if vision_enabled {
+        "`glob`, `grep`, `read_file`, `read_image`, and read-only `bash`"
+    } else {
+        "`glob`, `grep`, `read_file`, and read-only `bash`"
+    };
+    prompt.push_str(&format!(
         "RULES:\n\
-         1. Use `glob`, `grep`, `read_file`, and read-only `bash` (e.g. `git log`, `git diff`) to gather verified facts.\n\
+         1. Use {read_tools} (e.g. `git log`, `git diff`) to gather verified facts.\n\
          2. Do NOT attempt to modify files—`/work` is strictly read-only.\n\
          3. Cite exact file paths and line numbers/symbols you verified.\n\
-         4. As soon as you have a complete answer, call `report_findings` with your structured report to finish.",
-    );
+         4. As soon as you have a complete answer, call `report_findings` with your structured report to finish."
+    ));
     prompt
 }
 

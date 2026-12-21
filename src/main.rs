@@ -59,6 +59,14 @@ fn main() -> anyhow::Result<()> {
             Arc::clone(&skills),
         ));
 
+        let vision_enabled = cfg
+            .llm
+            .vision
+            .or(model_info.supports_vision)
+            .unwrap_or(false);
+        cfg.webfetch.vision_enabled = vision_enabled;
+        cfg.webfetch.max_image_bytes = cfg.agent.max_image_bytes;
+
         let webfetch: Option<Arc<dyn WebFetcher>> = if cfg.webfetch.enabled {
             let fetcher = HostWebFetcher::new(cfg.webfetch.clone())
                 .map_err(anyhow::Error::msg)
@@ -80,6 +88,9 @@ fn main() -> anyhow::Result<()> {
             max_context_tokens,
             compact_threshold_ratio: cfg.agent.compact_threshold_ratio,
             subagent_max_turns: cfg.agent.subagent_max_turns,
+            vision_enabled,
+            max_image_bytes: cfg.agent.max_image_bytes,
+            max_images_in_context: cfg.agent.max_images_in_context,
         };
 
         run_tui(TuiLaunchConfig {

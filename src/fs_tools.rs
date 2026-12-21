@@ -9,6 +9,10 @@ use serde::Deserialize;
 use serde_json::json;
 use similar::{ChangeTag, TextDiff};
 
+use crate::images::{
+    ImageAttachment, ReadImageArgs, encode_image_attachment, format_human_bytes,
+    inspect_image_bytes,
+};
 use crate::llm::{ToolDefinition, ToolFunctionDef};
 use crate::skills::SkillRegistry;
 
@@ -29,6 +33,17 @@ pub struct FileToolOutput {
     pub summary: String,
     /// Optional colored unified diff preview for `edit_file` / `write_file`.
     pub diff_preview: Option<String>,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageToolOutput {
+    /// Text returned to the LLM as the `role: "tool"` message.
+    pub llm_output: String,
+    /// Concise 1-line summary shown on the TUI tool card header.
+    pub summary: String,
+    /// Validated base64 image payload attached in the follow-up synthetic user message.
+    pub attachment: Option<ImageAttachment>,
     pub is_error: bool,
 }
 
@@ -139,6 +154,18 @@ impl WorkspaceFsTools {
         };
 
         if is_probably_binary(&bytes) {
+            if let Some(meta) = inspect_image_bytes(&bytes) {
+                return FileToolOutput {
+                    llm_output: format!(
+                        "Error: '{}' is an image file ({}). Use `read_image` to inspect images (when vision is enabled).",
+                        args.path,
+                        meta.format_summary()
+                    ),
+                    summary: format!("read {} ({})", args.path, meta.format.label()),
+                    diff_preview: None,
+                    is_error: true,
+                };
+            }
             return FileToolOutput {
                 llm_output: format!(
                     "Error: '{}' appears to be a binary file ({} bytes).",
@@ -203,6 +230,88 @@ impl WorkspaceFsTools {
             ),
             diff_preview: None,
             is_error: false,
+        }
+    }
+
+    pub fn read_image(&self, args: ReadImageArgs, max_bytes: usize) -> ImageToolOutput {
+        let resolved = match self.resolve_readable_path(&args.path) {
+            Ok(p) => p,
+            Err(err) => {
+                return ImageToolOutput {
+                    llm_output: format!("Error reading image '{}': {err}", args.path),
+                    summary: format!("read_image {}", args.path),
+                    attachment: None,
+                    is_error: true,
+                };
+            }
+        };
+
+        if resolved.is_dir() {
+            return ImageToolOutput {
+                llm_output: format!("Error: '{}' is a directory, not an image file.", args.path),
+                summary: format!("read_image {}", args.path),
+                attachment: None,
+                is_error: true,
+            };
+        }
+
+        // Enforce file byte cap before reading into host memory (NFR-3).
+        let meta = match fs::metadata(&resolved) {
+            Ok(m) => m,
+            Err(err) => {
+                return ImageToolOutput {
+                    llm_output: format!("Error reading image metadata '{}': {err}", args.path),
+                    summary: format!("read_image {}", args.path),
+                    attachment: None,
+                    is_error: true,
+                };
+            }
+        };
+        if meta.len() > max_bytes as u64 {
+            return ImageToolOutput {
+                llm_output: format!(
+                    "Error: image '{}' is {} which exceeds the maximum allowed size of {}.",
+                    args.path,
+                    format_human_bytes(meta.len() as usize),
+                    format_human_bytes(max_bytes)
+                ),
+                summary: format!("read_image {} (too large)", args.path),
+                attachment: None,
+                is_error: true,
+            };
+        }
+
+        let bytes = match fs::read(&resolved) {
+            Ok(b) => b,
+            Err(err) => {
+                return ImageToolOutput {
+                    llm_output: format!("Error reading image '{}': {err}", args.path),
+                    summary: format!("read_image {}", args.path),
+                    attachment: None,
+                    is_error: true,
+                };
+            }
+        };
+
+        match encode_image_attachment(args.path.clone(), &bytes, max_bytes, args.detail) {
+            Ok(attachment) => {
+                let info = attachment.metadata.format_summary();
+                ImageToolOutput {
+                    llm_output: format!(
+                        "Loaded image '{}' ({info}). The image is attached in the following user message.",
+                        args.path
+                    ),
+                    summary: format!("read_image {} ({info})", args.path),
+                    attachment: Some(attachment),
+                    is_error: false,
+                }
+            }
+            Err(err) => ImageToolOutput {
+                llm_output: format!("Error reading image '{}': {err}", args.path),
+                summary: format!("read_image {} (invalid)", args.path),
+                attachment: None,
+                is_error: true,
+            },
         }
     }
 
@@ -1000,5 +1109,118 @@ mod tests {
         assert!(!gr.is_error);
         assert!(gr.llm_output.contains("src/a.rs:1: pub fn alpha() {}"));
         assert!(!gr.llm_output.contains("b.txt"));
+    }
+
+    #[test]
+    fn read_image_validates_magic_bytes_size_cap_skills_and_jail() {
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+
+        // Build a valid PNG header (800x600)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&800u32.to_be_bytes());
+        png.extend_from_slice(&600u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        fs::create_dir_all(ws.path().join("assets")).unwrap();
+        fs::write(ws.path().join("assets/ui.png"), &png).unwrap();
+        fs::write(ws.path().join("assets/fake.png"), b"plain text not png").unwrap();
+        fs::write(outside.path().join("secret.png"), &png).unwrap();
+        symlink(
+            outside.path().join("secret.png"),
+            ws.path().join("assets/escape.png"),
+        )
+        .unwrap();
+
+        // Skill companion image
+        let skill_dir = ws.path().join(".agent/skills/design");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Design\ndescription: Visual reference\n---\nCheck mock.png.\n",
+        )
+        .unwrap();
+        fs::write(skill_dir.join("mock.png"), &png).unwrap();
+        let skills = Arc::new(SkillRegistry::discover(ws.path(), None, &[]));
+
+        let tools = WorkspaceFsTools::new(ws.path().to_path_buf(), skills);
+
+        // Valid relative read
+        let ok = tools.read_image(
+            ReadImageArgs {
+                path: "assets/ui.png".into(),
+                detail: Some("high".into()),
+            },
+            4096,
+        );
+        assert!(!ok.is_error, "{}", ok.llm_output);
+        let att = ok.attachment.expect("attachment present");
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!((att.metadata.width, att.metadata.height), (Some(800), Some(600)));
+        assert!(ok.summary.contains("PNG 800x600"));
+
+        // Valid /skills/<id>/... read
+        let skill_img = tools.read_image(
+            ReadImageArgs {
+                path: "/skills/design/mock.png".into(),
+                detail: None,
+            },
+            4096,
+        );
+        assert!(!skill_img.is_error, "{}", skill_img.llm_output);
+        assert!(skill_img.attachment.is_some());
+
+        // Rejects oversized image before reading
+        let too_big = tools.read_image(
+            ReadImageArgs {
+                path: "assets/ui.png".into(),
+                detail: None,
+            },
+            10,
+        );
+        assert!(too_big.is_error);
+        assert!(too_big.attachment.is_none());
+        assert!(too_big.llm_output.contains("exceeds the maximum allowed size"));
+
+        // Rejects fake extension with non-image bytes
+        let fake = tools.read_image(
+            ReadImageArgs {
+                path: "assets/fake.png".into(),
+                detail: None,
+            },
+            4096,
+        );
+        assert!(fake.is_error);
+        assert!(fake.attachment.is_none());
+
+        // Rejects symlink and .. escapes
+        let esc_sym = tools.read_image(
+            ReadImageArgs {
+                path: "assets/escape.png".into(),
+                detail: None,
+            },
+            4096,
+        );
+        assert!(esc_sym.is_error);
+        let esc_dot = tools.read_image(
+            ReadImageArgs {
+                path: "../secret.png".into(),
+                detail: None,
+            },
+            4096,
+        );
+        assert!(esc_dot.is_error);
+
+        // read_file gives a helpful pointer to read_image on image files
+        let rf = tools.read_file(ReadFileArgs {
+            path: "assets/ui.png".into(),
+            offset: None,
+            limit: None,
+        });
+        assert!(rf.is_error);
+        assert!(rf.llm_output.contains("read_image"));
     }
 }

@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod config;
 pub mod explore;
 pub mod fs_tools;
+pub mod images;
 pub mod llm;
 pub mod markdown;
 pub mod question;

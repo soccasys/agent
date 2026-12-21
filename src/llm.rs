@@ -54,10 +54,61 @@ pub struct ToolCallFunction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUrl {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            MessageContent::Text(s) => Some(s.as_str()),
+            MessageContent::Parts(_) => None,
+        }
+    }
+
+    pub fn has_images(&self) -> bool {
+        match self {
+            MessageContent::Text(_) => false,
+            MessageContent::Parts(parts) => parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::ImageUrl { .. })),
+        }
+    }
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        MessageContent::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        MessageContent::Text(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<MessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,7 +119,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: Role::System,
-            content: Some(content.into()),
+            content: Some(MessageContent::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -77,16 +128,33 @@ impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: Role::User,
-            content: Some(content.into()),
+            content: Some(MessageContent::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
         }
     }
 
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: Role::User,
+            content: Some(MessageContent::Parts(parts)),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user_with_images(images: &[crate::images::ImageAttachment]) -> Self {
+        let mut parts = Vec::with_capacity(images.len() * 2);
+        for img in images {
+            parts.extend(img.to_content_parts());
+        }
+        Self::user_parts(parts)
+    }
+
     pub fn assistant(content: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Self {
         Self {
             role: Role::Assistant,
-            content,
+            content: content.map(MessageContent::Text),
             tool_calls,
             tool_call_id: None,
         }
@@ -95,10 +163,14 @@ impl ChatMessage {
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: Role::Tool,
-            content: Some(content.into()),
+            content: Some(MessageContent::Text(content.into())),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
         }
+    }
+
+    pub fn content_text(&self) -> Option<&str> {
+        self.content.as_ref().and_then(MessageContent::as_text)
     }
 }
 
@@ -155,6 +227,7 @@ pub type DeltaStream = Pin<Box<dyn Stream<Item = Result<StreamDelta, LlmError>> 
 pub struct ModelInfo {
     pub id: String,
     pub max_model_len: Option<u64>,
+    pub supports_vision: Option<bool>,
 }
 
 #[async_trait]
@@ -168,8 +241,14 @@ pub trait LlmClient: Send + Sync {
             .map(|id| ModelInfo {
                 id,
                 max_model_len: None,
+                supports_vision: None,
             })
             .collect())
+    }
+    /// Optional zero-inference probe (e.g. vLLM `POST /tokenize`) used when `/v1/models`
+    /// does not advertise multimodal capabilities.
+    async fn probe_vision_support(&self, _model: &str) -> Option<bool> {
+        None
     }
     async fn chat_stream(
         &self,
@@ -178,36 +257,51 @@ pub trait LlmClient: Send + Sync {
     ) -> Result<DeltaStream, LlmError>;
 }
 
-/// Resolve an explicit model or auto-discover via `GET /v1/models`, returning model ID and
-/// optional server-advertised `max_model_len` (when available from vLLM).
+/// Resolve an explicit model or auto-discover via `GET /v1/models`, returning model ID,
+/// optional server-advertised `max_model_len`, and optional `supports_vision` capability
+/// (falling back to a zero-inference `/tokenize` probe when `/v1/models` omits vision metadata).
 pub async fn resolve_model_info(
     client: &dyn LlmClient,
     configured: Option<&str>,
     base_url: &str,
 ) -> Result<ModelInfo, LlmError> {
-    if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
-        // Best-effort metadata lookup to learn max_model_len even when --model is explicit.
-        let max_len = client
+    let mut info = if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
+        // Best-effort metadata lookup to learn max_model_len and vision support even when --model is explicit.
+        let found = client
             .list_model_infos()
             .await
             .ok()
-            .and_then(|infos| infos.into_iter().find(|i| i.id == m))
-            .and_then(|i| i.max_model_len);
-        return Ok(ModelInfo {
+            .and_then(|infos| infos.into_iter().find(|i| i.id == m));
+        ModelInfo {
             id: m.to_string(),
-            max_model_len: max_len,
-        });
+            max_model_len: found.as_ref().and_then(|i| i.max_model_len),
+            supports_vision: found.as_ref().and_then(|i| i.supports_vision),
+        }
+    } else {
+        let models = client.list_model_infos().await?;
+        match models.as_slice() {
+            [] => {
+                return Err(LlmError::NoModels {
+                    url: format!("{}/models", base_url.trim_end_matches('/')),
+                });
+            }
+            [only] => only.clone(),
+            many => {
+                return Err(LlmError::MultipleModels {
+                    models: many
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+        }
+    };
+
+    if info.supports_vision.is_none() {
+        info.supports_vision = client.probe_vision_support(&info.id).await;
     }
-    let models = client.list_model_infos().await?;
-    match models.as_slice() {
-        [] => Err(LlmError::NoModels {
-            url: format!("{}/models", base_url.trim_end_matches('/')),
-        }),
-        [only] => Ok(only.clone()),
-        many => Err(LlmError::MultipleModels {
-            models: many.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "),
-        }),
-    }
+    Ok(info)
 }
 
 /// Resolve an explicit model or auto-discover via `GET /v1/models`.
@@ -265,6 +359,83 @@ struct ModelEntry {
     id: String,
     #[serde(default)]
     max_model_len: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<ModelCapabilities>,
+    #[serde(default)]
+    architecture: Option<ModelArchitecture>,
+    #[serde(default)]
+    modalities: Option<Vec<String>>,
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    vision: Option<bool>,
+    #[serde(default)]
+    multimodal: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ModelCapabilities {
+    #[serde(default)]
+    vision: Option<bool>,
+    #[serde(default)]
+    image_input: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ModelArchitecture {
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    modality: Option<String>,
+}
+
+impl ModelEntry {
+    fn infer_supports_vision(&self) -> Option<bool> {
+        if let Some(caps) = &self.capabilities
+            && let Some(v) = caps.vision.or(caps.image_input)
+        {
+            return Some(v);
+        }
+        if let Some(v) = self.vision.or(self.multimodal) {
+            return Some(v);
+        }
+        let check_list = |items: &[String]| -> Option<bool> {
+            if items.is_empty() {
+                return None;
+            }
+            Some(items.iter().any(|m| {
+                let l = m.to_ascii_lowercase();
+                l == "image" || l == "images" || l == "vision"
+            }))
+        };
+        if let Some(arch) = &self.architecture {
+            if let Some(mods) = &arch.input_modalities
+                && let Some(res) = check_list(mods)
+            {
+                return Some(res);
+            }
+            if let Some(mod_str) = &arch.modality {
+                let lower = mod_str.to_ascii_lowercase();
+                if lower.contains("image") {
+                    return Some(true);
+                }
+                if lower.starts_with("text->") || lower == "text" {
+                    return Some(false);
+                }
+            }
+        }
+        if let Some(mods) = &self.input_modalities
+            && let Some(res) = check_list(mods)
+        {
+            return Some(res);
+        }
+        if let Some(mods) = &self.modalities
+            && let Some(res) = check_list(mods)
+        {
+            return Some(res);
+        }
+        None
+    }
 }
 
 #[derive(Serialize)]
@@ -332,6 +503,59 @@ struct WireToolFunctionDelta {
     arguments: Option<String>,
 }
 
+/// Valid 32x32 RGB PNG (82 bytes) used for zero-inference vLLM `/tokenize` vision probing.
+/// Sized >= 28x28 so patch-based vision processors (e.g. Qwen-VL factor=28) accept it cleanly.
+const VISION_PROBE_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAGUlEQVR4nO3BMQEAAADCoPVP7WENoAAAAG4MIAABt9NlCQAAAABJRU5ErkJggg==";
+
+fn tokenize_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{root}/tokenize")
+}
+
+#[derive(Deserialize)]
+struct TokenizeResponse {
+    #[serde(default)]
+    count: Option<usize>,
+    #[serde(default)]
+    tokens: Option<Vec<serde_json::Value>>,
+}
+
+impl TokenizeResponse {
+    fn token_count(&self) -> Option<usize> {
+        self.count.or_else(|| self.tokens.as_ref().map(Vec::len))
+    }
+}
+
+impl OpenAiClient {
+    async fn tokenize_messages_count(
+        &self,
+        url: &str,
+        model: &str,
+        parts: Vec<ContentPart>,
+    ) -> Result<usize, Option<u16>> {
+        let payload = serde_json::json!({
+            "model": model,
+            "messages": [ChatMessage::user_parts(parts)],
+        });
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.auth_headers())
+            .timeout(Duration::from_secs(5))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| None)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Some(status.as_u16()));
+        }
+        let parsed: TokenizeResponse = resp.json().await.map_err(|_| None)?;
+        parsed.token_count().ok_or(None)
+    }
+}
+
 #[async_trait]
 impl LlmClient for OpenAiClient {
     async fn list_models(&self) -> Result<Vec<String>, LlmError> {
@@ -341,6 +565,57 @@ impl LlmClient for OpenAiClient {
             .into_iter()
             .map(|m| m.id)
             .collect())
+    }
+
+    async fn probe_vision_support(&self, model: &str) -> Option<bool> {
+        let url = tokenize_url(&self.base_url);
+        let with_image = self
+            .tokenize_messages_count(
+                &url,
+                model,
+                vec![
+                    ContentPart::Text { text: "x".into() },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrl {
+                            url: VISION_PROBE_PNG_DATA_URL.to_string(),
+                            detail: None,
+                        },
+                    },
+                ],
+            )
+            .await;
+
+        match with_image {
+            Ok(img_count) => {
+                // Confirm the server actually expanded the image into vision placeholder tokens.
+                let base_count = self
+                    .tokenize_messages_count(
+                        &url,
+                        model,
+                        vec![ContentPart::Text { text: "x".into() }],
+                    )
+                    .await
+                    .ok()?;
+                Some(img_count > base_count)
+            }
+            Err(Some(400 | 422)) => {
+                // Confirm `/tokenize` supports chat messages for this model before concluding text-only.
+                if self
+                    .tokenize_messages_count(
+                        &url,
+                        model,
+                        vec![ContentPart::Text { text: "x".into() }],
+                    )
+                    .await
+                    .is_ok()
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
     }
 
     async fn list_model_infos(&self) -> Result<Vec<ModelInfo>, LlmError> {
@@ -373,9 +648,13 @@ impl LlmClient for OpenAiClient {
         Ok(parsed
             .data
             .into_iter()
-            .map(|m| ModelInfo {
-                id: m.id,
-                max_model_len: m.max_model_len,
+            .map(|m| {
+                let supports_vision = m.infer_supports_vision();
+                ModelInfo {
+                    id: m.id,
+                    max_model_len: m.max_model_len,
+                    supports_vision,
+                }
             })
             .collect())
     }
@@ -921,5 +1200,54 @@ mod tests {
                 total_tokens: 30,
             })]
         );
+    }
+
+    #[test]
+    fn chat_message_serializes_plain_text_and_multimodal_parts() {
+        let plain = ChatMessage::user("hello");
+        let plain_json: serde_json::Value = serde_json::to_value(&plain).unwrap();
+        assert_eq!(plain_json["role"], "user");
+        assert_eq!(plain_json["content"], "hello");
+
+        let parts = ChatMessage::user_parts(vec![
+            ContentPart::Text {
+                text: "[Tool image attachment: ui.png]".into(),
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: "data:image/png;base64,AAAA".into(),
+                    detail: Some("high".into()),
+                },
+            },
+        ]);
+        let mm_json: serde_json::Value = serde_json::to_value(&parts).unwrap();
+        assert_eq!(mm_json["role"], "user");
+        assert_eq!(mm_json["content"][0]["type"], "text");
+        assert_eq!(mm_json["content"][1]["type"], "image_url");
+        assert_eq!(
+            mm_json["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(mm_json["content"][1]["image_url"]["detail"], "high");
+    }
+
+    #[test]
+    fn model_entry_infers_vision_capability_from_server_metadata() {
+        let plain: ModelEntry = serde_json::from_str(r#"{"id":"qwen3"}"#).unwrap();
+        assert_eq!(plain.infer_supports_vision(), None);
+
+        let caps: ModelEntry =
+            serde_json::from_str(r#"{"id":"m1","capabilities":{"vision":true}}"#).unwrap();
+        assert_eq!(caps.infer_supports_vision(), Some(true));
+
+        let arch: ModelEntry = serde_json::from_str(
+            r#"{"id":"m2","architecture":{"input_modalities":["text","image"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(arch.infer_supports_vision(), Some(true));
+
+        let text_only: ModelEntry =
+            serde_json::from_str(r#"{"id":"m3","input_modalities":["text"]}"#).unwrap();
+        assert_eq!(text_only.infer_supports_vision(), Some(false));
     }
 }

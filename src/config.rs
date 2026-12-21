@@ -5,6 +5,7 @@ use clap::Parser;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::images::{DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES_IN_CONTEXT};
 use crate::webfetch::{
     DEFAULT_WEBFETCH_MAX_BYTES, DEFAULT_WEBFETCH_TIMEOUT_SECS, WebFetchSettings,
 };
@@ -71,6 +72,10 @@ pub struct CliArgs {
     /// Model ID (auto-discovered via GET /v1/models when omitted)
     #[arg(long)]
     pub model: Option<String>,
+
+    /// Enable or disable vision/image-reading tools (auto-detected from /v1/models when omitted)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub vision: Option<bool>,
 
     /// Target project root mounted read-write at /work (defaults to cwd)
     #[arg(long)]
@@ -175,6 +180,7 @@ struct FileLlmConfig {
     base_url: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
+    vision: Option<bool>,
     system_prompt: Option<String>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
@@ -187,6 +193,8 @@ struct FileAgentConfig {
     max_context_tokens: Option<u64>,
     compact_threshold_ratio: Option<f64>,
     subagent_max_turns: Option<usize>,
+    max_image_bytes: Option<usize>,
+    max_images_in_context: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -234,6 +242,8 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: Option<String>,
+    /// Explicit vision capability override (`None` => auto-detect from `/v1/models`, default false).
+    pub vision: Option<bool>,
     pub system_prompt: String,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -245,6 +255,8 @@ pub struct AgentConfig {
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
     pub subagent_max_turns: Option<usize>,
+    pub max_image_bytes: usize,
+    pub max_images_in_context: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -353,6 +365,9 @@ impl AppConfig {
             .or_else(|| non_empty_env(env, "AGENT_MODEL"))
             .or_else(|| non_empty_opt(&file.llm.model));
 
+        let env_vision = parse_env_bool(env, "AGENT_VISION")?;
+        let vision = cli.vision.or(env_vision).or(file.llm.vision);
+
         let temperature = cli.temperature.or(file.llm.temperature);
         if let Some(t) = temperature
             && !(0.0..=2.0).contains(&t)
@@ -400,6 +415,26 @@ impl AppConfig {
         if let Some(0) = subagent_max_turns {
             return Err(ConfigError::Validation(
                 "agent.subagent_max_turns must be at least 1 when set".to_string(),
+            ));
+        }
+
+        let max_image_bytes = file
+            .agent
+            .max_image_bytes
+            .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+        if max_image_bytes < MIN_OUTPUT_BYTES {
+            return Err(ConfigError::Validation(format!(
+                "agent.max_image_bytes must be >= {MIN_OUTPUT_BYTES}"
+            )));
+        }
+
+        let max_images_in_context = file
+            .agent
+            .max_images_in_context
+            .unwrap_or(DEFAULT_MAX_IMAGES_IN_CONTEXT);
+        if max_images_in_context == 0 {
+            return Err(ConfigError::Validation(
+                "agent.max_images_in_context must be at least 1".to_string(),
             ));
         }
 
@@ -553,6 +588,7 @@ impl AppConfig {
                 base_url,
                 api_key,
                 model,
+                vision,
                 system_prompt,
                 temperature,
                 max_tokens,
@@ -562,6 +598,8 @@ impl AppConfig {
                 max_context_tokens,
                 compact_threshold_ratio,
                 subagent_max_turns,
+                max_image_bytes,
+                max_images_in_context,
             },
             sandbox: SandboxSettings {
                 allow_network,
@@ -582,6 +620,8 @@ impl AppConfig {
                 allow_private_ips: webfetch_allow_private_ips,
                 timeout: Duration::from_secs(webfetch_timeout_secs),
                 max_bytes: webfetch_max_bytes,
+                vision_enabled: vision.unwrap_or(false),
+                max_image_bytes,
             },
             skills: SkillsConfig {
                 user_dir: user_skills_dir,
@@ -806,5 +846,58 @@ reasoning_expanded = true
             ..Default::default()
         };
         assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn vision_and_image_limits_respect_precedence_and_bounds() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[llm]
+vision = false
+
+[agent]
+max_image_bytes = 2097152
+max_images_in_context = 6
+"#,
+        )
+        .unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("AGENT_VISION", "true".to_string());
+
+        let cli = CliArgs {
+            config: Some(cfg_file.clone()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg = AppConfig::load_with_env(&cli, dir.path(), |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(cfg.llm.vision, Some(true));
+        assert_eq!(cfg.agent.max_image_bytes, 2 * 1024 * 1024);
+        assert_eq!(cfg.agent.max_images_in_context, 6);
+        assert_eq!(cfg.webfetch.max_image_bytes, 2 * 1024 * 1024);
+
+        // CLI overrides env
+        let cli_off = CliArgs {
+            config: Some(cfg_file),
+            vision: Some(false),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg2 =
+            AppConfig::load_with_env(&cli_off, dir.path(), |k| env_map.get(k).cloned()).unwrap();
+        assert_eq!(cfg2.llm.vision, Some(false));
+
+        // Reject max_images_in_context = 0
+        let bad_cfg = dir.path().join("bad.toml");
+        std::fs::write(&bad_cfg, "[agent]\nmax_images_in_context = 0\n").unwrap();
+        let cli_bad = CliArgs {
+            config: Some(bad_cfg),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_bad, dir.path(), |_| None).is_err());
     }
 }

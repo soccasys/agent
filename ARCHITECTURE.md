@@ -28,10 +28,10 @@ flowchart TD
     TUI --> Markdown["src/markdown.rs & src/theme.rs<br/>pulldown-cmark + syntect + cache"]
     TUI <-->|"mpsc cmds/events + oneshot question"| Agent["src/agent.rs & src/compaction.rs<br/>Turn Loop, Compaction, Loop Guards"]
 
-    Agent -->|"LlmClient"| LLM["src/llm.rs<br/>OpenAI SSE + ModelInfo"]
+    Agent -->|"LlmClient"| LLM["src/llm.rs<br/>OpenAI SSE + ModelInfo + Multimodal"]
     Agent -->|"ToolExecutor (RW / RO)"| SandboxHost["src/sandbox/mod.rs<br/>Bounded Runner + Limits"]
-    Agent --> FsTools["src/fs_tools.rs & src/skills.rs<br/>Jailed FS/Search + Skills"]
-    Agent -->|"WebFetcher"| WebFetch["src/webfetch.rs<br/>SSRF + Allowlist + Proxy"]
+    Agent --> FsTools["src/fs_tools.rs, src/images.rs & src/skills.rs<br/>Jailed FS/Images/Search + Skills"]
+    Agent -->|"WebFetcher"| WebFetch["src/webfetch.rs<br/>SSRF + Allowlist + Proxy + Images"]
     Agent --> Explore["src/explore.rs<br/>Read-Only Subagent"]
 
     Explore --> LLM
@@ -46,12 +46,13 @@ flowchart TD
 | :--- | :--- | :--- |
 | `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; otherwise load config, discover skills, resolve model/context length, wire `AgentToolbox`, and launch TUI. | Must not initialize threads or Tokio before worker dispatch. |
 | `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults; expand `~/`; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
-| `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` (`ModelInfo` including `max_model_len`) and streaming `POST /v1/chat/completions`, `SseFramer`, 3-state `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
-| `src/agent.rs` | Conversation history, turn state machine, unified `AgentToolbox` dispatch (`bash`, `read_file`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), auto/manual compaction, loop guards, and atomic cancellation-safe history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
-| `src/compaction.rs` | Pure read-only tool output deduplication, streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
-| `src/fs_tools.rs` | Workspace-jailed `read_file` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no syscalls. |
-| `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, and optional external proxy. | No TUI, no sandbox syscalls. |
-| `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, and loop guards. | No TUI, no direct syscalls. |
+| `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` (`ModelInfo` including `max_model_len` and `supports_vision`) and streaming `POST /v1/chat/completions` (`MessageContent::Text` / multipart `ContentPart::ImageUrl`), `SseFramer`, 3-state `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
+| `src/agent.rs` | Conversation history, turn state machine, unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, and atomic cancellation-safe history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/compaction.rs` | Pure read-only tool output deduplication, rolling image retention pruning (`prune_images_in_history`), compaction image stripping (`strip_images_for_compaction`), streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
+| `src/fs_tools.rs` | Workspace-jailed `read_file` & `read_image` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no syscalls. |
+| `src/images.rs` | Zero-dependency magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No I/O, no TUI, no HTTP, no syscalls. |
+| `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, optional external proxy, and vision-gated raster image fetching. | No TUI, no sandbox syscalls. |
+| `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, rolling image pruning, and loop guards. | No TUI, no direct syscalls. |
 | `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting. | No TUI, no HTTP, no sandbox. |
 | `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
@@ -121,34 +122,38 @@ sequenceDiagram
 
 ## 4. LLM Transport, Compaction & Loop Protection
 
-### 4.1 Model & Context-Length Discovery (`GET /v1/models`)
+### 4.1 Model, Context-Length & Vision Discovery (`GET /v1/models`)
 
-`resolve_model_info` queries `GET <base_url>/models` to parse `{ "data": [{ "id": "...", "max_model_len": 262144 }] }`:
+`resolve_model_info` queries `GET <base_url>/models` to parse `{ "data": [{ "id": "...", "max_model_len": 262144, ... }] }`:
 - When `model` is omitted: auto-selects if `data.len() == 1`; fails cleanly before entering alternate screen if `0` or `> 1` models exist.
-- When `model` is explicit: performs a best-effort metadata lookup to learn `max_model_len` for automatic compaction thresholds and status-bar context `%` display unless `agent.max_context_tokens` is configured explicitly.
+- When `model` is explicit: performs a best-effort metadata lookup to learn `max_model_len` (for automatic compaction thresholds and status-bar context `%` display unless `agent.max_context_tokens` is configured explicitly) and optional `supports_vision` metadata (`capabilities.vision` / `capabilities.image_input`, `architecture.input_modalities` / `modality`, `input_modalities`, `modalities`, `vision`, `multimodal`).
+- When `/v1/models` omits multimodal capability fields (as on vanilla vLLM servers), `resolve_model_info` runs a zero-inference `POST <root>/tokenize` probe comparing token counts for a tiny 32×32 PNG `image_url` message versus a text-only baseline: returns `Some(true)` only when `/tokenize` succeeds and expands vision tokens (`image_count > text_count`), `Some(false)` when `/tokenize` rejects the image (`400`/`422`) or drops it (`image_count <= text_count`), and `None` when `/tokenize` is unavailable (`404`/`405`).
+- Effective vision enablement resolves as `cli.vision > AGENT_VISION > llm.vision > model_info.supports_vision.unwrap_or(false)`.
 
-### 4.2 Streaming SSE, Reasoning & Tool-Call Decoding
+### 4.2 Streaming SSE, Reasoning, Multimodal Messages & Tool-Call Decoding
 
 1. **SSE Line Framer (`SseFramer`):** Buffers raw bytes from `reqwest::Response::bytes_stream()`, handles arbitrary single-byte and mid-UTF-8 splits, ignores `:` keep-alives, strips `data: `, and terminates on `[DONE]`.
 2. **3-State Reasoning Splitter (`ThinkTagSplitter`):**
    - If structured `delta.reasoning_content` or `delta.reasoning` arrives, emit `StreamDelta::Reasoning` and call `think_splitter.disable()` so the remainder of the stream stays permanently in `ContentOnly`.
    - Otherwise, run `Start` -> `InThink` -> `ContentOnly`: `<think>` is recognized **only** at the very start of assistant content (ignoring leading whitespace). Once `</think>` closes or non-tag content starts, the splitter locks permanently into `ContentOnly` so literal `<think>` mentions inside Markdown prose or code blocks are never misrouted into reasoning.
 3. **Tool-Call Assembler (`ToolCallAssembler`):** Accumulates streamed `delta.tool_calls[i]` fragments (`id`, `function.name`, partial JSON `arguments`) keyed by index into ordered `Vec<ToolCall>`. Malformed JSON or unknown tool names produce structured `role: "tool"` errors rather than crashing.
-4. **Usage Telemetry:** Requests set `"stream_options": { "include_usage": true }`. Throughput is computed as:
+4. **Multimodal Wire Delivery (`MessageContent`):** Plain text messages serialize unchanged as `"content": "..."` (`MessageContent::Text`). Because OpenAI Chat Completions and many vLLM Jinja chat templates reject or mishandle `image_url` parts inside `role: "tool"` messages, tool-returned images (`read_image` and image `webfetch`) return concise text metadata in `role: "tool"` and attach validated `data:<mime>;base64,...` `ContentPart::ImageUrl` blocks inside a single synthetic `role: "user"` message appended atomically immediately after all `role: "tool"` messages of that batch.
+5. **Usage Telemetry:** Requests set `"stream_options": { "include_usage": true }`. Throughput is computed as:
    $$\text{tokens/sec} = \frac{\text{completion\_tokens}}{\Delta t_{\text{stream}}}$$
 
-### 4.3 Compaction, Deduplication & Loop Guardrails (`src/compaction.rs`)
+### 4.3 Compaction, Deduplication, Image Retention & Loop Guardrails (`src/compaction.rs`)
 
-Both `Agent` and `ExploreRunner` enforce four layered stability mechanisms:
+Both `Agent` and `ExploreRunner` enforce five layered stability mechanisms:
 
-1. **Read-Only Tool Deduplication:** Before every LLM call, `deduplicate_read_only_tool_outputs` scans history for duplicate `(tool_name, args)` pairs across pure read-only tools (`read_file`, `glob`, `grep`, `webfetch`) and replaces superseded older tool results with `[Output truncated: superseded by later identical call to <tool>]`. Stateful tools (`bash`, `edit_file`, `write_file`, `question`, `skill`, `explore`) are never deduplicated.
-2. **Deterministic Context Compaction:** Triggered automatically when `last_prompt_tokens >= max_context_tokens * compact_threshold_ratio` (default `0.75`) or manually via `/compact`. Issues a single **tool-free** (`tools: []`, `temperature: 0.0`) summarization request using `COMPACTION_SYSTEM_INSTRUCTION`, then resets `messages` to `[system, user(compaction_handoff)]` via `build_compacted_history`—preserving Core Invariant #6 cleanly.
-3. **Streaming Repetition Detection:** `detect_streaming_repetition` inspects at most the trailing 1,600 bytes on a valid char boundary for consecutive repeating patterns (length 16–40 repeated ≥ 6×, or length 41–200 repeated ≥ 4×), ignoring benign whitespace/table-divider characters (`-`, `=`, `─`, `|`). On trigger, aborts the stream and injects a corrective user warning.
-4. **Consecutive Tool-Loop Detection (`ToolLoopDetector`):** Tracks canonical `(tool_name, args)` signatures per iteration; 3 identical consecutive batches intercept execution and inject a corrective warning without committing broken `tool_calls`.
+1. **Read-Only Tool Deduplication:** Before every LLM call, `deduplicate_read_only_tool_outputs` scans history for duplicate `(tool_name, args)` pairs across pure read-only tools (`read_file`, `read_image`, `glob`, `grep`, `webfetch`) and replaces superseded older tool results with `[Output truncated: superseded by later identical call to <tool>]`. Stateful tools (`bash`, `edit_file`, `write_file`, `question`, `skill`, `explore`) are never deduplicated.
+2. **Rolling Image Retention (`prune_images_in_history`):** Before every LLM call, deduplicates re-read identical image sources and keeps at most `agent.max_images_in_context` (default `4`) newest `ContentPart::ImageUrl` parts in history, replacing older image payloads with text placeholders while preserving each attachment's `[Tool image attachment: <source> (...)]` caption and collapsing text-only multipart messages back to `MessageContent::Text`.
+3. **Deterministic Context Compaction:** Triggered automatically when `last_prompt_tokens >= max_context_tokens * compact_threshold_ratio` (default `0.75`) or manually via `/compact`. Strips all `ContentPart::ImageUrl` payloads via `strip_images_for_compaction` before issuing a single **tool-free** (`tools: []`, `temperature: 0.0`) summarization request using `COMPACTION_SYSTEM_INSTRUCTION`, then resets `messages` to `[system, user(compaction_handoff)]` via `build_compacted_history`—preserving Core Invariant #6 cleanly.
+4. **Streaming Repetition Detection:** `detect_streaming_repetition` inspects at most the trailing 1,600 bytes on a valid char boundary for consecutive repeating patterns (length 16–40 repeated ≥ 6×, or length 41–200 repeated ≥ 4×), ignoring benign whitespace/table-divider characters (`-`, `=`, `─`, `|`). On trigger, aborts the stream and injects a corrective user warning.
+5. **Consecutive Tool-Loop Detection (`ToolLoopDetector`):** Tracks canonical `(tool_name, args)` signatures per iteration; 3 identical consecutive batches intercept execution and inject a corrective warning without committing broken `tool_calls`.
 
 ### 4.4 History Consistency Under Cancellation
 
-Before executing tool calls, the assistant message (`tool_calls`) and its tool results are staged locally and committed atomically to `self.messages` only after every tool in that batch finishes. If cancelled mid-stream or mid-tool-call, uncommitted `tool_calls` are rolled back so `is_history_structurally_valid` always holds (zero dangling assistant `tool_calls` lacking matching `role: "tool"` messages).
+Before executing tool calls, the assistant message (`tool_calls`), its `role: "tool"` results, and any synthetic `role: "user"` image attachment message are staged locally and committed atomically to `self.messages` only after every tool in that batch finishes. If cancelled mid-stream or mid-tool-call, uncommitted `tool_calls` are rolled back so `is_history_structurally_valid` always holds (zero dangling assistant `tool_calls` lacking matching `role: "tool"` messages).
 
 ---
 
@@ -195,7 +200,7 @@ flowchart TD
   - For existing targets: `fs::canonicalize` must start with canonicalized `workspace` (defeating symlink escapes).
   - For new files (`allow_missing = true`): walks upward to the deepest existing ancestor, canonicalizes it, and verifies containment inside `workspace` before re-appending new path segments.
   - `read_file` additionally maps `/skills/<id>/<rel>` strictly read-only inside that skill's canonical `host_dir`.
-- **Operations:** `read_file` rejects NUL-containing binary files and returns 1-based numbered slices; `edit_file` requires exact unique matches (unless `replace_all: true`) and computes unified diffs via `similar::TextDiff`; `glob` and `grep` walk via `ignore::WalkBuilder` (respecting `.gitignore`, skipping `.git` and binary/oversized files).
+- **Operations:** `read_file` rejects NUL-containing binary files (pointing to `read_image` when image magic bytes are detected) and returns 1-based numbered slices; `read_image` (registered only when vision is enabled) checks `fs::metadata().len() <= max_image_bytes` before reading, validates PNG/JPEG/WebP/GIF magic bytes and container header dimensions via `src/images.rs` (zero external image-decoding crates), and emits a base64 `ImageAttachment`; `edit_file` requires exact unique matches (unless `replace_all: true`) and computes unified diffs via `similar::TextDiff`; `glob` and `grep` walk via `ignore::WalkBuilder` (respecting `.gitignore`, skipping `.git` and binary/oversized files).
 
 ### 6.2 Safe `webfetch` (`src/webfetch.rs`)
 
@@ -203,11 +208,12 @@ flowchart TD
   1. Scheme must be `http` or `https`.
   2. If `webfetch.allowed_domains` is non-empty, host must match an exact entry (`docs.rs`) or wildcard/subdomain entry (`*.rust-lang.org`, `.rust-lang.org`).
   3. Unless `allow_private_ips = true`, IP literals (always) and DNS-resolved `SocketAddr`s (when no external proxy is set) are rejected if loopback, RFC1918 private, link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, or IPv6 ULA (`fc00::/7`).
-- Optional `webfetch.proxy` routes via `reqwest::Proxy::all(...)`. Response bodies stream into a buffer strictly bounded by `max_bytes` (default 256 KiB); HTML responses convert via `html2text::from_read` into clean Markdown capped at 32,000 chars.
+- Optional `webfetch.proxy` routes via `reqwest::Proxy::all(...)`. Text/HTML response bodies stream into a buffer strictly bounded by `max_bytes` (default 256 KiB); HTML responses convert via `html2text::from_read` into clean Markdown capped at 32,000 chars.
+- Raster `image/*` responses (excluding `image/svg+xml`, which flows as UTF-8 text) are rejected immediately when vision is disabled; when vision is enabled, they stream up to `agent.max_image_bytes` (default 5 MiB, aborting on overflow), validate magic bytes via `src/images.rs`, and return an `ImageAttachment`.
 
 ### 6.3 Read-Only `explore` Subagent (`src/explore.rs`)
 
-- Spawns an isolated child turn loop sharing `LlmClient`, `WorkspaceFsTools`, and `ro_bash` (`SandboxHost::into_readonly()`), advertising only `read_file`, `glob`, `grep`, read-only `bash`, and `report_findings` (no write tools and no recursive `explore`).
+- Spawns an isolated child turn loop sharing `LlmClient`, `WorkspaceFsTools`, and `ro_bash` (`SandboxHost::into_readonly()`), advertising only `read_file`, `read_image` (when vision is enabled), `glob`, `grep`, read-only `bash`, and `report_findings` (no write tools and no recursive `explore`).
 - Runs with unlimited turns by default (relying on `report_findings`, plain-text exit, loop/repetition guards, compaction, and user abort), with an optional `subagent_max_turns` cap when tighter bounds are desired; also enforces read-only tool deduplication, auto-compaction, streaming repetition detection, and 3× tool-loop breaking.
 - Emits non-blocking `ExploreProgress` updates into the parent TUI card on each tool call and terminates immediately on `report_findings` (falling back to final assistant text if omitted) or parent `CancellationToken` abort.
 
@@ -253,7 +259,7 @@ flowchart LR
 
 ### 8.1 Precedence Order
 
-1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`)
 2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
 3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
@@ -265,6 +271,7 @@ flowchart LR
 base_url = "http://192.168.1.8:8000/v1" # Default: http://localhost:8000/v1
 api_key = ""                            # Optional bearer token
 model = ""                              # Empty => auto-discover via GET /v1/models
+# vision = true                         # Optional override; omit to auto-detect from /v1/models (default false)
 system_prompt = ""                      # Empty => built-in tool-aware system prompt
 temperature = 0.2                       # Optional float [0.0, 2.0]
 max_tokens = 8192                       # Optional completion cap
@@ -274,6 +281,8 @@ max_turns = 20                          # Max consecutive tool-call loops per pr
 # max_context_tokens = 262144           # Optional override; defaults to vLLM max_model_len
 compact_threshold_ratio = 0.75          # Auto-compact trigger ratio [0.2, 0.95]
 # subagent_max_turns = 15               # Optional cap for explore subagent (unlimited when omitted)
+max_image_bytes = 5242880               # 5 MiB byte cap for read_image and image webfetch
+max_images_in_context = 4               # Rolling cap of active images retained in conversation history
 
 [sandbox]
 allow_network = false                   # false => CLONE_NEWNET offline sandbox
@@ -309,6 +318,7 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_BASE_URL` | `llm.base_url` | OpenAI-compatible base URL |
 | `AGENT_API_KEY` | `llm.api_key` | Falls back to `OPENAI_API_KEY` if unset |
 | `AGENT_MODEL` | `llm.model` | Explicit model ID |
+| `AGENT_VISION` | `llm.vision` | `true`/`1` or `false`/`0` overrides vision tool enablement |
 | `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking in `bash` |
 | `AGENT_MAX_TURNS` | `agent.max_turns` | Positive integer |
 | `AGENT_WEBFETCH_PROXY` | `webfetch.proxy` | External HTTP/HTTPS proxy URL |
@@ -319,12 +329,13 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | Tool | Module | Mutates Workspace? | Notes |
 | :--- | :--- | :--- | :--- |
 | `read_file` | `src/fs_tools.rs` | No | 1-based line ranges; also reads `/skills/<id>/...` |
+| `read_image` | `src/fs_tools.rs` & `src/images.rs` | No | Workspace/skills PNG/JPEG/WebP/GIF visual inspection (registered when vision is enabled) |
 | `edit_file` | `src/fs_tools.rs` | Yes | Exact-match replacement + unified diff preview |
 | `write_file` | `src/fs_tools.rs` | Yes | Create/overwrite file + unified diff preview |
 | `glob` | `src/fs_tools.rs` | No | `.gitignore`-aware glob path discovery |
 | `grep` | `src/fs_tools.rs` | No | `.gitignore`-aware regex/literal content search |
 | `bash` | `src/sandbox/` | Yes (`/work` RW; RO in `explore`) | Fresh unprivileged Linux container per call |
-| `webfetch` | `src/webfetch.rs` | No | Host read-only HTTP/HTTPS -> Markdown with SSRF + allowlist + proxy |
-| `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `glob`, `grep`, RO `bash`, `report_findings` |
+| `webfetch` | `src/webfetch.rs` | No | Host read-only HTTP/HTTPS -> Markdown (and validated raster images when vision is enabled) with SSRF + allowlist + proxy |
+| `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `read_image` (if vision enabled), `glob`, `grep`, RO `bash`, `report_findings` |
 | `question` | `src/question.rs` | No | Interactive TUI single/multi-select + custom answer prompt (TUI sessions only) |
 | `skill` | `src/skills.rs` | No | On-demand `<skill_content>` loader (registered when >= 1 skill discovered) |

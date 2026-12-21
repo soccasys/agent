@@ -7,7 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
     COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
-    deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+    deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
+    strip_images_for_compaction,
 };
 use crate::config::DEFAULT_COMPACT_THRESHOLD_RATIO;
 use crate::explore::{ExploreArgs, ExploreOptions, ExploreRunner, explore_tool_definition};
@@ -15,6 +16,10 @@ use crate::fs_tools::{
     EditFileArgs, GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, WriteFileArgs,
     edit_file_tool_definition, glob_tool_definition, grep_tool_definition,
     read_file_tool_definition, write_file_tool_definition,
+};
+use crate::images::{
+    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageAttachment, ReadImageArgs,
+    read_image_tool_definition,
 };
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, Role, StreamDelta, ToolCall, ToolCallAssembler,
@@ -26,7 +31,7 @@ use crate::question::{
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
-use crate::webfetch::{WebFetchArgs, WebFetcher, webfetch_tool_definition};
+use crate::webfetch::{WebFetchArgs, WebFetcher, webfetch_tool_definition_with_vision};
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -115,6 +120,9 @@ pub struct AgentOptions {
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
     pub subagent_max_turns: Option<usize>,
+    pub vision_enabled: bool,
+    pub max_image_bytes: usize,
+    pub max_images_in_context: usize,
 }
 
 impl AgentOptions {
@@ -136,6 +144,9 @@ impl AgentOptions {
             max_context_tokens: None,
             compact_threshold_ratio: DEFAULT_COMPACT_THRESHOLD_RATIO,
             subagent_max_turns: None,
+            vision_enabled: false,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            max_images_in_context: DEFAULT_MAX_IMAGES_IN_CONTEXT,
         }
     }
 }
@@ -229,6 +240,9 @@ impl Agent {
         let mut tool_defs = Vec::new();
         if toolbox.fs_tools.is_some() {
             tool_defs.push(read_file_tool_definition());
+            if options.vision_enabled {
+                tool_defs.push(read_image_tool_definition());
+            }
             tool_defs.push(edit_file_tool_definition());
             tool_defs.push(write_file_tool_definition());
             tool_defs.push(glob_tool_definition());
@@ -236,7 +250,7 @@ impl Agent {
         }
         tool_defs.push(bash_tool_definition(options.allow_network));
         if toolbox.webfetch.is_some() {
-            tool_defs.push(webfetch_tool_definition());
+            tool_defs.push(webfetch_tool_definition_with_vision(options.vision_enabled));
         }
         if toolbox.fs_tools.is_some() && toolbox.ro_bash.is_some() {
             tool_defs.push(explore_tool_definition());
@@ -246,6 +260,16 @@ impl Agent {
         }
 
         let mut effective_system_prompt = options.system_prompt.clone();
+        if options.vision_enabled && !effective_system_prompt.contains("read_image") {
+            let web_note = if toolbox.webfetch.is_some() {
+                " `webfetch` can also fetch remote PNG/JPEG/WebP/GIF image URLs for visual inspection."
+            } else {
+                ""
+            };
+            effective_system_prompt.push_str(&format!(
+                "\n\nVision tools enabled: use `read_image` to inspect local PNG/JPEG/WebP/GIF images inside the workspace (or `/skills/<id>/...`).{web_note}"
+            ));
+        }
         if !toolbox.skills.is_empty() {
             tool_defs.push(toolbox.skills.skill_tool_definition());
             effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
@@ -324,6 +348,7 @@ impl Agent {
     ) -> Result<(), LlmError> {
         let before = self.messages.len();
         let mut req_msgs = self.messages.clone();
+        strip_images_for_compaction(&mut req_msgs);
         req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
 
         let req = ChatRequest {
@@ -387,8 +412,9 @@ impl Agent {
                 return;
             }
 
-            // 1. Deduplicate superseded identical read-only tool outputs before sending context.
+            // 1. Deduplicate superseded identical read-only tool outputs and enforce rolling image cap.
             deduplicate_read_only_tool_outputs(&mut self.messages);
+            prune_images_in_history(&mut self.messages, self.options.max_images_in_context);
 
             // 2. Auto-compact context if usage crossed configured threshold.
             if self.should_auto_compact()
@@ -567,6 +593,7 @@ impl Agent {
             );
 
             let mut staged_results = Vec::with_capacity(tool_calls.len());
+            let mut staged_images: Vec<ImageAttachment> = Vec::new();
             for tc in tool_calls {
                 if cancel.is_cancelled() {
                     let _ = events.send(AgentEvent::TurnCancelled).await;
@@ -575,7 +602,12 @@ impl Agent {
                 }
 
                 match self.execute_single_tool(&tc, cancel.clone(), events).await {
-                    ToolStepOutcome::Completed(result_msg) => staged_results.push(result_msg),
+                    ToolStepOutcome::Completed { message, image } => {
+                        staged_results.push(message);
+                        if let Some(att) = image {
+                            staged_images.push(*att);
+                        }
+                    }
                     ToolStepOutcome::Cancelled => {
                         let _ = events.send(AgentEvent::TurnCancelled).await;
                         let _ = events.send(AgentEvent::TurnFinished).await;
@@ -587,6 +619,10 @@ impl Agent {
             // Atomic commit preserves Core Invariant #6 under cancellation.
             self.messages.push(assistant_msg);
             self.messages.extend(staged_results);
+            if !staged_images.is_empty() {
+                self.messages
+                    .push(ChatMessage::user_with_images(&staged_images));
+            }
 
             if iteration + 1 >= self.options.max_turns {
                 let _ = events
@@ -617,6 +653,7 @@ impl Agent {
         match tc.function.name.as_str() {
             "bash" => self.execute_bash_tool(tc, cancel, events).await,
             "read_file" => self.execute_fs_read(tc, events).await,
+            "read_image" => self.execute_fs_read_image(tc, events).await,
             "edit_file" => self.execute_fs_edit(tc, events).await,
             "write_file" => self.execute_fs_write(tc, events).await,
             "glob" => self.execute_fs_glob(tc, events).await,
@@ -644,7 +681,7 @@ impl Agent {
                         is_error: true,
                     })
                     .await;
-                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg))
+                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg))
             }
         }
     }
@@ -655,7 +692,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: read_file is disabled.",
             ));
@@ -663,7 +700,7 @@ impl Agent {
         let args: ReadFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for read_file: {e}"),
                 ));
@@ -679,7 +716,56 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+    }
+
+    async fn execute_fs_read_image(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        if !self.options.vision_enabled {
+            let msg = "Error: read_image is unavailable because vision is disabled for this model (launch with --vision if your model supports image inputs).".to_string();
+            let _ = events
+                .send(AgentEvent::ToolActivity {
+                    call_id: tc.id.clone(),
+                    tool_name: "read_image".into(),
+                    summary: "read_image (vision disabled)".into(),
+                    diff_preview: None,
+                    is_error: true,
+                })
+                .await;
+            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
+        }
+        let Some(fs_tools) = &self.toolbox.fs_tools else {
+            return ToolStepOutcome::text(ChatMessage::tool_result(
+                tc.id.clone(),
+                "Error: read_image is disabled.",
+            ));
+        };
+        let args: ReadImageArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(a) => a,
+            Err(e) => {
+                return ToolStepOutcome::text(ChatMessage::tool_result(
+                    tc.id.clone(),
+                    format!("Error: invalid JSON for read_image: {e}"),
+                ));
+            }
+        };
+        let out = fs_tools.read_image(args, self.options.max_image_bytes);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "read_image".into(),
+                summary: out.summary,
+                diff_preview: None,
+                is_error: out.is_error,
+            })
+            .await;
+        ToolStepOutcome::Completed {
+            message: ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            image: out.attachment.map(Box::new),
+        }
     }
 
     async fn execute_fs_edit(
@@ -688,7 +774,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: edit_file is disabled.",
             ));
@@ -696,7 +782,7 @@ impl Agent {
         let args: EditFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for edit_file: {e}"),
                 ));
@@ -712,7 +798,7 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
     }
 
     async fn execute_fs_write(
@@ -721,7 +807,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: write_file is disabled.",
             ));
@@ -729,7 +815,7 @@ impl Agent {
         let args: WriteFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for write_file: {e}"),
                 ));
@@ -745,7 +831,7 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
     }
 
     async fn execute_fs_glob(
@@ -754,7 +840,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: glob is disabled.",
             ));
@@ -762,7 +848,7 @@ impl Agent {
         let args: GlobArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for glob: {e}"),
                 ));
@@ -778,7 +864,7 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
     }
 
     async fn execute_fs_grep(
@@ -787,7 +873,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: grep is disabled.",
             ));
@@ -795,7 +881,7 @@ impl Agent {
         let args: GrepArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for grep: {e}"),
                 ));
@@ -811,7 +897,7 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
     }
 
     async fn execute_webfetch(
@@ -821,7 +907,7 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fetcher) = &self.toolbox.webfetch else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: webfetch is disabled in configuration.",
             ));
@@ -829,7 +915,7 @@ impl Agent {
         let args: WebFetchArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for webfetch: {e}"),
                 ));
@@ -848,7 +934,14 @@ impl Agent {
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::Completed {
+            message: ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            image: if self.options.vision_enabled {
+                out.attachment.map(Box::new)
+            } else {
+                None
+            },
+        }
     }
 
     async fn execute_explore(
@@ -859,7 +952,7 @@ impl Agent {
     ) -> ToolStepOutcome {
         let (Some(fs_tools), Some(ro_bash)) = (&self.toolbox.fs_tools, &self.toolbox.ro_bash)
         else {
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(
+            return ToolStepOutcome::text(ChatMessage::tool_result(
                 tc.id.clone(),
                 "Error: explore subagent is not configured.",
             ));
@@ -867,7 +960,7 @@ impl Agent {
         let args: ExploreArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(
+                return ToolStepOutcome::text(ChatMessage::tool_result(
                     tc.id.clone(),
                     format!("Error: invalid JSON for explore: {e}"),
                 ));
@@ -893,6 +986,9 @@ impl Agent {
                 allow_network: self.options.allow_network,
                 max_context_tokens: self.options.max_context_tokens,
                 compact_threshold_ratio: self.options.compact_threshold_ratio,
+                vision_enabled: self.options.vision_enabled,
+                max_image_bytes: self.options.max_image_bytes,
+                max_images_in_context: self.options.max_images_in_context,
             },
         );
 
@@ -922,7 +1018,7 @@ impl Agent {
             })
             .await;
 
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), outcome.findings))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), outcome.findings))
     }
 
     async fn execute_question_tool(
@@ -933,7 +1029,7 @@ impl Agent {
     ) -> ToolStepOutcome {
         let Some(prompter) = &self.toolbox.prompter else {
             let msg = "Error: 'question' tool is not available in non-interactive mode.".to_string();
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
         };
 
         let parsed: QuestionArgs = match serde_json::from_str(&tc.function.arguments) {
@@ -943,13 +1039,13 @@ impl Agent {
                     "Error: invalid JSON arguments for 'question' tool: {err}. Raw arguments: {}",
                     tc.function.arguments
                 );
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
             }
         };
 
         if let Err(err) = validate_question_args(&parsed) {
             let msg = format!("Error: invalid 'question' tool parameters: {err}");
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
         }
 
         let response = prompter
@@ -965,7 +1061,7 @@ impl Agent {
                     })
                     .await;
                 let formatted = format_answers_for_llm(&response);
-                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), formatted))
+                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), formatted))
             }
             QuestionResponse::Dismissed => {
                 let _ = events
@@ -975,7 +1071,7 @@ impl Agent {
                     })
                     .await;
                 let formatted = format_answers_for_llm(&response);
-                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), formatted))
+                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), formatted))
             }
             QuestionResponse::Cancelled => ToolStepOutcome::Cancelled,
         }
@@ -992,7 +1088,7 @@ impl Agent {
                 let msg = format!(
                     "Error: invalid JSON arguments for 'skill' tool: {err}. Expected {{\"id\": \"<skill-id>\"}}."
                 );
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
             }
         };
 
@@ -1007,7 +1103,7 @@ impl Agent {
                     valid.join(", ")
                 }
             );
-            return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
         };
 
         let _ = events
@@ -1018,7 +1114,7 @@ impl Agent {
             .await;
 
         let payload = format_skill_content(skill);
-        ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), payload))
+        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), payload))
     }
 
     async fn execute_bash_tool(
@@ -1051,7 +1147,7 @@ impl Agent {
                         truncated: false,
                     })
                     .await;
-                return ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg));
+                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
             }
         };
 
@@ -1079,7 +1175,7 @@ impl Agent {
                 if was_cancelled {
                     ToolStepOutcome::Cancelled
                 } else {
-                    ToolStepOutcome::Completed(ChatMessage::tool_result(
+                    ToolStepOutcome::text(ChatMessage::tool_result(
                         tc.id.clone(),
                         out.llm_output,
                     ))
@@ -1098,15 +1194,27 @@ impl Agent {
                         truncated: false,
                     })
                     .await;
-                ToolStepOutcome::Completed(ChatMessage::tool_result(tc.id.clone(), msg))
+                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg))
             }
         }
     }
 }
 
 enum ToolStepOutcome {
-    Completed(ChatMessage),
+    Completed {
+        message: ChatMessage,
+        image: Option<Box<ImageAttachment>>,
+    },
     Cancelled,
+}
+
+impl ToolStepOutcome {
+    fn text(message: ChatMessage) -> Self {
+        Self::Completed {
+            message,
+            image: None,
+        }
+    }
 }
 
 async fn emit_usage(
@@ -1345,8 +1453,7 @@ mod tests {
         assert_eq!(tool_msg.role, Role::Tool);
         assert!(
             tool_msg
-                .content
-                .as_deref()
+                .content_text()
                 .unwrap()
                 .contains("invalid JSON arguments")
         );
@@ -1445,7 +1552,7 @@ mod tests {
         assert!(is_history_structurally_valid(agent.messages()));
         let tool_msg = &agent.messages()[3];
         assert_eq!(tool_msg.role, Role::Tool);
-        assert!(tool_msg.content.as_deref().unwrap().contains("SQLite"));
+        assert!(tool_msg.content_text().unwrap().contains("SQLite"));
 
         let mut saw_answered = false;
         while let Ok(ev) = rx.try_recv() {
@@ -1488,8 +1595,7 @@ mod tests {
             Agent::with_interactive_skills(llm, tools, prompter, registry, test_opts(5));
         assert!(
             agent.messages()[0]
-                .content
-                .as_deref()
+                .content_text()
                 .unwrap()
                 .contains("<id>grill-me</id>")
         );
@@ -1502,7 +1608,7 @@ mod tests {
         assert!(is_history_structurally_valid(agent.messages()));
         let tool_msg = &agent.messages()[3];
         assert_eq!(tool_msg.role, Role::Tool);
-        let body = tool_msg.content.as_deref().unwrap();
+        let body = tool_msg.content_text().unwrap();
         assert!(body.contains("<skill_content name=\"Grill Me\">"));
         assert!(body.contains("Base directory: /skills/grill-me"));
 
@@ -1612,5 +1718,336 @@ mod tests {
         }
         assert!(saw_explore, "expected explore subagent to finish");
         assert!(saw_compact, "expected auto-compaction to trigger");
+    }
+
+    struct RecordingLlm {
+        requests: Mutex<Vec<ChatRequest>>,
+        responses: Mutex<Vec<Vec<Result<StreamDelta, LlmError>>>>,
+    }
+
+    impl RecordingLlm {
+        fn new(responses: Vec<Vec<Result<StreamDelta, LlmError>>>) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for RecordingLlm {
+        async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+            Ok(vec!["vision-model".into()])
+        }
+
+        async fn chat_stream(
+            &self,
+            request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<DeltaStream, LlmError> {
+            self.requests.lock().unwrap().push(request);
+            let mut guard = self.responses.lock().unwrap();
+            let batch = if guard.is_empty() {
+                vec![]
+            } else {
+                guard.remove(0)
+            };
+            Ok(Box::pin(futures_util::stream::iter(batch)))
+        }
+    }
+
+    struct MockImageWebFetcher {
+        attachment: ImageAttachment,
+    }
+
+    #[async_trait]
+    impl WebFetcher for MockImageWebFetcher {
+        async fn fetch(
+            &self,
+            _args: WebFetchArgs,
+            _cancel: CancellationToken,
+        ) -> crate::webfetch::WebFetchOutput {
+            crate::webfetch::WebFetchOutput {
+                llm_output: "Fetched remote image.".into(),
+                summary: "webfetch example.com (PNG 100x50)".into(),
+                attachment: Some(self.attachment.clone()),
+                is_error: false,
+            }
+        }
+    }
+
+    fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    }
+
+    #[tokio::test]
+    async fn vision_tools_inject_user_image_followup_enforce_rolling_cap_and_strip_on_compact() {
+        let ws = TempDir::new().unwrap();
+        let png = make_test_png(400, 300);
+        std::fs::write(ws.path().join("a.png"), &png).unwrap();
+        std::fs::write(ws.path().join("b.png"), &png).unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let remote_att = crate::images::encode_image_attachment(
+            "https://example.com/c.png",
+            &png,
+            4096,
+            None,
+        )
+        .unwrap();
+        let webfetch: Arc<dyn WebFetcher> = Arc::new(MockImageWebFetcher {
+            attachment: remote_att,
+        });
+
+        // Turn 1: batched read_image(a.png) + webfetch(c.png) -> 2 images attached after BOTH tool msgs
+        // Turn 2: read_image(b.png) -> total 3 images, rolling cap=2 prunes oldest (a.png)
+        // Turn 3: final answer
+        // Then manual /compact -> strips all remaining images in compaction request
+        let llm = Arc::new(RecordingLlm::new(vec![
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("read_image".into()),
+                    arguments: Some(r#"{"path":"a.png"}"#.into()),
+                }),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 1,
+                    id: Some("c2".into()),
+                    name: Some("webfetch".into()),
+                    arguments: Some(r#"{"url":"https://example.com/c.png"}"#.into()),
+                }),
+            ],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("c3".into()),
+                name: Some("read_image".into()),
+                arguments: Some(r#"{"path":"b.png"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::Content("All images inspected.".into()))],
+            vec![Ok(StreamDelta::Content("Compacted image summary.".into()))],
+        ]));
+
+        let mut opts = test_opts(6);
+        opts.vision_enabled = true;
+        opts.max_images_in_context = 2;
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: Some(Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                })),
+                fs_tools: Some(fs_tools),
+                webfetch: Some(webfetch),
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, _rx) = mpsc::channel(64);
+        agent
+            .run_turn("inspect images".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+
+        // Trigger /compact and verify compaction request had zero ImageUrl parts
+        agent.compact_now(CancellationToken::new(), &tx).await;
+        assert!(is_history_structurally_valid(agent.messages()));
+
+        let reqs = llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+
+        // Request 0 advertised read_image
+        assert!(
+            reqs[0]
+                .tools
+                .iter()
+                .any(|t| t.function.name == "read_image")
+        );
+
+        // Request 1 must have [sys, user, assistant(c1,c2), tool(c1), tool(c2), user(images a.png + c.png)]
+        let r1 = &reqs[1].messages;
+        assert_eq!(r1[3].role, Role::Tool);
+        assert_eq!(r1[4].role, Role::Tool);
+        assert_eq!(r1[5].role, Role::User);
+        assert!(r1[5].content.as_ref().unwrap().has_images());
+
+        // Request 2 has rolling cap = 2: total ImageUrl parts sent must be <= 2
+        let img_count_r2: usize = reqs[2]
+            .messages
+            .iter()
+            .filter_map(|m| match &m.content {
+                Some(crate::llm::MessageContent::Parts(parts)) => Some(
+                    parts
+                        .iter()
+                        .filter(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. }))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(img_count_r2, 2);
+
+        // Request 3 (compaction) must have zero images and zero tools
+        assert!(reqs[3].tools.is_empty());
+        for m in &reqs[3].messages {
+            if let Some(c) = &m.content {
+                assert!(!c.has_images(), "compaction request must strip all images");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_disabled_omits_read_image_tool_and_rejects_calls() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("a.png"), make_test_png(100, 100)).unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(RecordingLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("read_image".into()),
+                arguments: Some(r#"{"path":"a.png"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::Content("Okay, no vision.".into()))],
+        ]));
+
+        let mut opts = test_opts(4);
+        opts.vision_enabled = false;
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, _rx) = mpsc::channel(64);
+        agent
+            .run_turn("read a.png".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let reqs = llm.requests.lock().unwrap();
+        assert!(
+            !reqs[0]
+                .tools
+                .iter()
+                .any(|t| t.function.name == "read_image")
+        );
+        // No synthetic user image message was added
+        for m in agent.messages() {
+            if let Some(c) = &m.content {
+                assert!(!c.has_images());
+            }
+        }
+        assert!(
+            agent.messages()[3]
+                .content_text()
+                .unwrap()
+                .contains("vision is disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_subagent_uses_read_image_when_vision_enabled() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("diagram.png"), make_test_png(640, 480)).unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(RecordingLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("exp_1".into()),
+                name: Some("explore".into()),
+                arguments: Some(r#"{"mission":"inspect diagram.png"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("sub_img".into()),
+                name: Some("read_image".into()),
+                arguments: Some(r#"{"path":"diagram.png"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("sub_rep".into()),
+                name: Some("report_findings".into()),
+                arguments: Some(r#"{"findings":"diagram.png is a 640x480 PNG."}"#.into()),
+            })],
+            vec![Ok(StreamDelta::Content("Diagram checked.".into()))],
+        ]));
+
+        let mut opts = test_opts(4);
+        opts.vision_enabled = true;
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: Some(Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                })),
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, _rx) = mpsc::channel(64);
+        agent
+            .run_turn("check diagram".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let reqs = llm.requests.lock().unwrap();
+        // reqs[1] is explore's first call (must advertise read_image)
+        assert!(
+            reqs[1]
+                .tools
+                .iter()
+                .any(|t| t.function.name == "read_image")
+        );
+        // reqs[2] is explore's follow-up call (must carry the synthetic user image message)
+        assert!(
+            reqs[2]
+                .messages
+                .iter()
+                .any(|m| m.role == Role::User && m.content.as_ref().is_some_and(crate::llm::MessageContent::has_images))
+        );
     }
 }

@@ -9,6 +9,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::images::{
+    DEFAULT_MAX_IMAGE_BYTES, ImageAttachment, encode_image_attachment, format_human_bytes,
+};
 use crate::llm::{ToolDefinition, ToolFunctionDef};
 
 pub const DEFAULT_WEBFETCH_TIMEOUT_SECS: u64 = 20;
@@ -24,6 +27,8 @@ pub struct WebFetchSettings {
     pub allow_private_ips: bool,
     pub timeout: Duration,
     pub max_bytes: usize,
+    pub vision_enabled: bool,
+    pub max_image_bytes: usize,
 }
 
 impl Default for WebFetchSettings {
@@ -35,6 +40,8 @@ impl Default for WebFetchSettings {
             allow_private_ips: false,
             timeout: Duration::from_secs(DEFAULT_WEBFETCH_TIMEOUT_SECS),
             max_bytes: DEFAULT_WEBFETCH_MAX_BYTES,
+            vision_enabled: false,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         }
     }
 }
@@ -55,7 +62,19 @@ fn default_markdown() -> String {
 pub struct WebFetchOutput {
     pub llm_output: String,
     pub summary: String,
+    pub attachment: Option<ImageAttachment>,
     pub is_error: bool,
+}
+
+impl WebFetchOutput {
+    fn error(llm_output: String, summary: String) -> Self {
+        Self {
+            llm_output,
+            summary,
+            attachment: None,
+            is_error: true,
+        }
+    }
 }
 
 #[async_trait]
@@ -151,11 +170,10 @@ impl WebFetcher for HostWebFetcher {
         let mut current_url = match Url::parse(args.url.trim()) {
             Ok(u) => u,
             Err(err) => {
-                return WebFetchOutput {
-                    llm_output: format!("Error: invalid URL '{}': {err}", args.url),
-                    summary: format!("webfetch {}", args.url),
-                    is_error: true,
-                };
+                return WebFetchOutput::error(
+                    format!("Error: invalid URL '{}': {err}", args.url),
+                    format!("webfetch {}", args.url),
+                );
             }
         };
 
@@ -163,22 +181,20 @@ impl WebFetcher for HostWebFetcher {
         let mut resp = None;
         for hop in 0..=MAX_REDIRECT_HOPS {
             if let Err(err) = self.validate_url(&current_url).await {
-                return WebFetchOutput {
-                    llm_output: format!("Error fetching '{}': {err}", current_url),
-                    summary: format!("webfetch {} (blocked)", current_url.host_str().unwrap_or("")),
-                    is_error: true,
-                };
+                return WebFetchOutput::error(
+                    format!("Error fetching '{}': {err}", current_url),
+                    format!("webfetch {} (blocked)", current_url.host_str().unwrap_or("")),
+                );
             }
 
             let req_fut = self.http.get(current_url.clone()).send();
             let res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    return WebFetchOutput {
-                        llm_output: "Webfetch cancelled by user.".to_string(),
-                        summary: format!("webfetch {} (cancelled)", current_url.host_str().unwrap_or("")),
-                        is_error: true,
-                    };
+                    return WebFetchOutput::error(
+                        "Webfetch cancelled by user.".to_string(),
+                        format!("webfetch {} (cancelled)", current_url.host_str().unwrap_or("")),
+                    );
                 }
                 r = req_fut => r,
             };
@@ -186,21 +202,19 @@ impl WebFetcher for HostWebFetcher {
             let r = match res {
                 Ok(r) => r,
                 Err(err) => {
-                    return WebFetchOutput {
-                        llm_output: format!("HTTP error fetching '{}': {err}", current_url),
-                        summary: format!("webfetch {} (error)", current_url.host_str().unwrap_or("")),
-                        is_error: true,
-                    };
+                    return WebFetchOutput::error(
+                        format!("HTTP error fetching '{}': {err}", current_url),
+                        format!("webfetch {} (error)", current_url.host_str().unwrap_or("")),
+                    );
                 }
             };
 
             if r.status().is_redirection() {
                 if hop == MAX_REDIRECT_HOPS {
-                    return WebFetchOutput {
-                        llm_output: format!("Error: too many redirects fetching '{}'", args.url),
-                        summary: format!("webfetch {} (redirect loop)", current_url.host_str().unwrap_or("")),
-                        is_error: true,
-                    };
+                    return WebFetchOutput::error(
+                        format!("Error: too many redirects fetching '{}'", args.url),
+                        format!("webfetch {} (redirect loop)", current_url.host_str().unwrap_or("")),
+                    );
                 }
                 if let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
                     && let Ok(next_url) = current_url.join(loc)
@@ -214,22 +228,53 @@ impl WebFetcher for HostWebFetcher {
         }
 
         let Some(resp) = resp else {
-            return WebFetchOutput {
-                llm_output: format!("Error: no response received for '{}'", args.url),
-                summary: format!("webfetch {}", args.url),
-                is_error: true,
-            };
+            return WebFetchOutput::error(
+                format!("Error: no response received for '{}'", args.url),
+                format!("webfetch {}", args.url),
+            );
         };
 
         let status = resp.status();
+        let host = current_url.host_str().unwrap_or("");
         let content_type = resp
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        let is_raster_image = media_type.starts_with("image/") && !media_type.contains("svg");
 
-        let mut body_bytes = Vec::with_capacity(self.settings.max_bytes.min(16 * 1024));
+        if status.is_success() && is_raster_image {
+            if !self.settings.vision_enabled {
+                return WebFetchOutput::error(
+                    format!(
+                        "Error: '{current_url}' returned an image ({media_type}), but vision is not enabled for this session (launch with --vision if your model supports images)."
+                    ),
+                    format!("webfetch {host} (vision disabled)"),
+                );
+            }
+            if let Some(cl) = resp.content_length()
+                && cl > self.settings.max_image_bytes as u64
+            {
+                return WebFetchOutput::error(
+                    format!(
+                        "Error: image from '{current_url}' is {} which exceeds max_image_bytes ({}).",
+                        format_human_bytes(cl as usize),
+                        format_human_bytes(self.settings.max_image_bytes)
+                    ),
+                    format!("webfetch {host} (image too large)"),
+                );
+            }
+        }
+
+        let byte_limit = if status.is_success() && is_raster_image {
+            self.settings.max_image_bytes
+        } else {
+            self.settings.max_bytes
+        };
+
+        let mut body_bytes = Vec::with_capacity(byte_limit.min(16 * 1024));
         let mut truncated_bytes = false;
         let mut stream = resp.bytes_stream();
 
@@ -237,18 +282,26 @@ impl WebFetcher for HostWebFetcher {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    return WebFetchOutput {
-                        llm_output: "Webfetch cancelled by user.".to_string(),
-                        summary: format!("webfetch {} (cancelled)", current_url.host_str().unwrap_or("")),
-                        is_error: true,
-                    };
+                    return WebFetchOutput::error(
+                        "Webfetch cancelled by user.".to_string(),
+                        format!("webfetch {host} (cancelled)"),
+                    );
                 }
                 item = stream.next() => item,
             };
             match next {
                 Some(Ok(chunk)) => {
-                    let rem = self.settings.max_bytes.saturating_sub(body_bytes.len());
+                    let rem = byte_limit.saturating_sub(body_bytes.len());
                     if chunk.len() > rem {
+                        if status.is_success() && is_raster_image {
+                            return WebFetchOutput::error(
+                                format!(
+                                    "Error: image from '{current_url}' exceeds max_image_bytes ({}).",
+                                    format_human_bytes(self.settings.max_image_bytes)
+                                ),
+                                format!("webfetch {host} (image too large)"),
+                            );
+                        }
                         body_bytes.extend_from_slice(&chunk[..rem]);
                         truncated_bytes = true;
                         break;
@@ -256,11 +309,10 @@ impl WebFetcher for HostWebFetcher {
                     body_bytes.extend_from_slice(&chunk);
                 }
                 Some(Err(err)) => {
-                    return WebFetchOutput {
-                        llm_output: format!("Error reading response body from '{}': {err}", current_url),
-                        summary: format!("webfetch {} (read error)", current_url.host_str().unwrap_or("")),
-                        is_error: true,
-                    };
+                    return WebFetchOutput::error(
+                        format!("Error reading response body from '{current_url}': {err}"),
+                        format!("webfetch {host} (read error)"),
+                    );
                 }
                 None => break,
             }
@@ -269,10 +321,35 @@ impl WebFetcher for HostWebFetcher {
         if !status.is_success() {
             let snippet = String::from_utf8_lossy(&body_bytes);
             let short: String = snippet.chars().take(500).collect();
-            return WebFetchOutput {
-                llm_output: format!("HTTP {} fetching '{}':\n{}", status.as_u16(), current_url, short),
-                summary: format!("webfetch {} (HTTP {})", current_url.host_str().unwrap_or(""), status.as_u16()),
-                is_error: true,
+            return WebFetchOutput::error(
+                format!("HTTP {} fetching '{current_url}':\n{short}", status.as_u16()),
+                format!("webfetch {host} (HTTP {})", status.as_u16()),
+            );
+        }
+
+        if is_raster_image {
+            return match encode_image_attachment(
+                current_url.to_string(),
+                &body_bytes,
+                self.settings.max_image_bytes,
+                None,
+            ) {
+                Ok(attachment) => {
+                    let info = attachment.metadata.format_summary();
+                    WebFetchOutput {
+                        llm_output: format!(
+                            "URL: {current_url}\nStatus: {}\nImage: {info}\nThe fetched image is attached in the following user message.",
+                            status.as_u16()
+                        ),
+                        summary: format!("webfetch {host} ({info})"),
+                        attachment: Some(attachment),
+                        is_error: false,
+                    }
+                }
+                Err(err) => WebFetchOutput::error(
+                    format!("Error decoding image from '{current_url}': {err}"),
+                    format!("webfetch {host} (invalid image)"),
+                ),
             };
         }
 
@@ -297,10 +374,10 @@ impl WebFetcher for HostWebFetcher {
             ));
         }
 
-        let host = current_url.host_str().unwrap_or("");
         WebFetchOutput {
             llm_output: format!("URL: {current_url}\nStatus: {}\n\n{text}", status.as_u16()),
             summary: format!("webfetch {host} ({} KiB)", (body_bytes.len() / 1024).max(1)),
+            attachment: None,
             is_error: false,
         }
     }
@@ -359,11 +436,20 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
 }
 
 pub fn webfetch_tool_definition() -> ToolDefinition {
+    webfetch_tool_definition_with_vision(false)
+}
+
+pub fn webfetch_tool_definition_with_vision(vision_enabled: bool) -> ToolDefinition {
+    let description = if vision_enabled {
+        "Fetch a read-only HTTP/HTTPS URL (such as documentation, API references, or PNG/JPEG/WebP/GIF images) and return clean Markdown/text or a visual image attachment. Keeps `bash` offline while allowing web lookups."
+    } else {
+        "Fetch a read-only HTTP/HTTPS URL (such as documentation or API references) and return it as clean Markdown or plain text. Keeps `bash` offline while allowing web lookups."
+    };
     ToolDefinition {
         kind: "function".into(),
         function: ToolFunctionDef {
             name: "webfetch".into(),
-            description: "Fetch a read-only HTTP/HTTPS URL (such as documentation or API references) and return it as clean Markdown or plain text. Keeps `bash` offline while allowing web lookups.".into(),
+            description: description.into(),
             parameters: json!({
                 "type": "object",
                 "required": ["url"],
@@ -375,7 +461,7 @@ pub fn webfetch_tool_definition() -> ToolDefinition {
                     "format": {
                         "type": "string",
                         "enum": ["markdown", "text"],
-                        "description": "Output format (default: 'markdown')."
+                        "description": "Output format for text/HTML responses (default: 'markdown'). Ignored for image URLs."
                     }
                 },
                 "additionalProperties": false
@@ -426,5 +512,121 @@ mod tests {
             .await;
         assert!(out.is_error);
         assert!(out.llm_output.contains("SSRF protection"));
+    }
+
+    #[tokio::test]
+    async fn fetches_validated_image_when_vision_enabled_and_rejects_otherwise() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_clone = png.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let (ct, body): (&str, Vec<u8>) = if req.contains("GET /fake.png") {
+                    ("image/png", b"not real png bytes".to_vec())
+                } else {
+                    ("image/png", png_clone.clone())
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        // 1. Vision disabled rejects image response cleanly
+        let fetcher_off = HostWebFetcher::new(WebFetchSettings {
+            allow_private_ips: true,
+            vision_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let res_off = fetcher_off
+            .fetch(
+                WebFetchArgs {
+                    url: format!("http://{addr}/logo.png"),
+                    format: "markdown".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res_off.is_error);
+        assert!(res_off.attachment.is_none());
+        assert!(res_off.llm_output.contains("vision is not enabled"));
+
+        // 2. Vision enabled returns validated attachment
+        let fetcher_on = HostWebFetcher::new(WebFetchSettings {
+            allow_private_ips: true,
+            vision_enabled: true,
+            max_image_bytes: 4096,
+            ..Default::default()
+        })
+        .unwrap();
+        let res_on = fetcher_on
+            .fetch(
+                WebFetchArgs {
+                    url: format!("http://{addr}/logo.png"),
+                    format: "markdown".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!res_on.is_error, "{}", res_on.llm_output);
+        let att = res_on.attachment.expect("image attachment");
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!((att.metadata.width, att.metadata.height), (Some(320), Some(200)));
+
+        // 3. Fake Content-Type: image/png with non-PNG magic bytes is rejected
+        let res_fake = fetcher_on
+            .fetch(
+                WebFetchArgs {
+                    url: format!("http://{addr}/fake.png"),
+                    format: "markdown".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res_fake.is_error);
+        assert!(res_fake.attachment.is_none());
+
+        // 4. Exceeding max_image_bytes is rejected
+        let fetcher_small = HostWebFetcher::new(WebFetchSettings {
+            allow_private_ips: true,
+            vision_enabled: true,
+            max_image_bytes: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let res_big = fetcher_small
+            .fetch(
+                WebFetchArgs {
+                    url: format!("http://{addr}/logo.png"),
+                    format: "markdown".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res_big.is_error);
+        assert!(res_big.attachment.is_none());
+        assert!(res_big.llm_output.contains("exceeds max_image_bytes"));
     }
 }

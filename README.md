@@ -11,9 +11,9 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Safe Autonomy & Guardrails:** Auto-runs sandboxed commands with configurable timeouts, output byte/line truncation, max agentic turns, OSC 52 + desktop clipboard copy, and instant `Esc`/`Ctrl+C` cancellation.
 - **Interactive `question` Tool:** Lets the model pause and ask structured single-select, multi-select, or batched clarifying questions directly in the TUI—complete with descriptions, quick number selection, and an automatic `"Type your own answer"` free-form option.
 - **Skills Support:** Discovers `<id>/SKILL.md` skills from `<workspace>/.agent/skills`, `~/.config/agent/skills`, and explicit `--skills-dir` / `skills.paths` directories, exposes them via both the `skill` tool and `/<skill-id>` slash commands, and bind-mounts companion files read-only at `/skills/<id>` inside the sandbox.
-- **Workspace File & Search Tools:** Fast, workspace-jailed `read_file`, `edit_file` (with colored unified diff cards in the TUI), `write_file`, `.gitignore`-aware `glob`, and `grep`.
-- **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `glob`, `grep`, read-only `bash`, `report_findings`) with live progress updates.
-- **Context Compaction & Loop Protection:** Automatic read-only tool output deduplication, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
+- **Workspace File, Image & Search Tools:** Fast, workspace-jailed `read_file`, `edit_file` (with colored unified diff cards in the TUI), `write_file`, `.gitignore`-aware `glob`, `grep`, and vision-gated `read_image` (PNG/JPEG/WebP/GIF for workspace and `/skills/<id>` files).
+- **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (plus validated raster image fetching when vision is enabled, with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, read-only `bash`, `report_findings`) with live progress updates.
+- **Context Compaction, Image Retention & Loop Protection:** Automatic read-only tool output deduplication, rolling in-context image retention cap (`agent.max_images_in_context`) with image stripping on compaction, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
 
 ## Quick Start
 
@@ -77,6 +77,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--base-url <URL>` | OpenAI-compatible API base URL (default: `http://localhost:8000/v1`) |
 | `--api-key <KEY>` | Optional API key / bearer token (`AGENT_API_KEY` / `OPENAI_API_KEY`) |
 | `--model <ID>` | Explicit model ID (auto-discovered via `GET /v1/models` when omitted) |
+| `--vision [true\|false]` | Enable or disable vision/image-reading tools (`AGENT_VISION`; auto-detected via `/v1/models` or vLLM `/tokenize` probe when omitted, defaults to `false`) |
 | `--workspace <DIR>` | Project root mounted read-write at `/work` (default: current directory) |
 | `--system-prompt <TEXT>` | Custom system prompt override |
 | `--temperature <FLOAT>` | Sampling temperature in `[0.0, 2.0]` |
@@ -105,6 +106,7 @@ Example `~/.config/agent/config.toml`:
 [llm]
 base_url = "http://192.168.1.8:8000/v1"
 # model = ""                # omit to auto-discover via GET /v1/models
+# vision = true             # omit to auto-detect from /v1/models (defaults to false)
 # api_key = ""
 # system_prompt = ""
 # temperature = 0.2
@@ -115,6 +117,8 @@ max_turns = 20
 # max_context_tokens = 262144  # omit to use vLLM's advertised max_model_len
 compact_threshold_ratio = 0.75
 # subagent_max_turns = 15      # optional; omit for unlimited explore turns
+max_image_bytes = 5242880      # 5 MiB cap for read_image and image webfetch
+max_images_in_context = 4      # rolling cap of active images kept in history
 
 [sandbox]
 allow_network = false
@@ -142,7 +146,7 @@ paths = ["~/.config/opencode/skills"]
 reasoning_expanded = false
 ```
 
-Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, and `AGENT_SKILLS_DIRS` (colon-separated).
+Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_VISION`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, and `AGENT_SKILLS_DIRS` (colon-separated).
 
 ### TUI Keybindings & Slash Commands
 
@@ -158,7 +162,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 
 - [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, core design principles, functional & non-functional requirements, and explicit v1 non-goals.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, module responsibilities, async event flow, native Linux sandbox mechanics, streaming Markdown pipeline, and configuration/tool schemas.
-- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, nine non-negotiable Core Invariants, and manual QA checklist.
+- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, ten non-negotiable Core Invariants, and manual QA checklist.
 
 ## Project Layout
 
@@ -178,8 +182,9 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── agent.rs                 # Agentic turn loop, tool dispatch, compaction, loop guards
 │   ├── compaction.rs            # Read-only tool dedup, streaming/tool-loop detection, compaction helpers
 │   ├── explore.rs               # Read-only `explore` subagent runner (`report_findings` + live progress)
-│   ├── fs_tools.rs              # Workspace-jailed `read_file`, `edit_file` (diffs), `write_file`, `glob`, `grep`
-│   ├── webfetch.rs              # Read-only HTTP/HTTPS fetcher with SSRF guard, proxy, domain allowlist
+│   ├── fs_tools.rs              # Workspace-jailed `read_file`, `read_image`, `edit_file` (diffs), `write_file`, `glob`, `grep`
+│   ├── images.rs                # Zero-dep PNG/JPEG/WebP/GIF magic-byte inspection, base64 encoding, `read_image` schema
+│   ├── webfetch.rs              # Read-only HTTP/HTTPS fetcher (Markdown + vision-gated images) with SSRF guard, proxy, allowlist
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
 │   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting
 │   ├── skills.rs                # Skill discovery (<id>/SKILL.md), catalog/content formatting, `skill` tool schema
