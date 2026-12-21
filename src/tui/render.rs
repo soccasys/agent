@@ -503,6 +503,19 @@ fn draw_composer(
                 Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
             ]
         }
+        AgentUiStatus::FetchingWeb(url) => {
+            let max_url_w = (caption_area.width as usize)
+                .saturating_sub("Fetching ".len() + " · Esc to cancel".len())
+                .max(16);
+            let short = truncate_display(url, max_url_w);
+            vec![
+                Span::styled(
+                    format!("Fetching {short}"),
+                    Style::default().fg(theme::ACCENT_LINK).bg(bg),
+                ),
+                Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
+            ]
+        }
         AgentUiStatus::Exploring(mission) => {
             let short = truncate_display(mission, 36);
             vec![

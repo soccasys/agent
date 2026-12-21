@@ -211,6 +211,7 @@ flowchart TD
   3. Unless `allow_private_ips = true`, IP literals (always) and DNS-resolved `SocketAddr`s (when no external proxy is set) are rejected if loopback, RFC1918 private, link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, or IPv6 ULA (`fc00::/7`).
 - Optional `webfetch.proxy` routes via `reqwest::Proxy::all(...)`. Text/HTML response bodies stream into a buffer strictly bounded by `max_bytes` (default 256 KiB); HTML responses convert via `html2text::from_read` into clean Markdown capped at 32,000 chars.
 - Raster `image/*` responses (excluding `image/svg+xml`, which flows as UTF-8 text) are rejected immediately when vision is disabled; when vision is enabled, they stream up to the remote input cap (default 20 MiB, aborting on overflow), validate magic bytes and automatically downscale/re-encode oversized images to fit `agent.max_image_bytes` / `agent.max_image_dimension` via `src/images.rs` inside `spawn_blocking`, and return an `ImageAttachment`.
+- Emits `AgentEvent::WebFetchStarted` with a credential-redacted display URL (`sanitize_url_for_display`, replacing `user:pass@` with `***@`) so the TUI composer caption shows live `Fetching <url>` progress; completed `ToolActivity` summaries preserve the full URL (wrapping cleanly on narrow viewports) and emit a two-line `<requested>\n→ <final>` target whenever HTTP redirects resolve to a different URL.
 
 ### 6.3 Read-Only `explore` Subagent (`src/explore.rs`)
 

@@ -175,20 +175,23 @@ impl WebFetcher for HostWebFetcher {
         let mut current_url = match Url::parse(args.url.trim()) {
             Ok(u) => u,
             Err(err) => {
+                let display = sanitize_url_for_display(&args.url);
                 return WebFetchOutput::error(
                     format!("Error: invalid URL '{}': {err}", args.url),
-                    format!("webfetch {}", args.url),
+                    format!("webfetch {display} (invalid URL)"),
                 );
             }
         };
+        let requested_url = current_url.clone();
 
         // Manually follow up to MAX_REDIRECT_HOPS redirects so allowlist + SSRF checks apply to every hop.
         let mut resp = None;
         for hop in 0..=MAX_REDIRECT_HOPS {
             if let Err(err) = self.validate_url(&current_url).await {
+                let target = format_summary_target(&requested_url, &current_url);
                 return WebFetchOutput::error(
                     format!("Error fetching '{}': {err}", current_url),
-                    format!("webfetch {} (blocked)", current_url.host_str().unwrap_or("")),
+                    format!("webfetch {target} (blocked)"),
                 );
             }
 
@@ -196,9 +199,10 @@ impl WebFetcher for HostWebFetcher {
             let res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    let target = format_summary_target(&requested_url, &current_url);
                     return WebFetchOutput::error(
                         "Webfetch cancelled by user.".to_string(),
-                        format!("webfetch {} (cancelled)", current_url.host_str().unwrap_or("")),
+                        format!("webfetch {target} (cancelled)"),
                     );
                 }
                 r = req_fut => r,
@@ -207,18 +211,20 @@ impl WebFetcher for HostWebFetcher {
             let r = match res {
                 Ok(r) => r,
                 Err(err) => {
+                    let target = format_summary_target(&requested_url, &current_url);
                     return WebFetchOutput::error(
                         format!("HTTP error fetching '{}': {err}", current_url),
-                        format!("webfetch {} (error)", current_url.host_str().unwrap_or("")),
+                        format!("webfetch {target} (error)"),
                     );
                 }
             };
 
             if r.status().is_redirection() {
                 if hop == MAX_REDIRECT_HOPS {
+                    let target = format_summary_target(&requested_url, &current_url);
                     return WebFetchOutput::error(
                         format!("Error: too many redirects fetching '{}'", args.url),
-                        format!("webfetch {} (redirect loop)", current_url.host_str().unwrap_or("")),
+                        format!("webfetch {target} (redirect loop)"),
                     );
                 }
                 if let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
@@ -232,15 +238,16 @@ impl WebFetcher for HostWebFetcher {
             break;
         }
 
+        let target = format_summary_target(&requested_url, &current_url);
+
         let Some(resp) = resp else {
             return WebFetchOutput::error(
                 format!("Error: no response received for '{}'", args.url),
-                format!("webfetch {}", args.url),
+                format!("webfetch {target} (no response)"),
             );
         };
 
         let status = resp.status();
-        let host = current_url.host_str().unwrap_or("");
         let content_type = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -256,7 +263,7 @@ impl WebFetcher for HostWebFetcher {
                     format!(
                         "Error: '{current_url}' returned an image ({media_type}), but vision is not enabled for this session (launch with --vision if your model supports images)."
                     ),
-                    format!("webfetch {host} (vision disabled)"),
+                    format!("webfetch {target} (vision disabled)"),
                 );
             }
             if let Some(cl) = resp.content_length()
@@ -268,7 +275,7 @@ impl WebFetcher for HostWebFetcher {
                         format_human_bytes(cl as usize),
                         format_human_bytes(self.settings.image_limits.max_input_bytes)
                     ),
-                    format!("webfetch {host} (image too large)"),
+                    format!("webfetch {target} (image too large)"),
                 );
             }
         }
@@ -289,7 +296,7 @@ impl WebFetcher for HostWebFetcher {
                 _ = cancel.cancelled() => {
                     return WebFetchOutput::error(
                         "Webfetch cancelled by user.".to_string(),
-                        format!("webfetch {host} (cancelled)"),
+                        format!("webfetch {target} (cancelled)"),
                     );
                 }
                 item = stream.next() => item,
@@ -304,7 +311,7 @@ impl WebFetcher for HostWebFetcher {
                                     "Error: image from '{current_url}' exceeds the maximum allowed input size ({}).",
                                     format_human_bytes(self.settings.image_limits.max_input_bytes)
                                 ),
-                                format!("webfetch {host} (image too large)"),
+                                format!("webfetch {target} (image too large)"),
                             );
                         }
                         body_bytes.extend_from_slice(&chunk[..rem]);
@@ -316,7 +323,7 @@ impl WebFetcher for HostWebFetcher {
                 Some(Err(err)) => {
                     return WebFetchOutput::error(
                         format!("Error reading response body from '{current_url}': {err}"),
-                        format!("webfetch {host} (read error)"),
+                        format!("webfetch {target} (read error)"),
                     );
                 }
                 None => break,
@@ -328,7 +335,7 @@ impl WebFetcher for HostWebFetcher {
             let short: String = snippet.chars().take(500).collect();
             return WebFetchOutput::error(
                 format!("HTTP {} fetching '{current_url}':\n{short}", status.as_u16()),
-                format!("webfetch {host} (HTTP {})", status.as_u16()),
+                format!("webfetch {target} (HTTP {})", status.as_u16()),
             );
         }
 
@@ -350,14 +357,14 @@ impl WebFetcher for HostWebFetcher {
                             "URL: {current_url}\nStatus: {}\nImage: {info}\nThe fetched image is attached in the following user message.",
                             status.as_u16()
                         ),
-                        summary: format!("webfetch {host} ({info})"),
+                        summary: format!("webfetch {target} ({info})"),
                         attachment: Some(attachment),
                         is_error: false,
                     }
                 }
                 Err(err) => WebFetchOutput::error(
                     format!("Error decoding image from '{current_url}': {err}"),
-                    format!("webfetch {host} (invalid image)"),
+                    format!("webfetch {target} (invalid image)"),
                 ),
             };
         }
@@ -385,10 +392,57 @@ impl WebFetcher for HostWebFetcher {
 
         WebFetchOutput {
             llm_output: format!("URL: {current_url}\nStatus: {}\n\n{text}", status.as_u16()),
-            summary: format!("webfetch {host} ({} KiB)", (body_bytes.len() / 1024).max(1)),
+            summary: format!("webfetch {target} ({} KiB)", (body_bytes.len() / 1024).max(1)),
             attachment: None,
             is_error: false,
         }
+    }
+}
+
+/// Format a raw URL string for UI display, preserving scheme, host, path, query, and fragment
+/// while redacting any embedded `user:pass@` credentials.
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return format_display_url(&parsed);
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}://***@{}",
+                &trimmed[..scheme_end],
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    }
+    trimmed.to_string()
+}
+
+fn format_display_url(url: &Url) -> String {
+    if !url.username().is_empty() || url.password().is_some() {
+        let mut redacted = url.clone();
+        let _ = redacted.set_username("***");
+        let _ = redacted.set_password(None);
+        redacted.into()
+    } else {
+        url.as_str().to_string()
+    }
+}
+
+fn format_summary_target(requested: &Url, current: &Url) -> String {
+    if current != requested {
+        format!(
+            "{}\n→ {}",
+            format_display_url(requested),
+            format_display_url(current)
+        )
+    } else {
+        format_display_url(current)
     }
 }
 
@@ -678,5 +732,113 @@ mod tests {
             (Some(512), Some(256))
         );
         assert!(res_resized.summary.contains("resized to"));
+        assert!(res_resized.summary.contains(&format!("http://{addr}/big.png")));
+    }
+
+    #[test]
+    fn sanitize_url_for_display_preserves_full_url_and_redacts_credentials() {
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://docs.rs/ratatui/latest/ratatui/widgets/struct.Paragraph.html?search=wrap#methods"
+            ),
+            "https://docs.rs/ratatui/latest/ratatui/widgets/struct.Paragraph.html?search=wrap#methods"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://alice:s3cr3t@example.com/private?token=1"),
+            "https://***@example.com/private?token=1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://user:pass@not a valid url/path"),
+            "https://***@not a valid url/path"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_shows_full_url_and_two_line_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("GET /short") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/docs/final?page=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = b"hello from final destination";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        let fetcher = HostWebFetcher::new(WebFetchSettings {
+            allow_private_ips: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Direct fetch keeps full path + query string (including parentheses)
+        let direct_url = format!("http://{addr}/wiki/Rust_(lang)?view=full");
+        let direct = fetcher
+            .fetch(
+                WebFetchArgs {
+                    url: direct_url.clone(),
+                    format: "text".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!direct.is_error, "{}", direct.llm_output);
+        assert_eq!(direct.summary, format!("webfetch {direct_url} (1 KiB)"));
+
+        // Redirect emits explicit two-line requested -> final target
+        let start_url = format!("http://{addr}/short");
+        let final_url = format!("http://{addr}/docs/final?page=2");
+        let redirected = fetcher
+            .fetch(
+                WebFetchArgs {
+                    url: start_url.clone(),
+                    format: "text".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!redirected.is_error, "{}", redirected.llm_output);
+        assert_eq!(
+            redirected.summary,
+            format!("webfetch {start_url}\n→ {final_url} (1 KiB)")
+        );
+
+        // Invalid URL still carries an explicit trailing reason so parens aren't misparsed
+        let invalid = fetcher
+            .fetch(
+                WebFetchArgs {
+                    url: "not-a-url_(test)".into(),
+                    format: "text".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(invalid.is_error);
+        assert_eq!(invalid.summary, "webfetch not-a-url_(test) (invalid URL)");
     }
 }

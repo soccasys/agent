@@ -1031,3 +1031,82 @@ fn modals_scroll_and_wrap_cleanly_at_min_terminal_size_40x10() {
     empty_state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
     assert!(empty_state.active_modal.is_none());
 }
+
+#[test]
+fn webfetch_shows_live_status_full_url_wrapping_parens_and_two_line_redirects() {
+    let mut state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    // 1. Live in-flight Fetching caption
+    state.apply_agent_event(AgentEvent::WebFetchStarted {
+        call_id: "wf1".into(),
+        url: "https://docs.rs/ratatui/latest/ratatui/widgets/struct.Paragraph.html".into(),
+    });
+    assert!(state.is_busy());
+
+    let backend = TestBackend::new(96, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let live_screen = buffer_text(&terminal);
+    assert!(live_screen.contains("Fetching https://docs.rs/ratatui/latest/ratatui/widgets/"));
+    assert!(live_screen.contains("Esc to cancel"));
+
+    // 2. Direct full URL with parentheses + query params renders cleanly and resets status
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "wf1".into(),
+        tool_name: "webfetch".into(),
+        summary: "webfetch https://en.wikipedia.org/wiki/Rust_(programming_language)?s=1 (18 KiB)"
+            .into(),
+        diff_preview: None,
+        is_error: false,
+    });
+    assert_eq!(state.status, agent::tui::app::AgentUiStatus::Thinking);
+
+    // 3. Redirected fetch renders on two lines (requested on line 1, dim `→ ` + final on line 2)
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "wf2".into(),
+        tool_name: "webfetch".into(),
+        summary:
+            "webfetch http://short.example/docs\n→ https://docs.example.org/v2/guide?ref=home (9 KiB)"
+                .into(),
+        diff_preview: None,
+        is_error: false,
+    });
+
+    // 4. Extra-long URL wraps cleanly without losing characters
+    let long_url = "https://example.org/very/long/documentation/path/that/definitely/exceeds/ninety-six/columns/in/width?query=alpha&sort=desc";
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "wf3".into(),
+        tool_name: "webfetch".into(),
+        summary: format!("webfetch {long_url} (4 KiB)"),
+        diff_preview: None,
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("https://en.wikipedia.org/wiki/Rust_(programming_language)?s=1"));
+    assert!(screen.contains("18 KiB"));
+    assert!(screen.contains("http://short.example/docs"));
+    assert!(screen.contains("→ https://docs.example.org/v2/guide?ref=home"));
+    assert!(screen.contains("9 KiB"));
+    assert!(screen.contains("https://example.org/very/long/documentation/path/"));
+    assert!(screen.contains("query=alpha&sort=desc"));
+    assert!(screen.contains("4 KiB"));
+
+    // Verify the redirect arrow `→` renders in dim foreground while URL stays FG_PRIMARY.
+    let buf = terminal.backend().buffer();
+    let has_dim_arrow = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            cell.symbol() == "→" && cell.fg == theme::FG_DIM && cell.bg == theme::BG_SURFACE
+        })
+    });
+    assert!(has_dim_arrow, "expected dim redirect arrow `→` on surface row");
+}

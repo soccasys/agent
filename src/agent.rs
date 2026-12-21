@@ -31,7 +31,9 @@ use crate::question::{
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
-use crate::webfetch::{WebFetchArgs, WebFetcher, webfetch_tool_definition_with_vision};
+use crate::webfetch::{
+    WebFetchArgs, WebFetcher, sanitize_url_for_display, webfetch_tool_definition_with_vision,
+};
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -59,6 +61,11 @@ pub enum AgentEvent {
         duration: Duration,
         output_preview: String,
         truncated: bool,
+    },
+    /// Live notification that a `webfetch` HTTP request is in flight.
+    WebFetchStarted {
+        call_id: String,
+        url: String,
     },
     /// Compact card for fast pure-Rust tools (`read_file`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`).
     ToolActivity {
@@ -932,6 +939,13 @@ impl Agent {
                 ));
             }
         };
+        let display_url = sanitize_url_for_display(&args.url);
+        let _ = events
+            .send(AgentEvent::WebFetchStarted {
+                call_id: tc.id.clone(),
+                url: display_url,
+            })
+            .await;
         let out = fetcher.fetch(args, cancel.clone()).await;
         if cancel.is_cancelled() {
             return ToolStepOutcome::Cancelled;

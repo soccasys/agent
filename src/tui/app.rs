@@ -25,6 +25,7 @@ pub enum AgentUiStatus {
     Thinking,
     Streaming,
     RunningBash(String),
+    FetchingWeb(String),
     Exploring(String),
     Compacting,
     AwaitingQuestion,
@@ -921,6 +922,7 @@ fn render_tool_activity_header(
     );
     // Replace the leading `"▎ "` span styling on wrapped lines so the bar uses `bar` style and
     // continuation rows indent cleanly under the target column.
+    let mut meta_rendered = false;
     for (idx, line) in wrapped.into_iter().enumerate() {
         let raw_text = line.to_string();
         let content_part = raw_text
@@ -928,11 +930,25 @@ fn render_tool_activity_header(
             .unwrap_or(raw_text.as_str())
             .trim_end();
         if idx == 0 {
+            let content_w = UnicodeWidthStr::width(content_part);
+            let mut row = vec![
+                Span::styled("▎ ", bar),
+                Span::styled(verb_padded.clone(), verb_style),
+                Span::styled(content_part.to_string(), target_style),
+            ];
+            if meta_w > 0 && prefix_w + content_w + 2 + meta_w + CARD_PAD_RIGHT <= width {
+                let spacer = width - (prefix_w + content_w + meta_w + CARD_PAD_RIGHT);
+                row.push(Span::styled(" ".repeat(spacer), Style::default().bg(bg)));
+                row.extend(meta_spans.clone());
+                meta_rendered = true;
+            }
+            lines.push(pad_surface_line(row, width, bg));
+        } else if let Some(rest) = content_part.strip_prefix("→ ") {
             lines.push(pad_surface_line(
                 vec![
-                    Span::styled("▎ ", bar),
-                    Span::styled(verb_padded.clone(), verb_style),
-                    Span::styled(content_part.to_string(), target_style),
+                    Span::styled(cont_prefix.clone(), bar),
+                    Span::styled("→ ", Style::default().fg(theme::FG_DIM).bg(bg)),
+                    Span::styled(rest.to_string(), target_style),
                 ],
                 width,
                 bg,
@@ -948,7 +964,7 @@ fn render_tool_activity_header(
             ));
         }
     }
-    if meta_w > 0 {
+    if meta_w > 0 && !meta_rendered {
         let mut meta_row = vec![Span::styled(cont_prefix, bar)];
         meta_row.extend(meta_spans);
         lines.push(pad_surface_line(meta_row, width, bg));
@@ -2406,6 +2422,10 @@ impl AppState {
                     cache: BlockRenderCache::default(),
                 });
             }
+            AgentEvent::WebFetchStarted { url, .. } => {
+                self.finalize_active_streaming_blocks();
+                self.status = AgentUiStatus::FetchingWeb(url);
+            }
             AgentEvent::ToolActivity {
                 tool_name,
                 summary,
@@ -2414,6 +2434,9 @@ impl AppState {
                 ..
             } => {
                 self.finalize_active_streaming_blocks();
+                if matches!(self.status, AgentUiStatus::FetchingWeb(_)) {
+                    self.status = AgentUiStatus::Thinking;
+                }
                 self.blocks.push(TranscriptBlock::ToolActivity {
                     tool_name,
                     summary,
