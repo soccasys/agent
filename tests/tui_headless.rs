@@ -649,3 +649,80 @@ fn verifies_css_box_model_alignment_semantic_gaps_and_inline_bash_meta() {
     assert_eq!(buf[(rail_x as u16, caption_y as u16)].bg, theme::BG_CANVAS);
     assert_eq!(status_y, caption_y + 2); // 1 blank canvas gap above status bar
 }
+
+#[test]
+fn renders_centered_empty_state_with_non_redundant_facts_and_clears_on_first_prompt() {
+    let reg = Arc::new(SkillRegistry::from_skills(vec![Skill {
+        id: "debug".into(),
+        name: "Debug".into(),
+        description: "Root-cause debugging".into(),
+        body: "Isolate root causes.".into(),
+        host_dir: std::path::PathBuf::from("/tmp/debug"),
+        files: vec![],
+    }]));
+
+    let mut state = AppState::with_skills(
+        "qwen3".into(),
+        "http://192.168.1.8:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+        reg,
+    );
+    state.max_context_tokens = Some(262_144);
+
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let empty_screen = buffer_text(&terminal);
+    assert!(empty_screen.contains("endpoint"));
+    assert!(empty_screen.contains("http://192.168.1.8:8000/v1"));
+    assert!(empty_screen.contains("262.1K tokens"));
+    assert!(empty_screen.contains("1 loaded"));
+    assert!(!empty_screen.contains("Connected to"));
+    assert!(!empty_screen.contains("Type /help"));
+
+    // Verify the empty-state card is centered (not flush left against content_x).
+    let buf = terminal.backend().buffer();
+    let grid = layout::PageGrid::compute(buf.area);
+    let endpoint_row = (0..buf.area.height)
+        .find(|&y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("http://192.168.1.8:8000/v1")
+        })
+        .expect("endpoint row visible");
+    assert!(
+        endpoint_row > state.transcript_rect.y + 3,
+        "expected vertically centered empty state, got row {endpoint_row}"
+    );
+    assert_eq!(
+        buf[(grid.content_x, endpoint_row)].bg,
+        theme::BG_CANVAS,
+        "empty-state card should be centered inside the viewport, not full-width"
+    );
+
+    // Submitting the first prompt replaces the empty state completely with zero leftover banner.
+    state.handle_paste("Hello agent");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SubmitPrompt("Hello agent".into())
+    );
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let active_screen = buffer_text(&terminal);
+    assert!(active_screen.contains("Hello agent"));
+    assert!(!active_screen.contains("http://192.168.1.8:8000/v1"));
+
+    // /clear returns cleanly to the centered empty state with a status-bar toast.
+    state.handle_paste("/clear");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::ClearHistory
+    );
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let cleared_screen = buffer_text(&terminal);
+    assert!(cleared_screen.contains("http://192.168.1.8:8000/v1"));
+    assert!(cleared_screen.contains("Conversation cleared"));
+}

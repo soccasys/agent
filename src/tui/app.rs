@@ -1378,25 +1378,6 @@ impl AppState {
             toast: None,
             dirty: true,
         };
-        let skills_note = if skills.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} skill(s) loaded (/skills)", skills.len())
-        };
-        state.push_notice(
-            NoticeKind::Info,
-            format!(
-                "Connected to {} ({}). Workspace: {} [sandbox: {}]{skills_note}. Type /help for commands.",
-                state.base_url,
-                state.model,
-                state.workspace_display,
-                if state.allow_network {
-                    "network enabled"
-                } else {
-                    "offline"
-                }
-            ),
-        );
         for warning in skills.warnings() {
             state.push_notice(NoticeKind::Warning, warning.clone());
         }
@@ -2006,7 +1987,7 @@ impl AppState {
                     self.telemetry = None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
-                    self.push_notice(NoticeKind::Info, "Conversation cleared.");
+                    self.set_toast("Conversation cleared");
                     return AppAction::ClearHistory;
                 }
                 "/copy" => {

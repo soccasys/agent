@@ -81,6 +81,16 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
     let content_width = text_area.width;
     let viewport_height = text_area.height as usize;
 
+    if state.blocks.is_empty() {
+        state.last_total_lines = 0;
+        state.last_viewport_height = viewport_height.max(1);
+        state.last_content_width = content_width;
+        state.scroll_offset = 0;
+        state.transcript_rect = text_area;
+        draw_empty_state(frame, text_area, state);
+        return;
+    }
+
     // Precompute semantic vertical gaps between adjacent blocks (shared with app.rs hit-testing).
     let gaps: Vec<usize> = state
         .blocks
@@ -211,6 +221,155 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
             );
         }
     }
+}
+
+/// Calm, optically-centered empty-state card rendered when the transcript has no messages yet
+/// (at startup and after `/clear`). Displays only non-redundant session facts (endpoint, context
+/// window, loaded skills) and disappears automatically as soon as the user submits a prompt.
+fn draw_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width < 12 || area.height < 2 {
+        return;
+    }
+
+    let bg = theme::BG_SURFACE;
+    let label_style = Style::default().fg(theme::FG_DIM).bg(bg);
+    let value_style = Style::default().fg(theme::FG_PRIMARY).bg(bg);
+    let muted_style = Style::default().fg(theme::FG_MUTED).bg(bg);
+
+    // Build non-redundant key-value metadata rows (model, sandbox mode, workspace, and /help
+    // already live permanently in the composer caption and bottom status bar).
+    let endpoint = state.base_url.trim_end_matches('/').to_string();
+    let mut meta_rows: Vec<(&'static str, Vec<Span<'static>>)> = vec![(
+        "endpoint  ",
+        vec![Span::styled(endpoint, value_style)],
+    )];
+    if let Some(max_ctx) = state.max_context_tokens.filter(|&m| m > 0) {
+        meta_rows.push((
+            "context   ",
+            vec![Span::styled(
+                format!("{} tokens", format_compact_tokens(max_ctx)),
+                muted_style,
+            )],
+        ));
+    }
+    if !state.skills.is_empty() {
+        let n = state.skills.len();
+        meta_rows.push((
+            "skills    ",
+            vec![
+                Span::styled(
+                    format!("{n} loaded"),
+                    Style::default().fg(theme::ACCENT_CODE).bg(bg),
+                ),
+                Span::styled(" · /skills", label_style),
+            ],
+        ));
+    }
+
+    // Measure intrinsic card width (clamped to a calm editorial max and available viewport width).
+    let left_gutter = 3usize; // "┃  "
+    let right_pad = 3usize;
+    let max_content_w = meta_rows
+        .iter()
+        .map(|(label, val_spans)| {
+            UnicodeWidthStr::width(*label)
+                + val_spans
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                    .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(10)
+        .max(UnicodeWidthStr::width("agent"));
+
+    let max_card_w = area.width.min(72);
+    let min_card_w = area.width.min(36);
+    let card_w = ((max_content_w + left_gutter + right_pad) as u16).clamp(min_card_w, max_card_w);
+    let inner_w = (card_w as usize).saturating_sub(left_gutter + right_pad);
+
+    // Compact fallback when terminal height is very cramped (e.g. MIN_TERMINAL_HEIGHT = 10 -> 3 rows).
+    let full_card_h = (1 + 1 + 1 + meta_rows.len() + 1) as u16; // pad-top + title + gap + rows + pad-bot
+    let use_compact = area.height < full_card_h;
+    let card_h = if use_compact {
+        (1 + meta_rows.len()).min(area.height as usize) as u16
+    } else {
+        full_card_h
+    };
+
+    // Horizontally centered; vertically placed at ~40% optical center so it floats calmly above
+    // the composer rather than sitting heavy near the bottom chrome.
+    let card_x = area.x + area.width.saturating_sub(card_w) / 2;
+    let free_y = area.height.saturating_sub(card_h);
+    let card_y = area.y + (free_y * 2) / 5;
+    let card = Rect {
+        x: card_x,
+        y: card_y,
+        width: card_w,
+        height: card_h,
+    };
+
+    frame.render_widget(Block::default().style(Style::default().bg(bg)), card);
+    let buf = frame.buffer_mut();
+    for y in card.y..card.y + card.height {
+        buf[(card.x, y)]
+            .set_symbol("┃")
+            .set_style(Style::default().fg(theme::ACCENT_BLUE).bg(bg));
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(card_h as usize);
+    let title_line = Line::from(vec![Span::styled(
+        "agent",
+        Style::default()
+            .fg(theme::ACCENT_BLUE)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    lines.push(title_line);
+    if !use_compact {
+        lines.push(Line::default());
+    }
+
+    for (label, val_spans) in meta_rows {
+        let label_w = UnicodeWidthStr::width(label);
+        let max_val_w = inner_w.saturating_sub(label_w);
+        let val_w: usize = val_spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum();
+        let mut row = vec![Span::styled(label, label_style)];
+        if val_w <= max_val_w {
+            row.extend(val_spans);
+        } else {
+            let joined: String = val_spans.iter().map(|s| s.content.as_ref()).collect();
+            row.push(Span::styled(
+                truncate_display(&joined, max_val_w),
+                value_style,
+            ));
+        }
+        lines.push(Line::from(row));
+    }
+
+    let body_y = if use_compact {
+        card.y
+    } else {
+        card.y + CARD_PAD_Y
+    };
+    let body_h = if use_compact {
+        card.height
+    } else {
+        card.height.saturating_sub(CARD_PAD_Y * 2)
+    };
+    let body_area = Rect {
+        x: card.x + left_gutter as u16,
+        y: body_y,
+        width: inner_w as u16,
+        height: body_h,
+    };
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(bg)),
+        body_area,
+    );
 }
 
 /// Borderless elevated charcoal composer wrapping only the input with symmetric vertical/horizontal
