@@ -11,7 +11,7 @@ use agent::question::{QuestionAnswer, QuestionItem, QuestionOption, QuestionResp
 use agent::sandbox::ToolRunStatus;
 use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
-use agent::tui::app::{ActiveModal, AppAction, AppState};
+use agent::tui::app::{ActiveModal, AppAction, AppState, TerminalTitleState};
 use agent::tui::layout::{self, TEXT_RAIL_OFFSET};
 use agent::tui::render;
 
@@ -1109,4 +1109,168 @@ fn webfetch_shows_live_status_full_url_wrapping_parens_and_two_line_redirects() 
         })
     });
     assert!(has_dim_arrow, "expected dim redirect arrow `→` on surface row");
+}
+
+#[test]
+fn terminal_title_tracks_working_question_done_error_cancel_and_acknowledgement() {
+    let mut state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/home/user/projects/my-app/".into(),
+        false,
+    );
+
+    // 1. Initial idle title uses directory basename.
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Idle);
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    // 2. Active turn phases show working glyph.
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Working);
+    assert_eq!(state.terminal_title(), "⟳ my-app · agent");
+
+    state.apply_agent_event(AgentEvent::ContentDelta("Checking…".into()));
+    assert_eq!(state.terminal_title(), "⟳ my-app · agent");
+
+    state.apply_agent_event(AgentEvent::ToolStarted {
+        call_id: "c1".into(),
+        command: "cargo test".into(),
+    });
+    assert_eq!(state.terminal_title(), "⟳ my-app · agent");
+
+    // 3. Interactive question switches title to question glyph; answering returns to working.
+    state.open_question(
+        "q1".into(),
+        vec![QuestionItem {
+            header: "Mode".into(),
+            question: "Pick one".into(),
+            multiple: false,
+            options: vec![QuestionOption {
+                label: "Fast".into(),
+                description: "Quick path".into(),
+            }],
+        }],
+    );
+    assert_eq!(
+        state.terminal_title_state(),
+        TerminalTitleState::AwaitingQuestion
+    );
+    assert_eq!(state.terminal_title(), "? my-app · agent");
+
+    // Focusing the terminal while awaiting a question must NOT clear the question indicator.
+    state.handle_focus_gained();
+    assert_eq!(state.terminal_title(), "? my-app · agent");
+
+    let action = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(action, AppAction::SubmitQuestion(_)));
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Working);
+    assert_eq!(state.terminal_title(), "⟳ my-app · agent");
+
+    // 4. Normal completion switches to done glyph.
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Done);
+    assert_eq!(state.terminal_title(), "✓ my-app · agent");
+
+    // Mouse movement alone must not silently clear the done marker.
+    state.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.terminal_title(), "✓ my-app · agent");
+
+    // FocusGained clears done marker back to idle.
+    state.handle_focus_gained();
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Idle);
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    // 5. Keypress also clears done marker (fallback for terminals without focus reporting).
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title(), "✓ my-app · agent");
+    state.handle_key_event(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    // 6. Paste and mouse scroll also clear done marker.
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title(), "✓ my-app · agent");
+    state.handle_paste("hi");
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title(), "✓ my-app · agent");
+    state.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    // 7. User-cancelled turn returns straight to idle (does not show done).
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::TurnCancelled);
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Idle);
+    assert_eq!(state.terminal_title(), "agent · my-app");
+
+    // 8. Error turn shows error glyph and clears on focus/key.
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::TurnError("boom".into()));
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.terminal_title_state(), TerminalTitleState::Error);
+    assert_eq!(state.terminal_title(), "✗ my-app · agent");
+    state.handle_focus_gained();
+    assert_eq!(state.terminal_title(), "agent · my-app");
+}
+
+#[test]
+fn terminal_title_handles_root_empty_control_chars_and_long_dir_names() {
+    let root_state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/".into(),
+        false,
+    );
+    assert_eq!(root_state.terminal_title(), "agent · /");
+
+    let mut empty_state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "   ".into(),
+        false,
+    );
+    assert_eq!(empty_state.terminal_title(), "agent");
+    empty_state.apply_agent_event(AgentEvent::TurnStarted);
+    assert_eq!(empty_state.terminal_title(), "⟳ agent");
+    empty_state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(empty_state.terminal_title(), "✓ agent");
+
+    let ctrl_state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/tmp/bad\x1b\x07\nname".into(),
+        false,
+    );
+    assert_eq!(ctrl_state.terminal_title(), "agent · badname");
+
+    let long_name = "a".repeat(60);
+    let long_state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        format!("/tmp/{long_name}"),
+        false,
+    );
+    let title = long_state.terminal_title();
+    assert!(title.starts_with("agent · "));
+    assert!(title.ends_with('…'));
+    assert!(title.chars().count() < 55);
 }

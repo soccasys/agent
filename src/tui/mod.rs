@@ -5,13 +5,14 @@ pub mod render;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -31,6 +32,35 @@ use crate::sandbox::ToolExecutor;
 use crate::skills::SkillRegistry;
 use crate::tui::app::{AppAction, AppState};
 use crate::webfetch::WebFetcher;
+
+/// XTWINOPS sequences to save and restore the terminal window/icon title stack.
+const PUSH_TERMINAL_TITLE: &[u8] = b"\x1b[22;0t";
+const POP_TERMINAL_TITLE: &[u8] = b"\x1b[23;0t";
+
+static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Encode a window/tab title as an OSC 0 escape sequence, stripping any control characters
+/// to prevent terminal escape-sequence injection.
+pub fn encode_osc0_title(title: &str) -> String {
+    let sanitized: String = title.chars().filter(|c| !c.is_control()).collect();
+    format!("\x1b]0;{sanitized}\x07")
+}
+
+/// Write a terminal window/tab title update via OSC 0.
+pub fn write_terminal_title(title: &str) -> io::Result<()> {
+    let seq = encode_osc0_title(title);
+    let mut stdout = io::stdout();
+    stdout.write_all(seq.as_bytes())?;
+    stdout.flush()
+}
+
+fn sync_terminal_title(state: &AppState, last_title: &mut Option<String>) {
+    let title = state.terminal_title();
+    if last_title.as_deref() != Some(title.as_str()) {
+        let _ = write_terminal_title(&title);
+        *last_title = Some(title);
+    }
+}
 
 /// Encode text as a standard OSC 52 terminal clipboard escape sequence.
 pub fn encode_osc52(text: &str) -> String {
@@ -86,12 +116,18 @@ fn copy_via_desktop_clipboard_cmd(text: &str) {
 /// Restore terminal modes unconditionally. Safe to invoke multiple times (including from panic hook).
 pub fn restore_terminal() {
     let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
     let _ = execute!(
-        io::stdout(),
+        stdout,
         LeaveAlternateScreen,
         DisableBracketedPaste,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableFocusChange
     );
+    if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = stdout.write_all(POP_TERMINAL_TITLE);
+        let _ = stdout.flush();
+    }
 }
 
 struct TerminalGuard {
@@ -106,8 +142,12 @@ impl TerminalGuard {
             stdout,
             EnterAlternateScreen,
             EnableBracketedPaste,
-            EnableMouseCapture
+            EnableMouseCapture,
+            EnableFocusChange
         )?;
+        let _ = stdout.write_all(PUSH_TERMINAL_TITLE);
+        let _ = stdout.flush();
+        TITLE_PUSHED.store(true, Ordering::SeqCst);
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
@@ -241,9 +281,12 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
     let mut render_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 FPS coalescing
     render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Initial draw
+    let mut last_terminal_title: Option<String> = None;
+
+    // Initial draw & terminal title
     guard.terminal.draw(|f| render::draw(f, &mut state))?;
     state.dirty = false;
+    sync_terminal_title(&state, &mut last_terminal_title);
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -347,6 +390,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
                         guard.terminal.draw(|f| render::draw(f, &mut state))?;
                         state.dirty = false;
                     }
+                    Some(Ok(Event::FocusGained)) => {
+                        state.handle_focus_gained();
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
@@ -359,6 +405,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
                 }
             }
         }
+        sync_terminal_title(&state, &mut last_terminal_title);
     }
 
     drop(guard);
@@ -374,5 +421,17 @@ mod tests {
     fn osc52_encodes_utf8_payload_correctly() {
         let seq = encode_osc52("hello **md**");
         assert_eq!(seq, "\x1b]52;c;aGVsbG8gKiptZCoq\x07");
+    }
+
+    #[test]
+    fn osc0_title_encodes_utf8_and_strips_control_chars() {
+        assert_eq!(
+            encode_osc0_title("⟳ my-repo · agent"),
+            "\x1b]0;⟳ my-repo · agent\x07"
+        );
+        assert_eq!(
+            encode_osc0_title("safe\x07\x1b]52;c;bad\n\rtitle"),
+            "\x1b]0;safe]52;c;badtitle\x07"
+        );
     }
 }

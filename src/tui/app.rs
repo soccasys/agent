@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,29 @@ pub enum AgentUiStatus {
     Exploring(String),
     Compacting,
     AwaitingQuestion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalTitleState {
+    Idle,
+    Working,
+    AwaitingQuestion,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleTitleMarker {
+    None,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTurnOutcome {
+    Completed,
+    Cancelled,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1335,6 +1359,8 @@ pub struct AppState {
     pub vision_enabled: bool,
     pub workspace_display: String,
     pub status: AgentUiStatus,
+    idle_title_marker: IdleTitleMarker,
+    pending_turn_outcome: PendingTurnOutcome,
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
     pub active_question: Option<QuestionPromptState>,
@@ -1391,6 +1417,8 @@ impl AppState {
             vision_enabled: false,
             workspace_display,
             status: AgentUiStatus::Idle,
+            idle_title_marker: IdleTitleMarker::None,
+            pending_turn_outcome: PendingTurnOutcome::Completed,
             blocks: Vec::new(),
             composer: ComposerState::default(),
             active_question: None,
@@ -1421,6 +1449,74 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         self.status != AgentUiStatus::Idle
+    }
+
+    pub fn terminal_title_state(&self) -> TerminalTitleState {
+        match &self.status {
+            AgentUiStatus::Idle => match self.idle_title_marker {
+                IdleTitleMarker::None => TerminalTitleState::Idle,
+                IdleTitleMarker::Done => TerminalTitleState::Done,
+                IdleTitleMarker::Error => TerminalTitleState::Error,
+            },
+            AgentUiStatus::AwaitingQuestion => TerminalTitleState::AwaitingQuestion,
+            AgentUiStatus::Thinking
+            | AgentUiStatus::Streaming
+            | AgentUiStatus::RunningBash(_)
+            | AgentUiStatus::FetchingWeb(_)
+            | AgentUiStatus::Exploring(_)
+            | AgentUiStatus::Compacting => TerminalTitleState::Working,
+        }
+    }
+
+    pub fn terminal_title(&self) -> String {
+        let dir = workspace_title_label(&self.workspace_display);
+        match self.terminal_title_state() {
+            TerminalTitleState::Idle => {
+                if dir.is_empty() {
+                    "agent".to_string()
+                } else {
+                    format!("agent · {dir}")
+                }
+            }
+            TerminalTitleState::Working => {
+                if dir.is_empty() {
+                    "⟳ agent".to_string()
+                } else {
+                    format!("⟳ {dir} · agent")
+                }
+            }
+            TerminalTitleState::AwaitingQuestion => {
+                if dir.is_empty() {
+                    "? agent".to_string()
+                } else {
+                    format!("? {dir} · agent")
+                }
+            }
+            TerminalTitleState::Done => {
+                if dir.is_empty() {
+                    "✓ agent".to_string()
+                } else {
+                    format!("✓ {dir} · agent")
+                }
+            }
+            TerminalTitleState::Error => {
+                if dir.is_empty() {
+                    "✗ agent".to_string()
+                } else {
+                    format!("✗ {dir} · agent")
+                }
+            }
+        }
+    }
+
+    pub fn acknowledge_terminal_title(&mut self) {
+        if self.status == AgentUiStatus::Idle && self.idle_title_marker != IdleTitleMarker::None {
+            self.idle_title_marker = IdleTitleMarker::None;
+        }
+    }
+
+    pub fn handle_focus_gained(&mut self) {
+        self.acknowledge_terminal_title();
     }
 
     pub fn open_question(&mut self, call_id: String, questions: Vec<QuestionItem>) {
@@ -1542,6 +1638,8 @@ impl AppState {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> AppAction {
+        self.acknowledge_terminal_title();
+
         // Ctrl+C always cancels an active turn (including an active modal or question prompt).
         if matches!((key.code, key.modifiers), (KeyCode::Char('c'), KeyModifiers::CONTROL)) {
             self.active_modal = None;
@@ -1724,6 +1822,7 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        self.acknowledge_terminal_title();
         if self.active_modal.is_some() {
             return;
         }
@@ -1924,6 +2023,12 @@ impl AppState {
     }
 
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> AppAction {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.acknowledge_terminal_title();
+        }
         if self.active_modal.is_some() {
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_modal(-3),
@@ -2185,6 +2290,8 @@ impl AppState {
                     }
                     self.composer.clear();
                     self.status = AgentUiStatus::Compacting;
+                    self.idle_title_marker = IdleTitleMarker::None;
+                    self.pending_turn_outcome = PendingTurnOutcome::Completed;
                     self.dirty = true;
                     return AppAction::Compact;
                 }
@@ -2209,6 +2316,7 @@ impl AppState {
                     self.blocks.clear();
                     self.selection = None;
                     self.telemetry = None;
+                    self.idle_title_marker = IdleTitleMarker::None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
                     self.set_toast("Conversation cleared");
@@ -2293,6 +2401,8 @@ impl AppState {
         match event {
             AgentEvent::TurnStarted => {
                 self.status = AgentUiStatus::Thinking;
+                self.idle_title_marker = IdleTitleMarker::None;
+                self.pending_turn_outcome = PendingTurnOutcome::Completed;
             }
             AgentEvent::AssistantStepStarted => {
                 self.finalize_active_streaming_blocks();
@@ -2560,11 +2670,13 @@ impl AppState {
             }
             AgentEvent::TurnCancelled => {
                 self.active_question = None;
+                self.pending_turn_outcome = PendingTurnOutcome::Cancelled;
                 self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Warning, "Turn cancelled by user.");
             }
             AgentEvent::TurnError(err) => {
                 self.active_question = None;
+                self.pending_turn_outcome = PendingTurnOutcome::Error;
                 self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Error, err);
             }
@@ -2572,6 +2684,12 @@ impl AppState {
                 self.active_question = None;
                 self.finalize_active_streaming_blocks();
                 self.status = AgentUiStatus::Idle;
+                self.idle_title_marker = match self.pending_turn_outcome {
+                    PendingTurnOutcome::Completed => IdleTitleMarker::Done,
+                    PendingTurnOutcome::Cancelled => IdleTitleMarker::None,
+                    PendingTurnOutcome::Error => IdleTitleMarker::Error,
+                };
+                self.pending_turn_outcome = PendingTurnOutcome::Completed;
             }
         }
     }
@@ -2616,6 +2734,35 @@ impl AppState {
             }
         }
     }
+}
+
+fn workspace_title_label(workspace_display: &str) -> String {
+    let trimmed = workspace_display.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let raw = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let sanitized: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let max_cols = 40usize;
+    if UnicodeWidthStr::width(sanitized.as_str()) <= max_cols {
+        return sanitized;
+    }
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in sanitized.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + w + 1 > max_cols {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
 }
 
 fn slice_by_display_cols(line: &str, col_start: usize, col_end_inclusive: usize) -> String {
