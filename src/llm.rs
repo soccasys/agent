@@ -12,9 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("HTTP request to {url} failed: {source}")]
+    #[error(
+        "HTTP request to {url} failed{}: {}",
+        format_payload_hint(*payload_bytes),
+        format_error_chain(source)
+    )]
     Http {
         url: String,
+        payload_bytes: Option<usize>,
         #[source]
         source: reqwest::Error,
     },
@@ -28,6 +33,29 @@ pub enum LlmError {
     MultipleModels { models: String },
     #[error("stream aborted")]
     Cancelled,
+}
+
+fn format_payload_hint(payload_bytes: Option<usize>) -> String {
+    match payload_bytes {
+        Some(n) if n > 0 => format!(" (payload {})", crate::images::format_human_bytes(n)),
+        _ => String::new(),
+    }
+}
+
+/// Walk the full `std::error::Error::source()` chain so `reqwest::Error` reveals its
+/// underlying `hyper`/OS transport cause (e.g. `Broken pipe`, `Connection reset`,
+/// `connection closed before message completed`) rather than only `"error sending request"`.
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.last().is_some_and(|prev| prev.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,11 +351,18 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, LlmError> {
+        // Disable idle keep-alive connection pooling (`pool_max_idle_per_host(0)`):
+        // vLLM/uvicorn closes idle HTTP/1.1 keep-alive connections after 5s by default while
+        // reqwest pools them for 90s, causing non-retryable `Broken pipe`/`IncompleteMessage`
+        // failures when sending large multimodal POST bodies after tool execution or pauses.
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(0)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .map_err(|source| LlmError::Http {
                 url: "client_init".to_string(),
+                payload_bytes: None,
                 source,
             })?;
         Ok(Self {
@@ -629,6 +664,7 @@ impl LlmClient for OpenAiClient {
             .await
             .map_err(|source| LlmError::Http {
                 url: url.clone(),
+                payload_bytes: None,
                 source,
             })?;
 
@@ -677,17 +713,25 @@ impl LlmClient for OpenAiClient {
             max_tokens: request.max_tokens,
         };
 
+        let body = serde_json::to_vec(&wire)
+            .map_err(|e| LlmError::Decode(format!("failed to serialize chat request: {e}")))?;
+        let payload_bytes = Some(body.len());
+
         let send_fut = self
             .http
             .post(&url)
             .headers(self.auth_headers())
-            .json(&wire)
+            .body(body)
             .send();
 
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            res = send_fut => res.map_err(|source| LlmError::Http { url: url.clone(), source })?,
+            res = send_fut => res.map_err(|source| LlmError::Http {
+                url: url.clone(),
+                payload_bytes,
+                source,
+            })?,
         };
 
         let status = resp.status();
@@ -746,6 +790,7 @@ impl LlmClient for OpenAiClient {
                         let _ = tx
                             .send(Err(LlmError::Http {
                                 url: url.clone(),
+                                payload_bytes,
                                 source,
                             }))
                             .await;
@@ -1249,5 +1294,38 @@ mod tests {
         let text_only: ModelEntry =
             serde_json::from_str(r#"{"id":"m3","input_modalities":["text"]}"#).unwrap();
         assert_eq!(text_only.infer_supports_vision(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn http_error_includes_payload_size_and_root_cause_chain() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accept and immediately close without sending an HTTP response.
+            if let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+
+        let client = OpenAiClient::new(format!("http://{addr}/v1"), None).unwrap();
+        let req = ChatRequest {
+            model: "test-model".into(),
+            messages: vec![ChatMessage::user("hello")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        };
+        let err = match client.chat_stream(req, CancellationToken::new()).await {
+            Ok(_) => panic!("expected HTTP error when peer drops connection"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("(payload "), "missing payload size: {msg}");
+        assert!(
+            msg.contains("connection closed") || msg.contains("Connection reset") || msg.contains("client error"),
+            "missing underlying hyper/OS cause chain: {msg}"
+        );
     }
 }
