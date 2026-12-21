@@ -386,6 +386,26 @@ mod tests {
                 height: Some(100),
                 byte_len: 1024,
             },
+            original_metadata: None,
+            detail: None,
+        };
+
+        let make_resized_img = |src: &str| ImageAttachment {
+            source: src.into(),
+            mime_type: "image/jpeg".into(),
+            data_url: format!("data:image/jpeg;base64,resized_{src}"),
+            metadata: ImageMetadata {
+                format: ImageFormat::Jpeg,
+                width: Some(2048),
+                height: Some(1152),
+                byte_len: 250_000,
+            },
+            original_metadata: Some(ImageMetadata {
+                format: ImageFormat::Png,
+                width: Some(3840),
+                height: Some(2160),
+                byte_len: 8 * 1024 * 1024,
+            }),
             detail: None,
         };
 
@@ -394,7 +414,7 @@ mod tests {
             ChatMessage::user_with_images(&[make_img("a.png")]),
             ChatMessage::user_with_images(&[make_img("b.png")]),
             ChatMessage::user_with_images(&[make_img("c.png")]),
-            ChatMessage::user_with_images(&[make_img("a.png")]), // supersedes msgs[1]
+            ChatMessage::user_with_images(&[make_resized_img("a.png")]), // supersedes msgs[1]
         ];
 
         // Cap at 2 images: keeps c.png and latest a.png; prunes older a.png (dup) and b.png (cap).

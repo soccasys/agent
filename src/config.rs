@@ -5,7 +5,10 @@ use clap::Parser;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::images::{DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES_IN_CONTEXT};
+use crate::images::{
+    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_INPUT_BYTES,
+    DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageLimits, MIN_IMAGE_DIMENSION,
+};
 use crate::webfetch::{
     DEFAULT_WEBFETCH_MAX_BYTES, DEFAULT_WEBFETCH_TIMEOUT_SECS, WebFetchSettings,
 };
@@ -194,6 +197,8 @@ struct FileAgentConfig {
     compact_threshold_ratio: Option<f64>,
     subagent_max_turns: Option<usize>,
     max_image_bytes: Option<usize>,
+    max_image_input_bytes: Option<usize>,
+    max_image_dimension: Option<u32>,
     max_images_in_context: Option<usize>,
 }
 
@@ -255,7 +260,7 @@ pub struct AgentConfig {
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
     pub subagent_max_turns: Option<usize>,
-    pub max_image_bytes: usize,
+    pub image_limits: ImageLimits,
     pub max_images_in_context: usize,
 }
 
@@ -428,6 +433,37 @@ impl AppConfig {
             )));
         }
 
+        let max_image_input_bytes = match file.agent.max_image_input_bytes {
+            Some(v) if v < max_image_bytes => {
+                return Err(ConfigError::Validation(format!(
+                    "agent.max_image_input_bytes ({v}) must be >= agent.max_image_bytes ({max_image_bytes})"
+                )));
+            }
+            Some(v) => v,
+            None => DEFAULT_MAX_IMAGE_INPUT_BYTES.max(max_image_bytes),
+        };
+
+        let max_image_dimension = file
+            .agent
+            .max_image_dimension
+            .unwrap_or(DEFAULT_MAX_IMAGE_DIMENSION);
+        if max_image_dimension < MIN_IMAGE_DIMENSION {
+            return Err(ConfigError::Validation(format!(
+                "agent.max_image_dimension must be >= {MIN_IMAGE_DIMENSION}"
+            )));
+        }
+
+        let agent_image_limits = ImageLimits {
+            max_input_bytes: max_image_input_bytes,
+            max_output_bytes: max_image_bytes,
+            max_dimension: max_image_dimension,
+        };
+        let webfetch_image_limits = ImageLimits::for_webfetch(
+            max_image_bytes,
+            max_image_input_bytes,
+            max_image_dimension,
+        );
+
         let max_images_in_context = file
             .agent
             .max_images_in_context
@@ -598,7 +634,7 @@ impl AppConfig {
                 max_context_tokens,
                 compact_threshold_ratio,
                 subagent_max_turns,
-                max_image_bytes,
+                image_limits: agent_image_limits,
                 max_images_in_context,
             },
             sandbox: SandboxSettings {
@@ -621,7 +657,7 @@ impl AppConfig {
                 timeout: Duration::from_secs(webfetch_timeout_secs),
                 max_bytes: webfetch_max_bytes,
                 vision_enabled: vision.unwrap_or(false),
-                max_image_bytes,
+                image_limits: webfetch_image_limits,
             },
             skills: SkillsConfig {
                 user_dir: user_skills_dir,
@@ -860,6 +896,8 @@ vision = false
 
 [agent]
 max_image_bytes = 2097152
+max_image_input_bytes = 16777216
+max_image_dimension = 1536
 max_images_in_context = 6
 "#,
         )
@@ -875,9 +913,13 @@ max_images_in_context = 6
         };
         let cfg = AppConfig::load_with_env(&cli, dir.path(), |k| env_map.get(k).cloned()).unwrap();
         assert_eq!(cfg.llm.vision, Some(true));
-        assert_eq!(cfg.agent.max_image_bytes, 2 * 1024 * 1024);
+        assert_eq!(cfg.agent.image_limits.max_output_bytes, 2 * 1024 * 1024);
+        assert_eq!(cfg.agent.image_limits.max_input_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.agent.image_limits.max_dimension, 1536);
         assert_eq!(cfg.agent.max_images_in_context, 6);
-        assert_eq!(cfg.webfetch.max_image_bytes, 2 * 1024 * 1024);
+        assert_eq!(cfg.webfetch.image_limits.max_output_bytes, 2 * 1024 * 1024);
+        assert_eq!(cfg.webfetch.image_limits.max_input_bytes, 16 * 1024 * 1024);
+        assert_eq!(cfg.webfetch.image_limits.max_dimension, 1536);
 
         // CLI overrides env
         let cli_off = CliArgs {
@@ -899,5 +941,29 @@ max_images_in_context = 6
             ..Default::default()
         };
         assert!(AppConfig::load_with_env(&cli_bad, dir.path(), |_| None).is_err());
+
+        // Reject max_image_input_bytes < max_image_bytes
+        let bad_input = dir.path().join("bad_input.toml");
+        std::fs::write(
+            &bad_input,
+            "[agent]\nmax_image_bytes = 4194304\nmax_image_input_bytes = 2097152\n",
+        )
+        .unwrap();
+        let cli_bad_input = CliArgs {
+            config: Some(bad_input),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_bad_input, dir.path(), |_| None).is_err());
+
+        // Reject max_image_dimension < MIN_IMAGE_DIMENSION
+        let bad_dim = dir.path().join("bad_dim.toml");
+        std::fs::write(&bad_dim, "[agent]\nmax_image_dimension = 64\n").unwrap();
+        let cli_bad_dim = CliArgs {
+            config: Some(bad_dim),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_bad_dim, dir.path(), |_| None).is_err());
     }
 }

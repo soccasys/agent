@@ -15,7 +15,7 @@ use crate::fs_tools::{
     GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, glob_tool_definition, grep_tool_definition,
     read_file_tool_definition,
 };
-use crate::images::{ImageAttachment, ReadImageArgs, read_image_tool_definition};
+use crate::images::{ImageAttachment, ImageLimits, ReadImageArgs, read_image_tool_definition};
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, StreamDelta, ToolCall, ToolCallAssembler,
     ToolDefinition, ToolFunctionDef,
@@ -56,7 +56,7 @@ pub struct ExploreOptions {
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
     pub vision_enabled: bool,
-    pub max_image_bytes: usize,
+    pub image_limits: ImageLimits,
     pub max_images_in_context: usize,
 }
 
@@ -313,7 +313,7 @@ impl ExploreRunner {
                     SubToolOutcome::Result(msg, img) => {
                         staged_results.push(msg);
                         if let Some(att) = img {
-                            staged_images.push(att);
+                            staged_images.push(*att);
                         }
                     }
                     SubToolOutcome::Reported(findings) => {
@@ -445,10 +445,26 @@ impl ExploreRunner {
                 match serde_json::from_str::<ReadImageArgs>(&tc.function.arguments) {
                     Ok(args) => {
                         on_progress(format!("{step_tag}: read_image {}", args.path));
-                        let out = self.fs_tools.read_image(args, self.options.max_image_bytes);
+                        let fs_tools = Arc::clone(&self.fs_tools);
+                        let limits = self.options.image_limits;
+                        let out = match tokio::task::spawn_blocking(move || {
+                            fs_tools.read_image(args, limits)
+                        })
+                        .await
+                        {
+                            Ok(out) => out,
+                            Err(err) => crate::fs_tools::ImageToolOutput {
+                                llm_output: format!(
+                                    "Error reading image: background task failed ({err})"
+                                ),
+                                summary: "read_image (error)".into(),
+                                attachment: None,
+                                is_error: true,
+                            },
+                        };
                         SubToolOutcome::Result(
                             ChatMessage::tool_result(tc.id.clone(), out.llm_output),
-                            out.attachment,
+                            out.attachment.map(Box::new),
                         )
                     }
                     Err(e) => SubToolOutcome::Result(
@@ -569,7 +585,7 @@ impl ExploreRunner {
 }
 
 enum SubToolOutcome {
-    Result(ChatMessage, Option<ImageAttachment>),
+    Result(ChatMessage, Option<Box<ImageAttachment>>),
     Reported(String),
     Cancelled,
 }

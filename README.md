@@ -117,7 +117,9 @@ max_turns = 20
 # max_context_tokens = 262144  # omit to use vLLM's advertised max_model_len
 compact_threshold_ratio = 0.75
 # subagent_max_turns = 15      # optional; omit for unlimited explore turns
-max_image_bytes = 5242880      # 5 MiB cap for read_image and image webfetch
+max_image_bytes = 5242880      # 5 MiB target payload size (larger images auto-resize)
+max_image_input_bytes = 52428800  # 50 MiB raw file cap for read_image (webfetch caps at 20 MiB)
+max_image_dimension = 2048     # longest-edge pixel cap before auto-downscaling
 max_images_in_context = 4      # rolling cap of active images kept in history
 
 [sandbox]
@@ -183,7 +185,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── compaction.rs            # Read-only tool dedup, streaming/tool-loop detection, compaction helpers
 │   ├── explore.rs               # Read-only `explore` subagent runner (`report_findings` + live progress)
 │   ├── fs_tools.rs              # Workspace-jailed `read_file`, `read_image`, `edit_file` (diffs), `write_file`, `glob`, `grep`
-│   ├── images.rs                # Zero-dep PNG/JPEG/WebP/GIF magic-byte inspection, base64 encoding, `read_image` schema
+│   ├── images.rs                # PNG/JPEG/WebP/GIF magic-byte inspection, auto-resizing (`image`), base64 encoding, `read_image` schema
 │   ├── webfetch.rs              # Read-only HTTP/HTTPS fetcher (Markdown + vision-gated images) with SSRF guard, proxy, allowlist
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
 │   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting

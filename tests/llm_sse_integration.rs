@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use agent::images::encode_image_attachment;
+use agent::images::{ImageLimits, encode_image_attachment};
 use agent::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, OpenAiClient, StreamDelta, ToolCallAssembler,
     resolve_model, resolve_model_info,
@@ -248,7 +248,8 @@ async fn vision_capability_discovery_and_multimodal_wire_request() {
     png.extend_from_slice(&16u32.to_be_bytes());
     png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
 
-    let att = encode_image_attachment("icon.png", &png, 4096, Some("low".into())).unwrap();
+    let att = encode_image_attachment("icon.png", &png, ImageLimits::default(), Some("low".into()))
+        .unwrap();
     let req = ChatRequest {
         model: info.id,
         messages: vec![ChatMessage::user_with_images(&[att])],

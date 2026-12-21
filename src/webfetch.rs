@@ -10,7 +10,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::images::{
-    DEFAULT_MAX_IMAGE_BYTES, ImageAttachment, encode_image_attachment, format_human_bytes,
+    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_INPUT_BYTES,
+    ImageAttachment, ImageLimits, encode_image_attachment, format_human_bytes,
 };
 use crate::llm::{ToolDefinition, ToolFunctionDef};
 
@@ -28,7 +29,7 @@ pub struct WebFetchSettings {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub vision_enabled: bool,
-    pub max_image_bytes: usize,
+    pub image_limits: ImageLimits,
 }
 
 impl Default for WebFetchSettings {
@@ -41,7 +42,11 @@ impl Default for WebFetchSettings {
             timeout: Duration::from_secs(DEFAULT_WEBFETCH_TIMEOUT_SECS),
             max_bytes: DEFAULT_WEBFETCH_MAX_BYTES,
             vision_enabled: false,
-            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            image_limits: ImageLimits::for_webfetch(
+                DEFAULT_MAX_IMAGE_BYTES,
+                DEFAULT_MAX_IMAGE_INPUT_BYTES,
+                DEFAULT_MAX_IMAGE_DIMENSION,
+            ),
         }
     }
 }
@@ -255,13 +260,13 @@ impl WebFetcher for HostWebFetcher {
                 );
             }
             if let Some(cl) = resp.content_length()
-                && cl > self.settings.max_image_bytes as u64
+                && cl > self.settings.image_limits.max_input_bytes as u64
             {
                 return WebFetchOutput::error(
                     format!(
-                        "Error: image from '{current_url}' is {} which exceeds max_image_bytes ({}).",
+                        "Error: image from '{current_url}' is {} which exceeds the maximum allowed input size ({}).",
                         format_human_bytes(cl as usize),
-                        format_human_bytes(self.settings.max_image_bytes)
+                        format_human_bytes(self.settings.image_limits.max_input_bytes)
                     ),
                     format!("webfetch {host} (image too large)"),
                 );
@@ -269,7 +274,7 @@ impl WebFetcher for HostWebFetcher {
         }
 
         let byte_limit = if status.is_success() && is_raster_image {
-            self.settings.max_image_bytes
+            self.settings.image_limits.max_input_bytes
         } else {
             self.settings.max_bytes
         };
@@ -296,8 +301,8 @@ impl WebFetcher for HostWebFetcher {
                         if status.is_success() && is_raster_image {
                             return WebFetchOutput::error(
                                 format!(
-                                    "Error: image from '{current_url}' exceeds max_image_bytes ({}).",
-                                    format_human_bytes(self.settings.max_image_bytes)
+                                    "Error: image from '{current_url}' exceeds the maximum allowed input size ({}).",
+                                    format_human_bytes(self.settings.image_limits.max_input_bytes)
                                 ),
                                 format!("webfetch {host} (image too large)"),
                             );
@@ -328,14 +333,18 @@ impl WebFetcher for HostWebFetcher {
         }
 
         if is_raster_image {
-            return match encode_image_attachment(
-                current_url.to_string(),
-                &body_bytes,
-                self.settings.max_image_bytes,
-                None,
-            ) {
+            let url_owned = current_url.to_string();
+            let image_limits = self.settings.image_limits;
+            let encoded = tokio::task::spawn_blocking(move || {
+                encode_image_attachment(url_owned, &body_bytes, image_limits, None)
+            })
+            .await
+            .map_err(|err| format!("background image task failed: {err}"))
+            .and_then(|res| res);
+
+            return match encoded {
                 Ok(attachment) => {
-                    let info = attachment.metadata.format_summary();
+                    let info = attachment.describe();
                     WebFetchOutput {
                         llm_output: format!(
                             "URL: {current_url}\nStatus: {}\nImage: {info}\nThe fetched image is attached in the following user message.",
@@ -527,12 +536,14 @@ mod tests {
         png.extend_from_slice(&200u32.to_be_bytes());
         png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
 
+        let big_png = crate::images::tests::real_png_bytes(1024, 512, false);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let png_clone = png.clone();
+        let big_png_clone = big_png.clone();
 
         tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -541,6 +552,8 @@ mod tests {
                 let req = String::from_utf8_lossy(&req_buf[..n]);
                 let (ct, body): (&str, Vec<u8>) = if req.contains("GET /fake.png") {
                     ("image/png", b"not real png bytes".to_vec())
+                } else if req.contains("GET /big.png") {
+                    ("image/png", big_png_clone.clone())
                 } else {
                     ("image/png", png_clone.clone())
                 };
@@ -577,7 +590,11 @@ mod tests {
         let fetcher_on = HostWebFetcher::new(WebFetchSettings {
             allow_private_ips: true,
             vision_enabled: true,
-            max_image_bytes: 4096,
+            image_limits: ImageLimits {
+                max_input_bytes: 4096,
+                max_output_bytes: 4096,
+                max_dimension: 2048,
+            },
             ..Default::default()
         })
         .unwrap();
@@ -608,11 +625,15 @@ mod tests {
         assert!(res_fake.is_error);
         assert!(res_fake.attachment.is_none());
 
-        // 4. Exceeding max_image_bytes is rejected
+        // 4. Exceeding max_input_bytes is rejected
         let fetcher_small = HostWebFetcher::new(WebFetchSettings {
             allow_private_ips: true,
             vision_enabled: true,
-            max_image_bytes: 10,
+            image_limits: ImageLimits {
+                max_input_bytes: 10,
+                max_output_bytes: 10,
+                max_dimension: 2048,
+            },
             ..Default::default()
         })
         .unwrap();
@@ -627,6 +648,35 @@ mod tests {
             .await;
         assert!(res_big.is_error);
         assert!(res_big.attachment.is_none());
-        assert!(res_big.llm_output.contains("exceeds max_image_bytes"));
+        assert!(res_big.llm_output.contains("exceeds the maximum allowed input size"));
+
+        // 5. Remote image within max_input_bytes but over max_dimension is auto-resized
+        let fetcher_resize = HostWebFetcher::new(WebFetchSettings {
+            allow_private_ips: true,
+            vision_enabled: true,
+            image_limits: ImageLimits {
+                max_input_bytes: 5 * 1024 * 1024,
+                max_output_bytes: 5 * 1024 * 1024,
+                max_dimension: 512,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let res_resized = fetcher_resize
+            .fetch(
+                WebFetchArgs {
+                    url: format!("http://{addr}/big.png"),
+                    format: "markdown".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!res_resized.is_error, "{}", res_resized.llm_output);
+        let resized_att = res_resized.attachment.expect("resized image attachment");
+        assert_eq!(
+            (resized_att.metadata.width, resized_att.metadata.height),
+            (Some(512), Some(256))
+        );
+        assert!(res_resized.summary.contains("resized to"));
     }
 }

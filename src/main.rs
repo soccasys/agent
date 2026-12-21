@@ -65,7 +65,11 @@ fn main() -> anyhow::Result<()> {
             .or(model_info.supports_vision)
             .unwrap_or(false);
         cfg.webfetch.vision_enabled = vision_enabled;
-        cfg.webfetch.max_image_bytes = cfg.agent.max_image_bytes;
+        cfg.webfetch.image_limits = agent::images::ImageLimits::for_webfetch(
+            cfg.agent.image_limits.max_output_bytes,
+            cfg.agent.image_limits.max_input_bytes,
+            cfg.agent.image_limits.max_dimension,
+        );
 
         let webfetch: Option<Arc<dyn WebFetcher>> = if cfg.webfetch.enabled {
             let fetcher = HostWebFetcher::new(cfg.webfetch.clone())
@@ -89,7 +93,7 @@ fn main() -> anyhow::Result<()> {
             compact_threshold_ratio: cfg.agent.compact_threshold_ratio,
             subagent_max_turns: cfg.agent.subagent_max_turns,
             vision_enabled,
-            max_image_bytes: cfg.agent.max_image_bytes,
+            image_limits: cfg.agent.image_limits,
             max_images_in_context: cfg.agent.max_images_in_context,
         };
 

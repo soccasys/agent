@@ -10,7 +10,7 @@ use serde_json::json;
 use similar::{ChangeTag, TextDiff};
 
 use crate::images::{
-    ImageAttachment, ReadImageArgs, encode_image_attachment, format_human_bytes,
+    ImageAttachment, ImageLimits, ReadImageArgs, encode_image_attachment, format_human_bytes,
     inspect_image_bytes,
 };
 use crate::llm::{ToolDefinition, ToolFunctionDef};
@@ -233,7 +233,7 @@ impl WorkspaceFsTools {
         }
     }
 
-    pub fn read_image(&self, args: ReadImageArgs, max_bytes: usize) -> ImageToolOutput {
+    pub fn read_image(&self, args: ReadImageArgs, limits: ImageLimits) -> ImageToolOutput {
         let resolved = match self.resolve_readable_path(&args.path) {
             Ok(p) => p,
             Err(err) => {
@@ -255,7 +255,7 @@ impl WorkspaceFsTools {
             };
         }
 
-        // Enforce file byte cap before reading into host memory (NFR-3).
+        // Enforce raw input file byte cap before reading into host memory (NFR-3).
         let meta = match fs::metadata(&resolved) {
             Ok(m) => m,
             Err(err) => {
@@ -267,13 +267,13 @@ impl WorkspaceFsTools {
                 };
             }
         };
-        if meta.len() > max_bytes as u64 {
+        if meta.len() > limits.max_input_bytes as u64 {
             return ImageToolOutput {
                 llm_output: format!(
-                    "Error: image '{}' is {} which exceeds the maximum allowed size of {}.",
+                    "Error: image '{}' is {} which exceeds the maximum allowed input size of {}.",
                     args.path,
                     format_human_bytes(meta.len() as usize),
-                    format_human_bytes(max_bytes)
+                    format_human_bytes(limits.max_input_bytes)
                 ),
                 summary: format!("read_image {} (too large)", args.path),
                 attachment: None,
@@ -293,9 +293,9 @@ impl WorkspaceFsTools {
             }
         };
 
-        match encode_image_attachment(args.path.clone(), &bytes, max_bytes, args.detail) {
+        match encode_image_attachment(args.path.clone(), &bytes, limits, args.detail) {
             Ok(attachment) => {
-                let info = attachment.metadata.format_summary();
+                let info = attachment.describe();
                 ImageToolOutput {
                     llm_output: format!(
                         "Loaded image '{}' ({info}). The image is attached in the following user message.",
@@ -1148,13 +1148,19 @@ mod tests {
 
         let tools = WorkspaceFsTools::new(ws.path().to_path_buf(), skills);
 
+        let default_limits = ImageLimits {
+            max_input_bytes: 4096,
+            max_output_bytes: 4096,
+            max_dimension: 2048,
+        };
+
         // Valid relative read
         let ok = tools.read_image(
             ReadImageArgs {
                 path: "assets/ui.png".into(),
                 detail: Some("high".into()),
             },
-            4096,
+            default_limits,
         );
         assert!(!ok.is_error, "{}", ok.llm_output);
         let att = ok.attachment.expect("attachment present");
@@ -1168,22 +1174,48 @@ mod tests {
                 path: "/skills/design/mock.png".into(),
                 detail: None,
             },
-            4096,
+            default_limits,
         );
         assert!(!skill_img.is_error, "{}", skill_img.llm_output);
         assert!(skill_img.attachment.is_some());
 
-        // Rejects oversized image before reading
+        // Rejects oversized raw file before reading
         let too_big = tools.read_image(
             ReadImageArgs {
                 path: "assets/ui.png".into(),
                 detail: None,
             },
-            10,
+            ImageLimits {
+                max_input_bytes: 10,
+                max_output_bytes: 10,
+                max_dimension: 2048,
+            },
         );
         assert!(too_big.is_error);
         assert!(too_big.attachment.is_none());
-        assert!(too_big.llm_output.contains("exceeds the maximum allowed size"));
+        assert!(too_big.llm_output.contains("exceeds the maximum allowed input size"));
+
+        // Auto-resizes oversized real PNG exceeding max_output_bytes and max_dimension
+        let big_png = crate::images::tests::real_png_bytes(1200, 900, true);
+        fs::write(ws.path().join("assets/huge.png"), &big_png).unwrap();
+        let resized = tools.read_image(
+            ReadImageArgs {
+                path: "assets/huge.png".into(),
+                detail: None,
+            },
+            ImageLimits {
+                max_input_bytes: 10 * 1024 * 1024,
+                max_output_bytes: 60_000,
+                max_dimension: 640,
+            },
+        );
+        assert!(!resized.is_error, "{}", resized.llm_output);
+        let resized_att = resized.attachment.expect("resized attachment");
+        assert!(resized_att.metadata.byte_len <= 60_000);
+        assert!(resized_att.metadata.width.unwrap() <= 640);
+        assert!(resized_att.metadata.height.unwrap() <= 640);
+        assert!(resized.summary.contains("resized to"));
+        assert!(resized.llm_output.contains("1200x900"));
 
         // Rejects fake extension with non-image bytes
         let fake = tools.read_image(
@@ -1191,7 +1223,7 @@ mod tests {
                 path: "assets/fake.png".into(),
                 detail: None,
             },
-            4096,
+            default_limits,
         );
         assert!(fake.is_error);
         assert!(fake.attachment.is_none());
@@ -1202,7 +1234,7 @@ mod tests {
                 path: "assets/escape.png".into(),
                 detail: None,
             },
-            4096,
+            default_limits,
         );
         assert!(esc_sym.is_error);
         let esc_dot = tools.read_image(
@@ -1210,7 +1242,7 @@ mod tests {
                 path: "../secret.png".into(),
                 detail: None,
             },
-            4096,
+            default_limits,
         );
         assert!(esc_dot.is_error);
 

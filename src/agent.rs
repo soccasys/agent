@@ -18,7 +18,7 @@ use crate::fs_tools::{
     read_file_tool_definition, write_file_tool_definition,
 };
 use crate::images::{
-    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageAttachment, ReadImageArgs,
+    DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageAttachment, ImageLimits, ReadImageArgs,
     read_image_tool_definition,
 };
 use crate::llm::{
@@ -121,7 +121,7 @@ pub struct AgentOptions {
     pub compact_threshold_ratio: f64,
     pub subagent_max_turns: Option<usize>,
     pub vision_enabled: bool,
-    pub max_image_bytes: usize,
+    pub image_limits: ImageLimits,
     pub max_images_in_context: usize,
 }
 
@@ -145,7 +145,7 @@ impl AgentOptions {
             compact_threshold_ratio: DEFAULT_COMPACT_THRESHOLD_RATIO,
             subagent_max_turns: None,
             vision_enabled: false,
-            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            image_limits: ImageLimits::default(),
             max_images_in_context: DEFAULT_MAX_IMAGES_IN_CONTEXT,
         }
     }
@@ -752,7 +752,18 @@ impl Agent {
                 ));
             }
         };
-        let out = fs_tools.read_image(args, self.options.max_image_bytes);
+        let fs_tools = Arc::clone(fs_tools);
+        let limits = self.options.image_limits;
+        let out = match tokio::task::spawn_blocking(move || fs_tools.read_image(args, limits)).await
+        {
+            Ok(out) => out,
+            Err(err) => crate::fs_tools::ImageToolOutput {
+                llm_output: format!("Error reading image: background task failed ({err})"),
+                summary: "read_image (error)".into(),
+                attachment: None,
+                is_error: true,
+            },
+        };
         let _ = events
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
@@ -987,7 +998,7 @@ impl Agent {
                 max_context_tokens: self.options.max_context_tokens,
                 compact_threshold_ratio: self.options.compact_threshold_ratio,
                 vision_enabled: self.options.vision_enabled,
-                max_image_bytes: self.options.max_image_bytes,
+                image_limits: self.options.image_limits,
                 max_images_in_context: self.options.max_images_in_context,
             },
         );
@@ -1801,7 +1812,7 @@ mod tests {
         let remote_att = crate::images::encode_image_attachment(
             "https://example.com/c.png",
             &png,
-            4096,
+            ImageLimits::default(),
             None,
         )
         .unwrap();

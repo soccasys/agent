@@ -50,7 +50,7 @@ flowchart TD
 | `src/agent.rs` | Conversation history, turn state machine, unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, and atomic cancellation-safe history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
 | `src/compaction.rs` | Pure read-only tool output deduplication, rolling image retention pruning (`prune_images_in_history`), compaction image stripping (`strip_images_for_compaction`), streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
 | `src/fs_tools.rs` | Workspace-jailed `read_file` & `read_image` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no syscalls. |
-| `src/images.rs` | Zero-dependency magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No I/O, no TUI, no HTTP, no syscalls. |
+| `src/images.rs` | Magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), decompression-bomb pixel guard, pure-Rust auto-resizing & re-encoding (`image`) with zero-decode fast path, bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No filesystem/network I/O, no TUI, no syscalls. |
 | `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, optional external proxy, and vision-gated raster image fetching. | No TUI, no sandbox syscalls. |
 | `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, rolling image pruning, and loop guards. | No TUI, no direct syscalls. |
 | `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting. | No TUI, no HTTP, no sandbox. |
@@ -69,6 +69,7 @@ flowchart TD
   - Serialization & config: `serde`, `serde_json`, `toml`.
   - CLI parsing: `clap` (derive API).
   - Workspace search & diffs: `ignore`, `globset`, `regex`, `similar`.
+  - Image processing & encoding: `image` (pure-Rust `png`, `jpeg`, `webp`, `gif` features, no C deps), `base64`.
   - Terminal UI, Markdown & clipboard: `ratatui`, `crossterm`, `pulldown-cmark`, `syntect` (`default-fancy`, pure-Rust regex), `unicode-width`, `base64`.
   - Linux kernel APIs & temp mountpoints: `nix`, `libc`, `tempfile`.
   - Error handling: `thiserror` for typed module errors; `anyhow` strictly at the top-level binary boundary.
@@ -200,7 +201,7 @@ flowchart TD
   - For existing targets: `fs::canonicalize` must start with canonicalized `workspace` (defeating symlink escapes).
   - For new files (`allow_missing = true`): walks upward to the deepest existing ancestor, canonicalizes it, and verifies containment inside `workspace` before re-appending new path segments.
   - `read_file` additionally maps `/skills/<id>/<rel>` strictly read-only inside that skill's canonical `host_dir`.
-- **Operations:** `read_file` rejects NUL-containing binary files (pointing to `read_image` when image magic bytes are detected) and returns 1-based numbered slices; `read_image` (registered only when vision is enabled) checks `fs::metadata().len() <= max_image_bytes` before reading, validates PNG/JPEG/WebP/GIF magic bytes and container header dimensions via `src/images.rs` (zero external image-decoding crates), and emits a base64 `ImageAttachment`; `edit_file` requires exact unique matches (unless `replace_all: true`) and computes unified diffs via `similar::TextDiff`; `glob` and `grep` walk via `ignore::WalkBuilder` (respecting `.gitignore`, skipping `.git` and binary/oversized files).
+- **Operations:** `read_file` rejects NUL-containing binary files (pointing to `read_image` when image magic bytes are detected) and returns 1-based numbered slices; `read_image` (registered only when vision is enabled, offloaded via `spawn_blocking`) checks `fs::metadata().len() <= max_image_input_bytes` (default 50 MiB) before reading, validates PNG/JPEG/WebP/GIF magic bytes and container header dimensions via `src/images.rs` (enforcing a 100 MP decompression-bomb guard), passes compliant images straight through on a zero-decode fast path, automatically downscales/re-encodes images exceeding `max_image_bytes` (default 5 MiB) or `max_image_dimension` (default 2048 px) using the pure-Rust `image` crate (reporting both original and resized dimensions), and emits a base64 `ImageAttachment`; `edit_file` requires exact unique matches (unless `replace_all: true`) and computes unified diffs via `similar::TextDiff`; `glob` and `grep` walk via `ignore::WalkBuilder` (respecting `.gitignore`, skipping `.git` and binary/oversized files).
 
 ### 6.2 Safe `webfetch` (`src/webfetch.rs`)
 
@@ -209,7 +210,7 @@ flowchart TD
   2. If `webfetch.allowed_domains` is non-empty, host must match an exact entry (`docs.rs`) or wildcard/subdomain entry (`*.rust-lang.org`, `.rust-lang.org`).
   3. Unless `allow_private_ips = true`, IP literals (always) and DNS-resolved `SocketAddr`s (when no external proxy is set) are rejected if loopback, RFC1918 private, link-local, CGNAT (`100.64.0.0/10`), multicast, unspecified, or IPv6 ULA (`fc00::/7`).
 - Optional `webfetch.proxy` routes via `reqwest::Proxy::all(...)`. Text/HTML response bodies stream into a buffer strictly bounded by `max_bytes` (default 256 KiB); HTML responses convert via `html2text::from_read` into clean Markdown capped at 32,000 chars.
-- Raster `image/*` responses (excluding `image/svg+xml`, which flows as UTF-8 text) are rejected immediately when vision is disabled; when vision is enabled, they stream up to `agent.max_image_bytes` (default 5 MiB, aborting on overflow), validate magic bytes via `src/images.rs`, and return an `ImageAttachment`.
+- Raster `image/*` responses (excluding `image/svg+xml`, which flows as UTF-8 text) are rejected immediately when vision is disabled; when vision is enabled, they stream up to the remote input cap (default 20 MiB, aborting on overflow), validate magic bytes and automatically downscale/re-encode oversized images to fit `agent.max_image_bytes` / `agent.max_image_dimension` via `src/images.rs` inside `spawn_blocking`, and return an `ImageAttachment`.
 
 ### 6.3 Read-Only `explore` Subagent (`src/explore.rs`)
 
@@ -281,7 +282,9 @@ max_turns = 20                          # Max consecutive tool-call loops per pr
 # max_context_tokens = 262144           # Optional override; defaults to vLLM max_model_len
 compact_threshold_ratio = 0.75          # Auto-compact trigger ratio [0.2, 0.95]
 # subagent_max_turns = 15               # Optional cap for explore subagent (unlimited when omitted)
-max_image_bytes = 5242880               # 5 MiB byte cap for read_image and image webfetch
+max_image_bytes = 5242880               # 5 MiB target encoded payload cap (larger images auto-resize)
+max_image_input_bytes = 52428800        # 50 MiB raw file cap for read_image (webfetch caps at 20 MiB)
+max_image_dimension = 2048              # Longest-edge pixel cap before automatic downscaling
 max_images_in_context = 4               # Rolling cap of active images retained in conversation history
 
 [sandbox]
