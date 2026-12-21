@@ -4,13 +4,14 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
 
 use agent::agent::AgentEvent;
 use agent::question::{QuestionAnswer, QuestionItem, QuestionOption, QuestionResponse};
 use agent::sandbox::ToolRunStatus;
 use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
-use agent::tui::app::{AppAction, AppState};
+use agent::tui::app::{ActiveModal, AppAction, AppState};
 use agent::tui::layout::{self, TEXT_RAIL_OFFSET};
 use agent::tui::render;
 
@@ -380,14 +381,24 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
 
 #[test]
 fn slash_skills_list_and_direct_skill_invocation() {
-    let reg = Arc::new(SkillRegistry::from_skills(vec![Skill {
-        id: "grill-me".into(),
-        name: "Grill Me".into(),
-        description: "Pressure-test designs".into(),
-        body: "Challenge assumptions sharply.".into(),
-        host_dir: std::path::PathBuf::from("/tmp/grill-me"),
-        files: vec![],
-    }]));
+    let reg = Arc::new(SkillRegistry::from_skills(vec![
+        Skill {
+            id: "debug".into(),
+            name: "Debug".into(),
+            description: "Isolate root causes".into(),
+            body: "Debug systematically.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/debug"),
+            files: vec![],
+        },
+        Skill {
+            id: "grill-me".into(),
+            name: "Grill Me".into(),
+            description: "Pressure-test designs".into(),
+            body: "Challenge assumptions sharply.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/grill-me"),
+            files: vec![],
+        },
+    ]));
 
     let mut state = AppState::with_skills(
         "m".into(),
@@ -398,22 +409,46 @@ fn slash_skills_list_and_direct_skill_invocation() {
         reg,
     );
 
-    // /skills lists discovered skills
+    // /skills opens the floating skill picker modal without polluting the transcript.
     state.handle_paste("/skills");
     assert_eq!(
         state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::None
+    );
+    assert!(matches!(state.active_modal, Some(ActiveModal::Skills { .. })));
+    assert!(
+        state.blocks.is_empty(),
+        "/skills modal must not append notices into the transcript"
     );
 
     let backend = TestBackend::new(90, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
     let list_screen = buffer_text(&terminal);
+    assert!(list_screen.contains("Skills (2)"));
+    assert!(list_screen.contains("/debug"));
     assert!(list_screen.contains("/grill-me"));
     assert!(list_screen.contains("Grill Me"));
+    assert!(list_screen.contains("Enter insert"));
 
-    // /grill-me <prompt> injects <skill_content> and submits directly
-    state.handle_paste("/grill-me review my auth design");
+    // Paste & stray typing are trapped while the modal is open.
+    state.handle_paste("ignored");
+    assert!(state.composer.is_empty());
+
+    // Move selection down to /grill-me and press Enter to pre-fill the composer and close modal.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+    assert_eq!(state.composer.text(), "/grill-me ");
+
+    // Append prompt text and submit -> injects <skill_content> directly.
+    state.handle_paste("review my auth design");
     match state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)) {
         AppAction::SubmitPrompt(prompt) => {
             assert!(prompt.contains("<skill_content name=\"Grill Me\">"));
@@ -725,4 +760,274 @@ fn renders_centered_empty_state_with_non_redundant_facts_and_clears_on_first_pro
     let cleared_screen = buffer_text(&terminal);
     assert!(cleared_screen.contains("http://192.168.1.8:8000/v1"));
     assert!(cleared_screen.contains("Conversation cleared"));
+}
+
+#[test]
+fn help_modal_renders_over_dimmed_scrim_without_polluting_transcript_and_closes_on_esc() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    state.handle_paste("/help");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(state.active_modal, Some(ActiveModal::Help { scroll: 0 }));
+    assert!(
+        state.blocks.is_empty(),
+        "/help must not append any transcript block"
+    );
+
+    let backend = TestBackend::new(100, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Help"));
+    assert!(screen.contains("SLASH COMMANDS"));
+    assert!(screen.contains("KEYBINDINGS"));
+    assert!(screen.contains("SELECTION & MOUSE"));
+    assert!(screen.contains("Esc close"));
+
+    // Outer frame cells outside the floating modal should be dimmed by the backdrop scrim,
+    // while the modal's left ┃ accent bar should render crisp ACCENT_BLUE on BG_SURFACE.
+    let buf = terminal.backend().buffer();
+    assert!(buf[(0, 0)].modifier.contains(Modifier::DIM));
+    let has_modal_accent_bar = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            cell.symbol() == "┃"
+                && cell.fg == theme::ACCENT_BLUE
+                && cell.bg == theme::BG_SURFACE
+                && !cell.modifier.contains(Modifier::DIM)
+        })
+    });
+    assert!(has_modal_accent_bar, "expected un-dimmed ┃ accent bar on help modal");
+
+    // Non-Esc keys, paste, and mouse clicks do not close the modal or leak into the composer.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    state.handle_paste("leaked text");
+    assert_eq!(
+        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_some());
+    assert!(state.composer.is_empty());
+
+    // Esc closes the modal cleanly and restores the un-dimmed empty state.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+    assert!(state.blocks.is_empty());
+
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after = buffer_text(&terminal);
+    assert!(!after.contains("SLASH COMMANDS"));
+    assert!(after.contains("http://localhost:8000/v1"));
+    assert!(!terminal.backend().buffer()[(0, 0)].modifier.contains(Modifier::DIM));
+}
+
+#[test]
+fn modal_input_precedence_with_busy_turn_ctrl_c_and_incoming_question() {
+    let mut state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    // 1. Busy turn + open /help: first Esc closes modal only; second Esc cancels turn.
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    assert!(state.is_busy());
+
+    state.handle_paste("/help");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_some());
+
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+    assert!(state.is_busy());
+
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::CancelTurn
+    );
+
+    // 2. Busy turn + open /help: Ctrl+C stays global (closes modal + cancels turn).
+    state.handle_paste("/help");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.active_modal.is_some());
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        AppAction::CancelTurn
+    );
+    assert!(state.active_modal.is_none());
+
+    // 3. Incoming interactive question while modal is open: modal stays on top until Esc.
+    state.handle_paste("/help");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    state.open_question(
+        "call_q".into(),
+        vec![QuestionItem {
+            header: "Confirm".into(),
+            question: "Proceed?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Yes".into(),
+                    description: "Continue".into(),
+                },
+                QuestionOption {
+                    label: "No".into(),
+                    description: "Stop".into(),
+                },
+            ],
+            multiple: false,
+        }],
+    );
+    assert!(state.active_modal.is_some());
+    assert!(state.active_question.is_some());
+
+    let backend = TestBackend::new(90, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let layered = buffer_text(&terminal);
+    assert!(layered.contains("SLASH COMMANDS"));
+
+    // Enter while modal is on top does NOT submit the underlying question.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_question.is_some());
+
+    // Esc closes the modal first, exposing the active question underneath.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+    assert!(state.active_question.is_some());
+
+    // Now Enter answers the exposed question.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SubmitQuestion(QuestionResponse::Answered(vec![QuestionAnswer {
+            header: "Confirm".into(),
+            question: "Proceed?".into(),
+            selected: vec!["Yes".into()],
+        }]))
+    );
+
+    // 4. Idle + open /help: Ctrl+C still quits globally.
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    state.handle_paste("/help");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.active_modal.is_some());
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        AppAction::Quit
+    );
+    assert!(state.active_modal.is_none());
+}
+
+#[test]
+fn modals_scroll_and_wrap_cleanly_at_min_terminal_size_40x10() {
+    let skills: Vec<Skill> = (1..=8)
+        .map(|i| Skill {
+            id: format!("skill-{i}"),
+            name: format!("Skill {i}"),
+            description: format!("Description for skill number {i} with wrapping text"),
+            body: format!("Body {i}"),
+            host_dir: std::path::PathBuf::from(format!("/tmp/skill-{i}")),
+            files: vec![],
+        })
+        .collect();
+
+    let mut state = AppState::with_skills(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+        Arc::new(SkillRegistry::from_skills(skills)),
+    );
+
+    let backend = TestBackend::new(render::MIN_TERMINAL_WIDTH, render::MIN_TERMINAL_HEIGHT);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // 1. /help scrolls smoothly at 40x10.
+    state.handle_paste("/help");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let top_screen = buffer_text(&terminal);
+    assert!(top_screen.contains("Help"));
+    assert!(top_screen.contains("SLASH COMMANDS"));
+    assert!(state.last_modal_total_lines > state.last_modal_viewport_height);
+
+    // Jump to bottom -> reveals SELECTION & MOUSE.
+    state.handle_key_event(key(KeyCode::End, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let bottom_screen = buffer_text(&terminal);
+    assert!(bottom_screen.contains("Mouse wheel"));
+
+    // Scroll back up via mouse wheel + Home.
+    state.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 10, 5));
+    state.handle_key_event(key(KeyCode::Home, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("SLASH COMMANDS"));
+    state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // 2. /skills scrolls & keeps selected skill visible at 40x10.
+    state.handle_paste("/skills");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("/skill-1"));
+
+    state.handle_key_event(key(KeyCode::End, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("/skill-8"));
+
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.active_modal.is_none());
+    assert_eq!(state.composer.text(), "/skill-8 ");
+
+    // 3. Empty /skills modal displays discovery paths and ignores Enter.
+    let mut empty_state = AppState::new(
+        "m".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    empty_state.handle_paste("/skills");
+    empty_state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut empty_state)).unwrap();
+    let empty_skills_screen = buffer_text(&terminal);
+    assert!(empty_skills_screen.contains("No skills discovered"));
+    empty_state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(empty_state.active_modal.is_some());
+    assert!(empty_state.composer.is_empty());
+    empty_state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(empty_state.active_modal.is_none());
 }

@@ -1299,6 +1299,19 @@ fn toggle_index(vec: &mut Vec<usize>, idx: usize) {
     }
 }
 
+/// Floating modal dialog rendered over the dimmed TUI frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    /// Structured slash-command, keybinding, and selection reference (`/help`).
+    Help { scroll: usize },
+    /// Interactive skill picker or empty-state discovery reference (`/skills`).
+    Skills {
+        selected: usize,
+        scroll: usize,
+        follow_selected: bool,
+    },
+}
+
 pub struct AppState {
     pub model: String,
     pub base_url: String,
@@ -1309,6 +1322,9 @@ pub struct AppState {
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
     pub active_question: Option<QuestionPromptState>,
+    pub active_modal: Option<ActiveModal>,
+    pub last_modal_viewport_height: usize,
+    pub last_modal_total_lines: usize,
     pub skills: Arc<SkillRegistry>,
     pub scroll_offset: usize,
     pub follow_bottom: bool,
@@ -1362,6 +1378,9 @@ impl AppState {
             blocks: Vec::new(),
             composer: ComposerState::default(),
             active_question: None,
+            active_modal: None,
+            last_modal_viewport_height: 1,
+            last_modal_total_lines: 0,
             skills: Arc::clone(&skills),
             scroll_offset: 0,
             follow_bottom: true,
@@ -1507,13 +1526,20 @@ impl AppState {
     }
 
     pub fn handle_key_event(&mut self, key: KeyEvent) -> AppAction {
-        // Ctrl+C always cancels an active turn (including an active question prompt).
+        // Ctrl+C always cancels an active turn (including an active modal or question prompt).
         if matches!((key.code, key.modifiers), (KeyCode::Char('c'), KeyModifiers::CONTROL)) {
+            self.active_modal = None;
             if self.is_busy() {
                 self.active_question = None;
                 return AppAction::CancelTurn;
             }
             return AppAction::Quit;
+        }
+
+        // Route all other keyboard input into the active modal dialog when open.
+        if self.active_modal.is_some() {
+            self.handle_modal_key(key);
+            return AppAction::None;
         }
 
         // Route keyboard input into the interactive question prompt when active.
@@ -1682,6 +1708,9 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.active_modal.is_some() {
+            return;
+        }
         if let Some(q) = &mut self.active_question {
             q.handle_paste(text);
             self.dirty = true;
@@ -1692,7 +1721,201 @@ impl AppState {
         self.dirty = true;
     }
 
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = &mut self.active_modal else {
+            return;
+        };
+        let max_scroll = if self.last_modal_total_lines > 0 {
+            self.last_modal_total_lines
+                .saturating_sub(self.last_modal_viewport_height)
+        } else {
+            usize::MAX
+        };
+        let page_step = self.last_modal_viewport_height.saturating_sub(2).max(3);
+        let skill_count = self.skills.len();
+
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.active_modal = None;
+                self.dirty = true;
+            }
+            (KeyCode::Up, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = scroll.saturating_sub(1);
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    if skill_count > 0 && *selected > 0 {
+                        *selected -= 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(1);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::Down, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = (*scroll + 1).min(max_scroll);
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    if skill_count > 0 && *selected + 1 < skill_count {
+                        *selected += 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + 1).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::PageUp, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = scroll.saturating_sub(page_step);
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    if skill_count > 0 {
+                        let item_step = (self.last_modal_viewport_height / 3).max(1);
+                        *selected = selected.saturating_sub(item_step);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(page_step);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::PageDown, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = (*scroll + page_step).min(max_scroll);
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    if skill_count > 0 {
+                        let item_step = (self.last_modal_viewport_height / 3).max(1);
+                        *selected = (*selected + item_step).min(skill_count - 1);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + page_step).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::Home, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = 0;
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    *selected = 0;
+                    *scroll = 0;
+                    *follow_selected = skill_count > 0;
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::End, _) => match modal {
+                ActiveModal::Help { scroll } => {
+                    *scroll = max_scroll;
+                    self.dirty = true;
+                }
+                ActiveModal::Skills {
+                    selected,
+                    scroll,
+                    follow_selected,
+                } => {
+                    if skill_count > 0 {
+                        *selected = skill_count - 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = max_scroll;
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+            },
+            (KeyCode::Enter, _) => {
+                if let ActiveModal::Skills { selected, .. } = modal
+                    && let Some(skill) = self.skills.iter().nth(*selected)
+                {
+                    let prefill = format!("/{} ", skill.id);
+                    self.composer.clear();
+                    self.composer.insert_str(&prefill);
+                    self.selection = None;
+                    self.active_modal = None;
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scroll_modal(&mut self, delta: isize) {
+        let Some(modal) = &mut self.active_modal else {
+            return;
+        };
+        let max_scroll = if self.last_modal_total_lines > 0 {
+            self.last_modal_total_lines
+                .saturating_sub(self.last_modal_viewport_height)
+        } else {
+            usize::MAX
+        };
+        match modal {
+            ActiveModal::Help { scroll } => {
+                if delta < 0 {
+                    *scroll = scroll.saturating_sub(delta.unsigned_abs());
+                } else {
+                    *scroll = (*scroll + delta as usize).min(max_scroll);
+                }
+            }
+            ActiveModal::Skills {
+                scroll,
+                follow_selected,
+                ..
+            } => {
+                *follow_selected = false;
+                if delta < 0 {
+                    *scroll = scroll.saturating_sub(delta.unsigned_abs());
+                } else {
+                    *scroll = (*scroll + delta as usize).min(max_scroll);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> AppAction {
+        if self.active_modal.is_some() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_modal(-3),
+                MouseEventKind::ScrollDown => self.scroll_modal(3),
+                _ => {}
+            }
+            return AppAction::None;
+        }
         let rect = self.transcript_rect;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -1933,16 +2156,10 @@ impl AppState {
                 }
                 "/help" => {
                     self.composer.clear();
-                    self.push_notice(
-                        NoticeKind::Info,
-                        "Commands: /help, /skills, /<skill-id> [prompt], /compact, /clear, /copy, /quit\n\
-                         Selection: Click+drag or double-click text in transcript to select & auto-copy\n\
-                         Keys: Enter=send | Shift+Enter / Alt+Enter / Ctrl+J=newline | \
-                         Esc / Ctrl+C=cancel turn (Ctrl+C idle=quit) | Ctrl+T=toggle thinking | \
-                         Ctrl+O=toggle tool output | Ctrl+Y=copy selection or last response | \
-                         PgUp/PgDn / Mouse Wheel=scroll | Ctrl+End=jump bottom",
-                    );
-                    self.scroll_to_bottom();
+                    self.selection = None;
+                    self.last_modal_total_lines = 0;
+                    self.active_modal = Some(ActiveModal::Help { scroll: 0 });
+                    self.dirty = true;
                     return AppAction::None;
                 }
                 "/compact" => {
@@ -1957,23 +2174,14 @@ impl AppState {
                 }
                 "/skills" => {
                     self.composer.clear();
-                    if self.skills.is_empty() {
-                        self.push_notice(
-                            NoticeKind::Info,
-                            "No skills discovered. Add <id>/SKILL.md under <workspace>/.agent/skills, \
-                             ~/.config/agent/skills, or pass --skills-dir <PATH>.",
-                        );
-                    } else {
-                        let mut lines = vec![format!(
-                            "Discovered {} skill(s) (invoke via /<id> [prompt] or let the model load them):",
-                            self.skills.len()
-                        )];
-                        for s in self.skills.iter() {
-                            lines.push(format!("  /{} — {} : {}", s.id, s.name, s.description));
-                        }
-                        self.push_notice(NoticeKind::Info, lines.join("\n"));
-                    }
-                    self.scroll_to_bottom();
+                    self.selection = None;
+                    self.last_modal_total_lines = 0;
+                    self.active_modal = Some(ActiveModal::Skills {
+                        selected: 0,
+                        scroll: 0,
+                        follow_selected: !self.skills.is_empty(),
+                    });
+                    self.dirty = true;
                     return AppAction::None;
                 }
                 "/clear" => {

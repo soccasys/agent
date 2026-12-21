@@ -108,8 +108,8 @@ stateDiagram-v2
 - **FR-22 (Transcript Viewport & Smart Auto-Follow):** The conversation transcript must support smooth vertical scrolling via keyboard (`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`) and mouse wheel. Auto-follow keeps the latest streamed line visible by default, automatically pauses when the user scrolls upward to inspect earlier messages, and resumes when scrolling back to the bottom or invoking a jump-to-bottom action.
 - **FR-23 (Transcript Text Selection & Clipboard Copy):** Users must be able to click-and-drag (including multi-line and reverse drag) or double-click a word directly in the transcript viewport to highlight text and automatically copy it to the system clipboard on release, in addition to an explicit keybind (`Ctrl+Y`) and `/copy` command for copying the active selection or latest assistant Markdown response (with visual status confirmation).
 - **FR-24 (Slash Commands):** The input composer must recognize built-in slash commands:
-  - `/help`: Display available slash commands and keyboard shortcuts.
-  - `/skills`: List all discovered skills (`/<id>`, name, description).
+  - `/help`: Open a scrollable floating modal dialog displaying categorized slash commands, keyboard shortcuts, and mouse/selection controls over a dimmed backdrop scrim without appending to the session transcript (`Esc` closes the modal).
+  - `/skills`: Open a scrollable floating skill-picker modal listing discovered skills (`/<id>`, name, description) over a dimmed backdrop scrim (`↑`/`↓` navigates, `Enter` inserts `/<id> ` into the composer and closes, `Esc` closes; displays discovery paths read-only when no skills are configured) without appending to the session transcript.
   - `/<skill-id> [prompt]`: Inject the matching skill directly into the turn alongside an optional prompt.
   - `/compact`: Manually summarize and compact in-memory conversation history.
   - `/clear`: Reset in-memory conversation history and clear the transcript viewport.

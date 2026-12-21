@@ -1,15 +1,15 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{pad_surface_line, wrap_plain_text};
 use crate::theme;
-use crate::tui::app::{AgentUiStatus, AppState, QuestionPromptState};
+use crate::tui::app::{ActiveModal, AgentUiStatus, AppState, QuestionPromptState};
 use crate::tui::layout::{
     self, CARD_PAD_Y, FrameLayout, PageGrid, TEXT_RAIL_OFFSET,
 };
@@ -39,14 +39,26 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
     });
 
     let layout = FrameLayout::compute(area, state.composer.line_count(), question_panel_height);
+    let show_underlying_cursor = state.active_modal.is_none();
 
     draw_transcript(frame, layout.grid, layout.transcript_band, state);
     if let (Some(q), Some(panel)) = (&state.active_question, layout.question_panel) {
-        draw_question_panel(frame, layout.grid, panel, q);
+        draw_question_panel(frame, layout.grid, panel, q, show_underlying_cursor);
     } else if let (Some(card), Some(caption)) = (layout.composer_card, layout.composer_caption) {
-        draw_composer(frame, layout.grid, card, caption, state);
+        draw_composer(
+            frame,
+            layout.grid,
+            card,
+            caption,
+            state,
+            show_underlying_cursor,
+        );
     }
     draw_status_bar(frame, layout.grid, layout.status_bar, state);
+
+    if state.active_modal.is_some() {
+        draw_modal(frame, area, state);
+    }
 }
 
 fn draw_min_size_guard(frame: &mut Frame<'_>, area: Rect) {
@@ -381,6 +393,7 @@ fn draw_composer(
     panel: Rect,
     caption_area: Rect,
     state: &AppState,
+    show_cursor: bool,
 ) {
     let accent = if state.is_busy() {
         theme::ACCENT_YELLOW
@@ -429,7 +442,7 @@ fn draw_composer(
             input_area,
         );
 
-        if !state.is_busy() {
+        if show_cursor && !state.is_busy() {
             let cx = input_area.x + (cursor_col as u16).min(input_area.width.saturating_sub(1));
             let cy = input_area.y + (cursor_line as u16).saturating_sub(vertical_scroll);
             if cy < input_area.y + input_area.height {
@@ -543,6 +556,7 @@ fn draw_question_panel(
     grid: PageGrid,
     panel: Rect,
     q: &QuestionPromptState,
+    show_cursor: bool,
 ) {
     let bg = theme::BG_SURFACE;
     let highlight_bg = ratatui::style::Color::Rgb(34, 38, 52);
@@ -771,7 +785,7 @@ fn draw_question_panel(
         body_area,
     );
 
-    if let Some(col) = cursor_col_opt {
+    if show_cursor && let Some(col) = cursor_col_opt {
         let cy_rel = custom_line_idx.saturating_sub(scroll_y as usize);
         if cy_rel < body_h {
             let cx = body_area.x + (col as u16).min(body_area.width.saturating_sub(1));
@@ -889,6 +903,549 @@ fn draw_status_bar(frame: &mut Frame<'_>, grid: PageGrid, area: Rect, state: &Ap
             },
         );
     }
+}
+
+fn dim_color(color: Color, factor_num: u16, factor_den: u16, fallback: Color) -> Color {
+    match color {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            ((r as u16 * factor_num) / factor_den) as u8,
+            ((g as u16 * factor_num) / factor_den) as u8,
+            ((b as u16 * factor_num) / factor_den) as u8,
+        ),
+        _ => fallback,
+    }
+}
+
+/// Apply a subtle full-frame dimmed scrim behind floating modal dialogs so the underlying
+/// transcript and composer remain gently recessed without distracting from the modal card.
+fn dim_backdrop_scrim(frame: &mut Frame<'_>, area: Rect) {
+    let buf = frame.buffer_mut();
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let cell = &mut buf[(x, y)];
+            let fg = dim_color(cell.fg, 38, 100, theme::FG_DIM);
+            let bg = dim_color(cell.bg, 45, 100, theme::BG_CANVAS);
+            let style = cell
+                .style()
+                .fg(fg)
+                .bg(bg)
+                .remove_modifier(Modifier::BOLD | Modifier::REVERSED)
+                .add_modifier(Modifier::DIM);
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Render the active floating modal dialog (`/help` or `/skills`) as a borderless charcoal
+/// surface card with a left `┃` accent bar centered over the dimmed frame scrim.
+fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    dim_backdrop_scrim(frame, area);
+
+    let bg = theme::BG_SURFACE;
+    let is_help = matches!(state.active_modal, Some(ActiveModal::Help { .. }));
+    let accent = if is_help {
+        theme::ACCENT_BLUE
+    } else {
+        theme::ACCENT_CODE
+    };
+
+    // Responsive width: calm editorial cap of 76 cols, shrinking cleanly down to MIN_TERMINAL_WIDTH (40).
+    let modal_w = area.width.saturating_sub(4).clamp(32.min(area.width), 76);
+    let left_gutter = 3usize; // "┃  "
+    let right_pad = if modal_w < 52 { 2usize } else { 3usize };
+    let inner_w = (modal_w as usize).saturating_sub(left_gutter + right_pad).max(8);
+
+    // Compact vertical chrome when terminal height is tight (e.g. 40x10).
+    let compact_v = area.height < 14;
+    let pad_y: u16 = if compact_v { 0 } else { CARD_PAD_Y };
+    let section_gap: u16 = if compact_v { 0 } else { 1 };
+    // pad-top + header + gap + gap + footer + pad-bottom
+    let chrome_h = (pad_y * 2 + 1 + section_gap + section_gap + 1) as usize;
+
+    let (body_lines, selected_range) = match &state.active_modal {
+        Some(ActiveModal::Help { .. }) => (build_help_modal_lines(inner_w, bg), None),
+        Some(ActiveModal::Skills { selected, .. }) => {
+            build_skills_modal_lines(state, *selected, inner_w, bg)
+        }
+        None => return,
+    };
+
+    let outer_pad_y: u16 = if area.height >= 16 { 2 } else { 1 };
+    let max_modal_h = area
+        .height
+        .saturating_sub(outer_pad_y * 2)
+        .max(6)
+        .min(area.height);
+    let ideal_h = (chrome_h + body_lines.len().max(1)).min(u16::MAX as usize) as u16;
+    let modal_h = ideal_h.min(max_modal_h).max((chrome_h + 1) as u16).min(area.height);
+
+    let modal_x = area.x + area.width.saturating_sub(modal_w) / 2;
+    let modal_y = area.y + area.height.saturating_sub(modal_h) / 2;
+    let modal = Rect {
+        x: modal_x,
+        y: modal_y,
+        width: modal_w,
+        height: modal_h,
+    };
+
+    // Reset scrim cells underneath the modal, then paint solid elevated surface + left ┃ bar.
+    frame.render_widget(Clear, modal);
+    frame.render_widget(Block::default().style(Style::default().bg(bg)), modal);
+    let buf = frame.buffer_mut();
+    for y in modal.y..modal.y + modal.height {
+        buf[(modal.x, y)]
+            .set_symbol("┃")
+            .set_style(Style::default().fg(accent).bg(bg));
+    }
+
+    let inner_x = modal.x + left_gutter as u16;
+    let header_y = modal.y + pad_y;
+    let footer_y = modal.y + modal.height.saturating_sub(1 + pad_y);
+    let body_y = header_y + 1 + section_gap;
+    let body_h = footer_y
+        .saturating_sub(section_gap)
+        .saturating_sub(body_y)
+        .max(1) as usize;
+
+    let total_lines = body_lines.len();
+    state.last_modal_total_lines = total_lines;
+    state.last_modal_viewport_height = body_h;
+    let max_scroll = total_lines.saturating_sub(body_h);
+
+    let scroll = match state.active_modal.as_mut() {
+        Some(ActiveModal::Help { scroll }) => {
+            *scroll = (*scroll).min(max_scroll);
+            *scroll
+        }
+        Some(ActiveModal::Skills {
+            selected,
+            scroll,
+            follow_selected,
+        }) => {
+            if !state.skills.is_empty() {
+                *selected = (*selected).min(state.skills.len() - 1);
+            } else {
+                *selected = 0;
+            }
+            if *follow_selected
+                && let Some((sel_start, sel_end)) = selected_range
+            {
+                if sel_start < *scroll {
+                    *scroll = sel_start;
+                } else if sel_end > *scroll + body_h {
+                    *scroll = sel_end.saturating_sub(body_h).min(sel_start);
+                }
+            }
+            *scroll = (*scroll).min(max_scroll);
+            *scroll
+        }
+        None => 0,
+    };
+
+    // 1. Fixed Header row
+    let header_spans = if is_help {
+        let mut spans = vec![Span::styled(
+            "Help",
+            Style::default()
+                .fg(accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if inner_w >= 32 {
+            spans.push(Span::styled(
+                "  ·  Commands & shortcuts",
+                Style::default().fg(theme::FG_DIM).bg(bg),
+            ));
+        }
+        spans
+    } else {
+        let mut spans = vec![Span::styled(
+            "Skills",
+            Style::default()
+                .fg(accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !state.skills.is_empty() {
+            spans.push(Span::styled(
+                format!(" ({})", state.skills.len()),
+                Style::default().fg(theme::FG_MUTED).bg(bg),
+            ));
+        }
+        spans
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(header_spans)).style(Style::default().bg(bg)),
+        Rect {
+            x: inner_x,
+            y: header_y,
+            width: inner_w as u16,
+            height: 1,
+        },
+    );
+
+    // 2. Scrollable Body
+    let body_area = Rect {
+        x: inner_x,
+        y: body_y,
+        width: inner_w as u16,
+        height: body_h as u16,
+    };
+    let end = (scroll + body_h).min(total_lines);
+    let visible: Vec<Line<'static>> = body_lines[scroll.min(total_lines)..end].to_vec();
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().bg(bg)),
+        body_area,
+    );
+
+    // Optional inner scrollbar when content overflows
+    if total_lines > body_h && modal.width >= 6 {
+        let mut sb_state = ScrollbarState::new(max_scroll.max(1)).position(scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_style(Style::default().fg(theme::FG_DIM).bg(bg))
+            .track_style(Style::default().fg(theme::BG_CANVAS).bg(bg))
+            .begin_symbol(None)
+            .end_symbol(None);
+        frame.render_stateful_widget(
+            scrollbar,
+            Rect {
+                x: modal.x + modal.width.saturating_sub(1),
+                y: body_area.y,
+                width: 1,
+                height: body_area.height,
+            },
+            &mut sb_state,
+        );
+    }
+
+    // 3. Fixed Footer hint row
+    let overflow = total_lines > body_h;
+    let footer_hint = if is_help {
+        if overflow {
+            if inner_w >= 36 {
+                "↑↓ scroll · PgUp/PgDn · Esc close"
+            } else {
+                "↑↓ scroll · Esc close"
+            }
+        } else {
+            "Esc close"
+        }
+    } else if !state.skills.is_empty() {
+        if inner_w >= 36 {
+            "↑↓ select · Enter insert · Esc close"
+        } else {
+            "↑↓ · Enter insert · Esc close"
+        }
+    } else if overflow {
+        "↑↓ scroll · Esc close"
+    } else {
+        "Esc close"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_display(footer_hint, inner_w),
+            Style::default().fg(theme::FG_DIM).bg(bg),
+        )),
+        Rect {
+            x: inner_x,
+            y: footer_y,
+            width: inner_w as u16,
+            height: 1,
+        },
+    );
+}
+
+fn push_help_section(
+    lines: &mut Vec<Line<'static>>,
+    title: &'static str,
+    rows: &[(&'static str, &'static str)],
+    trigger_color: Color,
+    inner_w: usize,
+    bg: Color,
+) {
+    lines.push(pad_surface_line(
+        vec![Span::styled(
+            title,
+            Style::default()
+                .fg(theme::ACCENT_HEADING)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        )],
+        inner_w,
+        bg,
+    ));
+
+    let trigger_style = Style::default()
+        .fg(trigger_color)
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(theme::FG_PRIMARY).bg(bg);
+    let pad_style = Style::default().bg(bg);
+
+    if inner_w >= 50 {
+        let key_col = 23usize;
+        let desc_w = inner_w.saturating_sub(key_col).max(10);
+        for &(trigger, desc) in rows {
+            let wrapped = wrap_plain_text(desc, desc_w, "", pad_style, desc_style);
+            let trig_w = UnicodeWidthStr::width(trigger);
+            let gap = " ".repeat(key_col.saturating_sub(trig_w).max(1));
+            for (idx, wline) in wrapped.into_iter().enumerate() {
+                let text = wline.to_string();
+                let spans = if idx == 0 {
+                    vec![
+                        Span::styled(trigger, trigger_style),
+                        Span::styled(gap.clone(), pad_style),
+                        Span::styled(text, desc_style),
+                    ]
+                } else {
+                    vec![
+                        Span::styled(" ".repeat(key_col), pad_style),
+                        Span::styled(text, desc_style),
+                    ]
+                };
+                lines.push(pad_surface_line(spans, inner_w, bg));
+            }
+        }
+    } else {
+        // Stacked narrow layout for terminals down to 40 cols so nothing clips horizontally.
+        for &(trigger, desc) in rows {
+            lines.push(pad_surface_line(
+                vec![Span::styled(truncate_display(trigger, inner_w), trigger_style)],
+                inner_w,
+                bg,
+            ));
+            let wrapped = wrap_plain_text(desc, inner_w, "  ", pad_style, desc_style);
+            for wline in wrapped {
+                let text = wline.to_string();
+                lines.push(pad_surface_line(
+                    vec![Span::styled(text, desc_style)],
+                    inner_w,
+                    bg,
+                ));
+            }
+        }
+    }
+}
+
+fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+
+    push_help_section(
+        &mut lines,
+        "SLASH COMMANDS",
+        &[
+            ("/help", "Open this help dialog"),
+            ("/skills", "Browse and insert discovered skills"),
+            ("/<skill-id> [prompt]", "Invoke a skill directly in your turn"),
+            ("/compact", "Summarize and compact conversation history"),
+            ("/clear", "Clear conversation history and transcript"),
+            ("/copy", "Copy latest assistant response to clipboard"),
+            ("/quit  /exit", "Exit agent"),
+        ],
+        theme::ACCENT_CODE,
+        inner_w,
+        bg,
+    );
+
+    lines.push(pad_surface_line(vec![], inner_w, bg));
+
+    push_help_section(
+        &mut lines,
+        "KEYBINDINGS",
+        &[
+            ("Enter", "Submit prompt or slash command"),
+            ("Shift+Enter / Ctrl+J", "Insert newline (Alt+Enter also works)"),
+            ("Esc", "Close dialog, cancel turn, or clear input"),
+            ("Ctrl+C", "Cancel active turn (or quit when idle)"),
+            ("Ctrl+D", "Quit when idle and composer is empty"),
+            ("Ctrl+T", "Toggle reasoning blocks"),
+            ("Ctrl+O", "Toggle tool output previews"),
+            ("Ctrl+Y", "Copy selection or latest response"),
+            ("PgUp / PgDn / ↑ ↓", "Scroll transcript (Ctrl+Home/End jump)"),
+        ],
+        theme::ACCENT_BLUE,
+        inner_w,
+        bg,
+    );
+
+    lines.push(pad_surface_line(vec![], inner_w, bg));
+
+    push_help_section(
+        &mut lines,
+        "SELECTION & MOUSE",
+        &[
+            ("Click + drag", "Select transcript text & auto-copy"),
+            ("Double-click", "Select word & auto-copy"),
+            ("Mouse wheel", "Scroll transcript or active dialog"),
+        ],
+        theme::ACCENT_BOLD,
+        inner_w,
+        bg,
+    );
+
+    lines
+}
+
+fn build_skills_modal_lines(
+    state: &AppState,
+    selected: usize,
+    inner_w: usize,
+    bg: Color,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let mut lines = Vec::new();
+    let pad_style = Style::default().bg(bg);
+
+    if state.skills.is_empty() {
+        for wline in wrap_plain_text(
+            "No skills discovered.",
+            inner_w,
+            "",
+            pad_style,
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ) {
+            lines.push(pad_surface_line(
+                vec![Span::styled(
+                    wline.to_string(),
+                    Style::default()
+                        .fg(theme::FG_PRIMARY)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                inner_w,
+                bg,
+            ));
+        }
+        lines.push(pad_surface_line(vec![], inner_w, bg));
+        for wline in wrap_plain_text(
+            "Add <id>/SKILL.md under any of:",
+            inner_w,
+            "",
+            pad_style,
+            Style::default().fg(theme::FG_MUTED).bg(bg),
+        ) {
+            lines.push(pad_surface_line(
+                vec![Span::styled(
+                    wline.to_string(),
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                )],
+                inner_w,
+                bg,
+            ));
+        }
+        for path in [
+            "<workspace>/.agent/skills",
+            "~/.config/agent/skills",
+            "--skills-dir <PATH> or skills.paths",
+        ] {
+            for wline in wrap_plain_text(
+                path,
+                inner_w,
+                "  • ",
+                Style::default().fg(theme::FG_DIM).bg(bg),
+                Style::default().fg(theme::ACCENT_CODE).bg(bg),
+            ) {
+                lines.push(pad_surface_line(
+                    vec![Span::styled(
+                        wline.to_string(),
+                        Style::default().fg(theme::ACCENT_CODE).bg(bg),
+                    )],
+                    inner_w,
+                    bg,
+                ));
+            }
+        }
+        return (lines, None);
+    }
+
+    let highlight_bg = Color::Rgb(34, 38, 52);
+    let clamped_selected = selected.min(state.skills.len() - 1);
+    let mut selected_range = None;
+
+    for (idx, skill) in state.skills.iter().enumerate() {
+        if idx > 0 {
+            lines.push(pad_surface_line(vec![], inner_w, bg));
+        }
+        let row_start = lines.len();
+        let is_sel = idx == clamped_selected;
+        let row_bg = if is_sel { highlight_bg } else { bg };
+        let pointer = if is_sel { "▸ " } else { "  " };
+        let id_str = format!("/{}", skill.id);
+        let prefix_w =
+            UnicodeWidthStr::width(pointer) + UnicodeWidthStr::width(id_str.as_str());
+
+        let mut header_spans = vec![
+            Span::styled(
+                pointer,
+                Style::default()
+                    .fg(if is_sel {
+                        theme::ACCENT_CODE
+                    } else {
+                        theme::FG_DIM
+                    })
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                id_str,
+                Style::default()
+                    .fg(theme::ACCENT_CODE)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if inner_w > prefix_w + 3 && !skill.name.is_empty() {
+            let avail_name_w = inner_w.saturating_sub(prefix_w + 2);
+            header_spans.push(Span::styled("  ", Style::default().bg(row_bg)));
+            header_spans.push(Span::styled(
+                truncate_display(&skill.name, avail_name_w),
+                Style::default()
+                    .fg(if is_sel {
+                        theme::FG_BRIGHT
+                    } else {
+                        theme::FG_PRIMARY
+                    })
+                    .bg(row_bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+        }
+        lines.push(pad_surface_line(header_spans, inner_w, row_bg));
+
+        let desc_style = Style::default()
+            .fg(if is_sel {
+                theme::FG_PRIMARY
+            } else {
+                theme::FG_MUTED
+            })
+            .bg(row_bg);
+        let desc_wrapped = wrap_plain_text(
+            &skill.description,
+            inner_w,
+            "  ",
+            Style::default().bg(row_bg),
+            desc_style,
+        );
+        for wline in desc_wrapped {
+            lines.push(pad_surface_line(
+                vec![Span::styled(wline.to_string(), desc_style)],
+                inner_w,
+                row_bg,
+            ));
+        }
+
+        let row_end = lines.len();
+        if is_sel {
+            selected_range = Some((row_start, row_end));
+        }
+    }
+
+    (lines, selected_range)
 }
 
 fn shorten_home_path(path: &str) -> String {

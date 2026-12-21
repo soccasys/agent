@@ -158,7 +158,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
-- **Slash Commands:** `/help`, `/skills`, `/<skill-id> [prompt]`, `/compact`, `/clear`, `/copy`, `/quit` (or `/exit`).
+- **Slash Commands & Modals:** `/help` opens a scrollable floating help dialog (`Esc` to close), `/skills` opens an interactive floating skill picker (`↑`/`↓`, `Enter` to insert `/<id> `, `Esc` to close) without polluting the transcript; also `/<skill-id> [prompt]`, `/compact`, `/clear`, `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
 
@@ -196,9 +196,9 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   │   └── worker.rs            # Single-threaded Linux namespace worker (nix + pivot_root)
 │   └── tui/
 │       ├── mod.rs               # Terminal lifecycle guard, crossterm/tokio event loop, OSC 52
-│       ├── app.rs               # Pure AppState, composer, scroll state, slash commands
+│       ├── app.rs               # Pure AppState, composer, scroll state, modals, slash commands
 │       ├── layout.rs            # CSS-inspired box-model tokens, responsive gutters, semantic vertical gaps
-│       └── render.rs            # Virtualized ratatui transcript, composer, status bar
+│       └── render.rs            # Virtualized ratatui transcript, composer, modals, status bar
 └── tests/
     ├── llm_sse_integration.rs   # Local mock HTTP/SSE server & model discovery integration tests
     ├── sandbox_isolation.rs     # Real Linux kernel namespace confinement & teardown tests
