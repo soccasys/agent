@@ -416,6 +416,8 @@ fn draw_composer(
 ) {
     let accent = if state.is_busy() {
         theme::ACCENT_YELLOW
+    } else if state.is_shell_mode() {
+        theme::ACCENT_CODE
     } else {
         theme::ACCENT_BLUE
     };
@@ -473,6 +475,37 @@ fn draw_composer(
     // Model/mode/activity caption on the canvas directly below the composer, aligned to text rail.
     let bg = theme::BG_CANVAS;
     let caption_spans = match &state.status {
+        AgentUiStatus::Idle if state.is_shell_mode() => {
+            let net_label = if state.allow_network {
+                "sandbox (net)"
+            } else {
+                "sandbox (offline)"
+            };
+            vec![
+                Span::styled(
+                    "! bash",
+                    Style::default()
+                        .fg(theme::ACCENT_CODE)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme::FG_DIM).bg(bg)),
+                Span::styled(
+                    net_label,
+                    Style::default()
+                        .fg(if state.allow_network {
+                            theme::ACCENT_YELLOW
+                        } else {
+                            theme::FG_MUTED
+                        })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    " · Enter run · Backspace cancel",
+                    Style::default().fg(theme::FG_DIM).bg(bg),
+                ),
+            ]
+        }
         AgentUiStatus::Idle => {
             let mut spans = vec![
                 Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE).bg(bg)),
@@ -1498,9 +1531,9 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
             ("/sessions", "Browse, switch, or delete saved sessions"),
             ("/continue", "Resume an interrupted turn directly"),
             ("/<skill-id> [prompt]", "Invoke a skill directly in your turn"),
-            ("/compact", "Summarize and compact conversation history"),
-            ("/clear", "Start a fresh session (keeps prior saved)"),
+            ("/compact  /clear", "Compact history / start a fresh session"),
             ("/copy", "Copy latest assistant response to clipboard"),
+            ("!<command>", "Run a single command in the sandbox"),
             ("/quit  /exit", "Exit agent"),
         ],
         theme::ACCENT_CODE,

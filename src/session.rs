@@ -231,6 +231,19 @@ pub enum SessionRecord {
         title: String,
         timestamp: u64,
     },
+    /// User-invoked `!` sandbox shell command (rendered as a bash card and buffered into the next
+    /// submitted prompt on the wire so strict user/assistant alternation holds across all backends).
+    UserShellCommand {
+        call_id: String,
+        command: String,
+        status: ToolRunStatus,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        output_preview: String,
+        truncated: bool,
+        llm_context: String,
+        timestamp: u64,
+    },
 }
 
 /// Lightweight summary of a saved session for `--list-sessions`, `/sessions`, and `agent sessions`.
@@ -410,6 +423,8 @@ pub struct LoadedSession {
     pub last_prompt_tokens: u64,
     pub last_usage: Option<SavedTurnUsage>,
     pub transcript: Vec<TranscriptSnapshot>,
+    /// Unsent `!` shell command summaries executed after the last user prompt (prepended to the next prompt).
+    pub pending_shell_context: Vec<String>,
     pub interrupted: bool,
     pub can_continue: bool,
     pub repaired_tool_calls: usize,
@@ -851,6 +866,17 @@ impl SessionWriter for JsonlSessionWriter {
                 self.meta.model = model.clone();
                 meta_dirty = true;
             }
+            SessionRecord::UserShellCommand {
+                command, timestamp, ..
+            } => {
+                self.meta.turn_count += 1;
+                self.meta.updated_at = *timestamp;
+                if self.meta.title.is_empty() {
+                    self.meta.title = summarize_title(&format!("!{command}"));
+                }
+                self.persisted_turns = true;
+                meta_dirty = true;
+            }
             _ => {}
         }
 
@@ -1273,6 +1299,7 @@ fn load_and_repair_session(
 
     let mut messages = vec![ChatMessage::system(current_system_prompt)];
     let mut transcript: Vec<TranscriptSnapshot> = Vec::new();
+    let mut pending_shell_context: Vec<String> = Vec::new();
     let mut pending_batch: Option<PendingToolBatch> = None;
     let mut last_prompt_tokens: u64 = 0;
     let mut last_usage: Option<SavedTurnUsage> = None;
@@ -1333,6 +1360,8 @@ fn load_and_repair_session(
                     &mut transcript,
                     &mut repaired_tool_calls,
                 );
+                // Any prior `!` commands were already folded into `llm_prompt` when persisted.
+                pending_shell_context.clear();
                 messages.push(ChatMessage::user(llm_prompt));
                 transcript.push(TranscriptSnapshot::User { text: display_text });
                 if let Some((id, name)) = preloaded_skill {
@@ -1542,6 +1571,7 @@ fn load_and_repair_session(
                     compacted_messages[0] = ChatMessage::system(current_system_prompt);
                 }
                 messages = compacted_messages;
+                pending_shell_context.clear();
                 last_prompt_tokens = 0;
                 let kind_label = if automatic {
                     "Auto-compacted"
@@ -1580,6 +1610,30 @@ fn load_and_repair_session(
                 in_turn = false;
             }
             SessionRecord::TitleChanged { .. } => {}
+            SessionRecord::UserShellCommand {
+                call_id,
+                command,
+                status,
+                exit_code,
+                duration_ms,
+                output_preview,
+                truncated,
+                llm_context,
+                ..
+            } => {
+                transcript.push(TranscriptSnapshot::ToolCall {
+                    call_id,
+                    command,
+                    status,
+                    exit_code,
+                    duration_ms,
+                    output: output_preview,
+                    truncated,
+                });
+                if !llm_context.is_empty() {
+                    pending_shell_context.push(llm_context);
+                }
+            }
         }
     }
 
@@ -1615,6 +1669,7 @@ fn load_and_repair_session(
         last_prompt_tokens,
         last_usage,
         transcript,
+        pending_shell_context,
         interrupted,
         can_continue,
         repaired_tool_calls,
@@ -1853,6 +1908,15 @@ fn reconstruct_meta_from_events(
             }
             SessionRecord::TitleChanged { title, .. } => {
                 meta.title = title;
+            }
+            SessionRecord::UserShellCommand {
+                command, timestamp, ..
+            } => {
+                meta.turn_count += 1;
+                meta.updated_at = timestamp;
+                if meta.title.is_empty() {
+                    meta.title = summarize_title(&format!("!{command}"));
+                }
             }
             _ => {}
         }

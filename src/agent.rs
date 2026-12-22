@@ -64,6 +64,7 @@ impl PromptSubmission {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     SubmitPrompt(PromptSubmission),
+    RunShellCommand(String),
     ContinueTurn,
     Compact,
     ClearHistory,
@@ -147,6 +148,8 @@ pub enum AgentEvent {
     TurnCancelled,
     TurnError(String),
     TurnFinished,
+    /// Emitted when a direct user `!` sandbox command finishes (returns TUI cleanly to `Idle`).
+    ShellCommandFinished,
     /// Emitted after `/sessions` switches into a persisted session (replaces TUI transcript).
     SessionRestored(Box<LoadedSession>),
     /// Emitted after `/clear` starts a new lazy session ID.
@@ -225,6 +228,8 @@ pub struct Agent {
     effective_system_prompt: String,
     tool_defs: Vec<ToolDefinition>,
     messages: Vec<ChatMessage>,
+    pending_shell_context: Vec<String>,
+    next_shell_seq: u64,
     last_prompt_tokens: u64,
     loop_detector: ToolLoopDetector,
     session_store: Arc<dyn SessionStore>,
@@ -315,6 +320,8 @@ impl Agent {
             effective_system_prompt,
             tool_defs,
             messages,
+            pending_shell_context: Vec::new(),
+            next_shell_seq: 0,
             last_prompt_tokens: 0,
             loop_detector: ToolLoopDetector::new(3),
             session_store: noop_store,
@@ -410,6 +417,7 @@ impl Agent {
             self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
         }
         self.last_prompt_tokens = loaded.last_prompt_tokens;
+        self.pending_shell_context = loaded.pending_shell_context.clone();
         self.loop_detector.reset();
         self.session_store = store;
         self.workspace = workspace;
@@ -442,6 +450,7 @@ impl Agent {
                     self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
                 }
                 self.last_prompt_tokens = loaded.last_prompt_tokens;
+                self.pending_shell_context = loaded.pending_shell_context.clone();
                 self.loop_detector.reset();
                 // Replacing `session_writer` drops the old writer and releases its advisory lock.
                 self.session_writer = new_writer;
@@ -586,6 +595,7 @@ impl Agent {
                     self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
                 }
                 self.last_prompt_tokens = loaded.last_prompt_tokens;
+                self.pending_shell_context = loaded.pending_shell_context.clone();
                 self.loop_detector.reset();
                 self.session_writer = new_writer;
                 self.session_write_warned = false;
@@ -607,6 +617,7 @@ impl Agent {
         self.messages.clear();
         self.messages
             .push(ChatMessage::system(self.effective_system_prompt.clone()));
+        self.pending_shell_context.clear();
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
         // Start a fresh lazy session ID non-destructively, releasing the old session's lock.
@@ -681,7 +692,15 @@ impl Agent {
         let before = self.messages.len();
         let mut req_msgs = self.messages.clone();
         strip_images_for_compaction(&mut req_msgs);
-        req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
+        let compact_instruction = if self.pending_shell_context.is_empty() {
+            COMPACTION_SYSTEM_INSTRUCTION.to_string()
+        } else {
+            format!(
+                "{}\n\n{COMPACTION_SYSTEM_INSTRUCTION}",
+                self.pending_shell_context.join("\n\n")
+            )
+        };
+        req_msgs.push(ChatMessage::user(compact_instruction));
 
         let req = ChatRequest {
             model: self.options.model.clone(),
@@ -708,6 +727,7 @@ impl Agent {
         let summary_chars = summary.chars().count();
         self.messages =
             build_compacted_history(&self.effective_system_prompt, &summary, active_goal);
+        self.pending_shell_context.clear();
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
 
@@ -741,6 +761,86 @@ impl Agent {
     ) {
         self.run_submission(PromptSubmission::plain(user_prompt), cancel, events)
             .await;
+    }
+
+    /// Execute a single user-invoked `!` command inside the Linux sandbox without triggering an LLM
+    /// turn, persisting the result to the active session and buffering its context for the next prompt.
+    pub async fn run_shell_command(
+        &mut self,
+        command: String,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        self.next_shell_seq += 1;
+        let call_id = format!("shell_{}", self.next_shell_seq);
+        let _ = events
+            .send(AgentEvent::ToolStarted {
+                call_id: call_id.clone(),
+                command: command.clone(),
+            })
+            .await;
+
+        let args = BashToolArgs {
+            command: command.clone(),
+            timeout: None,
+            max_lines: None,
+            output_limit: None,
+        };
+
+        let (status, exit_code, duration, output_preview, truncated, llm_output) =
+            match self.toolbox.bash.execute_bash(args, cancel).await {
+                Ok(out) => (
+                    out.status,
+                    out.exit_code,
+                    out.duration,
+                    out.display_output,
+                    out.truncated,
+                    out.llm_output,
+                ),
+                Err(err) => {
+                    let msg = format!("Sandbox execution error: {err}");
+                    (
+                        ToolRunStatus::ExitCode(1),
+                        Some(1),
+                        Duration::ZERO,
+                        msg.clone(),
+                        false,
+                        msg,
+                    )
+                }
+            };
+
+        let llm_context =
+            format_user_shell_context(&command, &status, exit_code, duration, &llm_output);
+        self.pending_shell_context.push(llm_context.clone());
+
+        self.persist_record(
+            &SessionRecord::UserShellCommand {
+                call_id: call_id.clone(),
+                command: command.clone(),
+                status: status.clone(),
+                exit_code,
+                duration_ms: duration.as_millis() as u64,
+                output_preview: output_preview.clone(),
+                truncated,
+                llm_context,
+                timestamp: unix_now_secs(),
+            },
+            Some(events),
+        );
+
+        let _ = events
+            .send(AgentEvent::ToolFinished {
+                call_id,
+                command,
+                status,
+                exit_code,
+                duration,
+                output_preview,
+                truncated,
+            })
+            .await;
+        let _ = events.send(AgentEvent::ShellCommandFinished).await;
     }
 
     /// Execute a structured prompt submission (supporting display text vs. expanded skill payload).
@@ -780,8 +880,12 @@ impl Agent {
     ) {
         let _ = events.send(AgentEvent::TurnStarted).await;
         let active_goal = match submission {
-            Some(sub) => {
+            Some(mut sub) => {
                 let goal = sub.display_text.clone();
+                if !self.pending_shell_context.is_empty() {
+                    let shell_prefix = std::mem::take(&mut self.pending_shell_context).join("\n\n");
+                    sub.llm_prompt = format!("{shell_prefix}\n\n{}", sub.llm_prompt);
+                }
                 self.persist_record(
                     &SessionRecord::UserPrompt {
                         display_text: sub.display_text,
@@ -2196,6 +2300,37 @@ pub fn is_history_structurally_valid(messages: &[ChatMessage]) -> bool {
     true
 }
 
+fn format_user_shell_context(
+    command: &str,
+    status: &ToolRunStatus,
+    exit_code: Option<i32>,
+    duration: Duration,
+    output: &str,
+) -> String {
+    let status_desc = match status {
+        ToolRunStatus::Success => "exit 0".to_string(),
+        ToolRunStatus::ExitCode(c) => format!("exit {c}"),
+        ToolRunStatus::TimedOut => "timed out".to_string(),
+        ToolRunStatus::OutputLimitExceeded => "output limit exceeded".to_string(),
+        ToolRunStatus::Cancelled => "cancelled by user".to_string(),
+    };
+    let exit_note = match exit_code {
+        Some(c) if !matches!(status, ToolRunStatus::Success | ToolRunStatus::ExitCode(_)) => {
+            format!(" (code {c})")
+        }
+        _ => String::new(),
+    };
+    let body = if output.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        output.to_string()
+    };
+    format!(
+        "<user_shell_command>\n$ {command}\nstatus: {status_desc}{exit_note} ({:.2}s)\noutput:\n{body}\n</user_shell_command>",
+        duration.as_secs_f64()
+    )
+}
+
 fn build_tools_and_prompt(
     toolbox: &AgentToolbox,
     options: &AgentOptions,
@@ -3273,5 +3408,86 @@ mod tests {
         assert_eq!(agent.max_context_tokens(), Some(64_000));
         assert!(webfetch.vision.load(Ordering::SeqCst));
         assert!(agent.tool_definitions().iter().any(|t| t.function.name == "read_image"));
+    }
+
+    #[tokio::test]
+    async fn user_shell_command_executes_persists_and_coalesces_into_next_prompt() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(crate::session::JsonlSessionStore::with_root(
+            dir.path().join("sessions"),
+            50,
+            Some(30),
+        ));
+        let writer = store.create_session(&ws, "test-model").unwrap();
+        let sid = writer.session_id().unwrap().to_string();
+
+        let llm = Arc::new(RecordingLlm::new(vec![vec![Ok(StreamDelta::Content(
+            "Fixed the test failure.".into(),
+        ))]]));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+
+        let mut agent = Agent::new(Arc::clone(&llm) as Arc<dyn LlmClient>, tools.clone(), test_opts(4));
+        agent.attach_session(Arc::clone(&store), ws.clone(), writer);
+
+        let (tx, mut rx) = mpsc::channel(32);
+        agent
+            .run_shell_command("git status".into(), CancellationToken::new(), &tx)
+            .await;
+        agent
+            .run_shell_command("cargo test".into(), CancellationToken::new(), &tx)
+            .await;
+
+        // Running `!` commands must NOT invoke the LLM or leave an orphan Role::User for /continue.
+        assert!(llm.requests.lock().unwrap().is_empty());
+        assert!(!agent.can_continue());
+        assert!(is_history_structurally_valid(agent.messages()));
+
+        let mut finished_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::ShellCommandFinished) {
+                finished_count += 1;
+            }
+        }
+        assert_eq!(finished_count, 2);
+
+        // Drop first agent to release flock and reload persisted session before sending a prompt.
+        drop(agent);
+        let (loaded, writer2) = store
+            .open_session(&ws, &sid, "sys", false)
+            .expect("session with ! commands should be persisted and resumable");
+        assert_eq!(loaded.transcript.len(), 2);
+        assert_eq!(loaded.pending_shell_context.len(), 2);
+        assert!(loaded.pending_shell_context[0].contains("git status"));
+        assert!(loaded.pending_shell_context[1].contains("cargo test"));
+        assert!(!loaded.can_continue);
+
+        // Restore into a new agent and submit a normal user prompt: both shell commands coalesce
+        // into that single Role::User message (strict user/assistant alternation).
+        let mut agent2 = Agent::new(Arc::clone(&llm) as Arc<dyn LlmClient>, tools, test_opts(4));
+        agent2.restore_session(&loaded, Arc::clone(&store), ws.clone(), writer2);
+        let (tx2, _rx2) = mpsc::channel(32);
+        agent2
+            .run_turn("fix the failure".into(), CancellationToken::new(), &tx2)
+            .await;
+
+        assert!(is_history_structurally_valid(agent2.messages()));
+        let reqs = llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].messages.len(), 2); // [system, single user message]
+        let user_text = reqs[0].messages[1].content_text().unwrap();
+        assert!(user_text.contains("<user_shell_command>"));
+        assert!(user_text.contains("$ git status"));
+        assert!(user_text.contains("$ cargo test"));
+        assert!(user_text.ends_with("fix the failure"));
+
+        // Reloading again after the user prompt must NOT re-queue already-sent shell context.
+        drop(agent2);
+        let (loaded2, _writer3) = store.open_session(&ws, &sid, "sys", false).unwrap();
+        assert!(loaded2.pending_shell_context.is_empty());
     }
 }

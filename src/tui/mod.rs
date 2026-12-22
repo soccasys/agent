@@ -332,6 +332,12 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                     agent.run_submission(submission, token, &ev_tx).await;
                     *worker_cancel_slot.lock().unwrap() = None;
                 }
+                UiCommand::RunShellCommand(command) => {
+                    let token = CancellationToken::new();
+                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                    agent.run_shell_command(command, token, &ev_tx).await;
+                    *worker_cancel_slot.lock().unwrap() = None;
+                }
                 UiCommand::ContinueTurn => {
                     let token = CancellationToken::new();
                     *worker_cancel_slot.lock().unwrap() = Some(token.clone());
@@ -461,6 +467,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                     .take_prompt_submission()
                                     .unwrap_or_else(|| PromptSubmission::plain(prompt));
                                 let _ = cmd_tx.send(UiCommand::SubmitPrompt(submission)).await;
+                            }
+                            AppAction::RunShellCommand(command) => {
+                                let _ = cmd_tx.send(UiCommand::RunShellCommand(command)).await;
                             }
                             AppAction::ContinueTurn => {
                                 let _ = cmd_tx.send(UiCommand::ContinueTurn).await;

@@ -69,6 +69,7 @@ pub enum NoticeKind {
 pub enum AppAction {
     None,
     SubmitPrompt(String),
+    RunShellCommand(String),
     ContinueTurn,
     SubmitQuestion(QuestionResponse),
     Compact,
@@ -1548,6 +1549,14 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         self.status != AgentUiStatus::Idle
+    }
+
+    /// True when the composer currently starts with `!` (single-command sandbox shell mode).
+    pub fn is_shell_mode(&self) -> bool {
+        !self.is_busy()
+            && self.active_modal.is_none()
+            && self.active_question.is_none()
+            && self.composer.text().starts_with('!')
     }
 
     /// Return the active `/` prefix token when the composer should show the slash completion popup.
@@ -3305,6 +3314,25 @@ impl AppState {
             }
         }
 
+        if let Some(rest) = raw.strip_prefix('!') {
+            if self.is_busy() {
+                self.set_toast("Agent is busy — press Esc or Ctrl+C to cancel first");
+                return AppAction::None;
+            }
+            let cmd = rest.trim().to_string();
+            if cmd.is_empty() {
+                self.set_toast("Enter a sandbox command after !");
+                return AppAction::None;
+            }
+            self.composer.clear();
+            self.reset_slash_popup();
+            self.status = AgentUiStatus::RunningBash(cmd.clone());
+            self.idle_title_marker = IdleTitleMarker::None;
+            self.follow_bottom = true;
+            self.dirty = true;
+            return AppAction::RunShellCommand(cmd);
+        }
+
         if self.is_busy() {
             self.set_toast("Agent is busy — press Esc or Ctrl+C to cancel first");
             return AppAction::None;
@@ -3628,6 +3656,9 @@ impl AppState {
                     PendingTurnOutcome::Error => IdleTitleMarker::Error,
                 };
                 self.pending_turn_outcome = PendingTurnOutcome::Completed;
+            }
+            AgentEvent::ShellCommandFinished => {
+                self.status = AgentUiStatus::Idle;
             }
             AgentEvent::SessionRestored(loaded) => {
                 let id = loaded.id.clone();

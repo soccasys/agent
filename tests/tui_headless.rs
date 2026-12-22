@@ -1454,6 +1454,7 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
                 text: "Prior notice".into(),
             },
         ],
+        pending_shell_context: vec![],
         interrupted: true,
         can_continue: true,
         repaired_tool_calls: 1,
@@ -1984,4 +1985,84 @@ fn slash_completion_popup_filters_completes_navigates_and_dismisses_cleanly() {
     state.handle_paste("/grill-me");
     let act = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(act, AppAction::SubmitPrompt(_)));
+}
+
+#[test]
+fn bang_shell_command_shows_shell_mode_runs_and_reverts_to_normal_mode() {
+    use agent::tui::app::AgentUiStatus;
+
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    assert!(!state.is_shell_mode());
+
+    // Typing `!` enters visual shell mode with ACCENT_CODE bar and sandbox caption.
+    state.handle_key_event(key(KeyCode::Char('!'), KeyModifiers::NONE));
+    assert!(state.is_shell_mode());
+
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let shell_screen = buffer_text(&terminal);
+    assert!(shell_screen.contains("! bash"), "screen: {shell_screen}");
+    assert!(
+        shell_screen.contains("sandbox (offline)"),
+        "screen: {shell_screen}"
+    );
+    let buf = terminal.backend().buffer();
+    let has_shell_accent = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            cell.symbol() == "┃" && cell.fg == theme::ACCENT_CODE && cell.bg == theme::BG_SURFACE
+        })
+    });
+    assert!(has_shell_accent, "expected ACCENT_CODE composer bar in ! shell mode");
+
+    // Submitting bare `!` stays idle and does not launch a shell command.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(!state.is_busy());
+
+    // Backspacing `!` exits shell mode cleanly.
+    state.handle_key_event(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(!state.is_shell_mode());
+
+    // Submitting `!git status` emits RunShellCommand and immediately reverts composer to normal mode.
+    state.handle_paste("!git status");
+    assert!(state.is_shell_mode());
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::RunShellCommand("git status".into())
+    );
+    assert!(state.composer.is_empty());
+    assert!(!state.is_shell_mode());
+    assert!(matches!(state.status, AgentUiStatus::RunningBash(ref c) if c == "git status"));
+
+    // Receiving ToolStarted -> ToolFinished -> ShellCommandFinished renders the card and returns to Idle.
+    state.apply_agent_event(AgentEvent::ToolStarted {
+        call_id: "shell_1".into(),
+        command: "git status".into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolFinished {
+        call_id: "shell_1".into(),
+        command: "git status".into(),
+        status: ToolRunStatus::Success,
+        exit_code: Some(0),
+        duration: Duration::from_millis(42),
+        output_preview: "On branch main\nnothing to commit".into(),
+        truncated: false,
+    });
+    state.apply_agent_event(AgentEvent::ShellCommandFinished);
+    assert_eq!(state.status, AgentUiStatus::Idle);
+
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after = buffer_text(&terminal);
+    assert!(after.contains("git status"), "after: {after}");
+    assert!(after.contains("On branch main"), "after: {after}");
+    assert!(after.contains("qwen3"), "composer caption should return to normal model mode");
 }

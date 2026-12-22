@@ -123,6 +123,7 @@ stateDiagram-v2
   - `/compact`: Manually summarize and compact conversation history (preserving scrollable pre-compaction transcript blocks).
   - `/clear`: Reset in-memory conversation history, clear the transcript viewport, and start a fresh session ID non-destructively (leaving the previous session saved on disk).
   - `/copy`: Copy the latest assistant response to the system clipboard.
+  - `!<command>`: Prefixing a prompt with `!` highlights the composer in sandbox shell mode (`! bash · sandbox (offline|net)`); pressing `Enter` executes that single command directly inside the native Linux sandbox (reusing the `ToolCall` card, output caps, and `Esc`/`Ctrl+C` abort), reverts the composer immediately to normal conversation mode without triggering an LLM turn, persists the result in the active session (`UserShellCommand`), and buffers the structured output (`<user_shell_command>`) to prepend into the next submitted user prompt so strict `user`/`assistant` role alternation holds across all backends.
   - `/quit` (or `/exit`): Terminate any active work cleanly and exit the TUI.
 - **FR-25 (Interactive `question` Tool):** In interactive TUI sessions, the agent exposes a built-in `question` tool allowing the model to ask one or more structured clarifying questions (`header`, `question`, `options: [{ label, description }]`, optional `multiple: bool`).
   - *The "Why":* Rather than guessing ambiguous requirements or burying multiple questions inside long prose, structured prompts let the user resolve key choices in seconds.
