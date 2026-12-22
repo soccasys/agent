@@ -1351,6 +1351,45 @@ fn toggle_index(vec: &mut Vec<usize>, idx: usize) {
     }
 }
 
+/// A single entry displayed in the composer `/` autocomplete popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashSuggestion {
+    /// Canonical command string including leading `/` (e.g. `"/model"` or `"/debug"`).
+    pub command: String,
+    /// Concise description shown alongside the command.
+    pub description: String,
+    /// Optional alias matched during filtering (e.g. `"/resume"`, `"/exit"`).
+    pub alias: Option<&'static str>,
+    /// True when this item comes from a discovered `<id>/SKILL.md` skill.
+    pub is_skill: bool,
+    /// True when Tab completion appends a trailing space for optional arguments.
+    pub takes_args: bool,
+}
+
+/// Ephemeral UI state for the composer `/` completion popup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlashPopupState {
+    pub selected: usize,
+    pub dismissed: bool,
+}
+
+const BUILTIN_SLASH_COMMANDS: &[(&str, &str, Option<&str>, bool)] = &[
+    ("/help", "Open commands & shortcuts help", None, false),
+    ("/model", "Browse or switch active LLM model", None, true),
+    ("/skills", "Browse and insert discovered skills", None, false),
+    (
+        "/sessions",
+        "Browse, switch, or delete saved sessions",
+        Some("/resume"),
+        false,
+    ),
+    ("/continue", "Resume an interrupted turn directly", None, false),
+    ("/compact", "Summarize and compact conversation history", None, false),
+    ("/clear", "Start a fresh session (keeps prior saved)", None, false),
+    ("/copy", "Copy latest assistant response to clipboard", None, false),
+    ("/quit", "Exit agent", Some("/exit"), false),
+];
+
 /// Floating modal dialog rendered over the dimmed TUI frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
@@ -1418,6 +1457,7 @@ pub struct AppState {
     pending_turn_outcome: PendingTurnOutcome,
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
+    pub slash_popup: SlashPopupState,
     pub active_question: Option<QuestionPromptState>,
     pub active_modal: Option<ActiveModal>,
     pub last_modal_viewport_height: usize,
@@ -1479,6 +1519,7 @@ impl AppState {
             pending_turn_outcome: PendingTurnOutcome::Completed,
             blocks: Vec::new(),
             composer: ComposerState::default(),
+            slash_popup: SlashPopupState::default(),
             active_question: None,
             active_modal: None,
             last_modal_viewport_height: 1,
@@ -1507,6 +1548,83 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         self.status != AgentUiStatus::Idle
+    }
+
+    /// Return the active `/` prefix token when the composer should show the slash completion popup.
+    pub fn slash_completion_query(&self) -> Option<&str> {
+        if self.active_modal.is_some()
+            || self.active_question.is_some()
+            || self.slash_popup.dismissed
+        {
+            return None;
+        }
+        let text = self.composer.text();
+        if text.starts_with('/') && !text.chars().any(char::is_whitespace) {
+            Some(text)
+        } else {
+            None
+        }
+    }
+
+    /// Compute ranked built-in command and skill suggestions for the current `/` composer prefix.
+    pub fn slash_suggestions(&self) -> Vec<SlashSuggestion> {
+        let Some(query) = self.slash_completion_query() else {
+            return Vec::new();
+        };
+
+        let mut all: Vec<SlashSuggestion> = BUILTIN_SLASH_COMMANDS
+            .iter()
+            .map(|&(cmd, desc, alias, takes_args)| SlashSuggestion {
+                command: cmd.to_string(),
+                description: desc.to_string(),
+                alias,
+                is_skill: false,
+                takes_args,
+            })
+            .collect();
+
+        for skill in self.skills.iter() {
+            all.push(SlashSuggestion {
+                command: format!("/{}", skill.id),
+                description: skill.description.clone(),
+                alias: None,
+                is_skill: true,
+                takes_args: true,
+            });
+        }
+
+        let needle = query[1..].to_ascii_lowercase();
+        if needle.is_empty() {
+            return all;
+        }
+
+        let mut prefix_matches = Vec::new();
+        let mut substring_matches = Vec::new();
+        for item in all {
+            let cmd_name = item.command[1..].to_ascii_lowercase();
+            let alias_name = item.alias.map(|a| a[1..].to_ascii_lowercase());
+            let is_prefix = cmd_name.starts_with(&needle)
+                || alias_name
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with(&needle));
+            if is_prefix {
+                prefix_matches.push(item);
+            } else {
+                let is_sub = cmd_name.contains(&needle)
+                    || alias_name.as_deref().is_some_and(|a| a.contains(&needle))
+                    || item.description.to_ascii_lowercase().contains(&needle);
+                if is_sub {
+                    substring_matches.push(item);
+                }
+            }
+        }
+        prefix_matches.extend(substring_matches);
+        prefix_matches
+    }
+
+    fn reset_slash_popup(&mut self) {
+        self.slash_popup.selected = 0;
+        self.slash_popup.dismissed = false;
     }
 
     /// Take the structured submission (display text + expanded LLM prompt + optional skill badge)
@@ -2042,14 +2160,50 @@ impl AppState {
                 if self.is_busy() {
                     return AppAction::CancelTurn;
                 }
+                if !self.slash_suggestions().is_empty() {
+                    self.slash_popup.dismissed = true;
+                    self.dirty = true;
+                    return AppAction::None;
+                }
                 if self.selection.take().is_some() {
                     self.dirty = true;
                     return AppAction::None;
                 }
                 if !self.composer.is_empty() {
                     self.composer.clear();
+                    self.reset_slash_popup();
                     self.dirty = true;
                 }
+                return AppAction::None;
+            }
+            (KeyCode::Up, KeyModifiers::NONE) if !self.slash_suggestions().is_empty() => {
+                let len = self.slash_suggestions().len();
+                let cur = self.slash_popup.selected.min(len - 1);
+                self.slash_popup.selected = if cur == 0 { len - 1 } else { cur - 1 };
+                self.dirty = true;
+                return AppAction::None;
+            }
+            (KeyCode::Down, KeyModifiers::NONE) if !self.slash_suggestions().is_empty() => {
+                let len = self.slash_suggestions().len();
+                let cur = self.slash_popup.selected.min(len - 1);
+                self.slash_popup.selected = (cur + 1) % len;
+                self.dirty = true;
+                return AppAction::None;
+            }
+            (KeyCode::Tab, KeyModifiers::NONE) if !self.slash_suggestions().is_empty() => {
+                let suggestions = self.slash_suggestions();
+                let idx = self.slash_popup.selected.min(suggestions.len() - 1);
+                let chosen = &suggestions[idx];
+                let completed = if chosen.takes_args {
+                    format!("{} ", chosen.command)
+                } else {
+                    chosen.command.clone()
+                };
+                self.composer.clear();
+                self.composer.insert_str(&completed);
+                self.slash_popup.selected = 0;
+                self.slash_popup.dismissed = !chosen.takes_args;
+                self.dirty = true;
                 return AppAction::None;
             }
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
@@ -2124,24 +2278,48 @@ impl AppState {
             // Composer multiline editing
             (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) || m.contains(KeyModifiers::ALT) => {
                 self.composer.insert_char('\n');
+                self.reset_slash_popup();
                 self.dirty = true;
                 return AppAction::None;
             }
             (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
                 self.composer.insert_char('\n');
+                self.reset_slash_popup();
                 self.dirty = true;
                 return AppAction::None;
             }
             (KeyCode::Enter, KeyModifiers::NONE) => {
+                let suggestions = self.slash_suggestions();
+                if !suggestions.is_empty() {
+                    let idx = self.slash_popup.selected.min(suggestions.len() - 1);
+                    let chosen = &suggestions[idx];
+                    let raw = self.composer.text().trim().to_string();
+                    if chosen.is_skill && raw != chosen.command {
+                        // Partial skill prefix: complete `/<skill-id> ` so user can add an optional prompt.
+                        let prefill = format!("{} ", chosen.command);
+                        self.composer.clear();
+                        self.composer.insert_str(&prefill);
+                        self.reset_slash_popup();
+                        self.dirty = true;
+                        return AppAction::None;
+                    }
+                    if raw != chosen.command {
+                        self.composer.clear();
+                        self.composer.insert_str(&chosen.command);
+                    }
+                }
+                self.reset_slash_popup();
                 return self.submit_composer();
             }
             (KeyCode::Backspace, _) => {
                 self.composer.backspace();
+                self.reset_slash_popup();
                 self.dirty = true;
                 return AppAction::None;
             }
             (KeyCode::Delete, _) => {
                 self.composer.delete();
+                self.reset_slash_popup();
                 self.dirty = true;
                 return AppAction::None;
             }
@@ -2168,6 +2346,7 @@ impl AppState {
             (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 self.selection = None;
                 self.composer.insert_char(c);
+                self.reset_slash_popup();
                 self.dirty = true;
                 return AppAction::None;
             }
@@ -2206,6 +2385,7 @@ impl AppState {
         }
         self.selection = None;
         self.composer.insert_str(text);
+        self.reset_slash_popup();
         self.dirty = true;
     }
 

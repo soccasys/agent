@@ -12,7 +12,8 @@ use crate::markdown::{pad_surface_line, wrap_plain_text};
 use crate::session::{SessionSummary, format_utc_compact};
 use crate::theme;
 use crate::tui::app::{
-    ActiveModal, AgentUiStatus, AppState, QuestionPromptState, filtered_model_indices,
+    ActiveModal, AgentUiStatus, AppState, QuestionPromptState, SlashSuggestion,
+    filtered_model_indices,
 };
 use crate::tui::layout::{
     self, CARD_PAD_Y, FrameLayout, PageGrid, TEXT_RAIL_OFFSET,
@@ -62,6 +63,20 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
 
     if state.active_modal.is_some() {
         draw_modal(frame, area, state);
+    } else if state.active_question.is_none()
+        && let Some(card) = layout.composer_card
+    {
+        let suggestions = state.slash_suggestions();
+        if !suggestions.is_empty() {
+            draw_slash_popup(
+                frame,
+                area,
+                layout.grid,
+                card,
+                &suggestions,
+                state.slash_popup.selected,
+            );
+        }
     }
 }
 
@@ -1499,7 +1514,7 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
         &mut lines,
         "KEYBINDINGS",
         &[
-            ("Enter", "Submit prompt or slash command"),
+            ("Enter / Tab", "Submit prompt or autocomplete /command"),
             ("Shift+Enter / Ctrl+J", "Insert newline (Alt+Enter also works)"),
             ("Esc", "Close dialog, cancel turn, or clear input"),
             ("Ctrl+C / Ctrl+D", "Cancel active turn (or quit when idle)"),
@@ -2011,6 +2026,179 @@ fn build_models_modal_lines(
     }
 
     (lines, selected_range)
+}
+
+/// Render the compact floating `/` autocomplete popup anchored directly above the composer.
+fn draw_slash_popup(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    grid: PageGrid,
+    composer_card: Rect,
+    suggestions: &[SlashSuggestion],
+    selected: usize,
+) {
+    let avail_h = composer_card.y.saturating_sub(area.y + 1);
+    if avail_h < 2 || suggestions.is_empty() {
+        return;
+    }
+
+    let visible_items = suggestions
+        .len()
+        .min(8)
+        .min(avail_h.saturating_sub(1) as usize)
+        .max(1);
+    let popup_h = (visible_items + 1) as u16;
+    let gap: u16 = if avail_h > popup_h { 1 } else { 0 };
+    let popup_y = composer_card.y.saturating_sub(popup_h + gap);
+    let popup = grid.content_rect(popup_y, popup_h);
+    if popup.width < 12 || popup.height < 2 {
+        return;
+    }
+
+    let bg = theme::BG_SURFACE;
+    let highlight_bg = Color::Rgb(0x28, 0x2d, 0x35);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Block::default().style(Style::default().bg(bg)), popup);
+    let buf = frame.buffer_mut();
+    for y in popup.y..popup.y + popup.height {
+        buf[(popup.x, y)]
+            .set_symbol("▎")
+            .set_style(Style::default().fg(theme::ACCENT_CODE).bg(bg));
+    }
+
+    let left_gutter = 2usize; // "▎ "
+    let right_pad = 1usize;
+    let inner_x = popup.x + left_gutter as u16;
+    let inner_w = (popup.width as usize)
+        .saturating_sub(left_gutter + right_pad)
+        .max(6);
+
+    let sel = selected.min(suggestions.len() - 1);
+    let start = if suggestions.len() <= visible_items {
+        0
+    } else if sel >= visible_items {
+        (sel + 1)
+            .saturating_sub(visible_items)
+            .min(suggestions.len() - visible_items)
+    } else {
+        0
+    };
+    let end = (start + visible_items).min(suggestions.len());
+
+    let cmd_col_w = suggestions[start..end]
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.command.as_str()))
+        .max()
+        .unwrap_or(8)
+        .clamp(8, (inner_w / 2).max(8));
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(popup_h as usize);
+    for (offset, item) in suggestions[start..end].iter().enumerate() {
+        let is_sel = start + offset == sel;
+        let row_bg = if is_sel { highlight_bg } else { bg };
+        let pointer = if is_sel { "▸ " } else { "  " };
+        let cmd_text = truncate_display(&item.command, cmd_col_w);
+        let cmd_w = UnicodeWidthStr::width(cmd_text.as_str());
+        let pad_after_cmd = " ".repeat(cmd_col_w.saturating_sub(cmd_w) + 2);
+
+        let mut spans = vec![
+            Span::styled(
+                pointer,
+                Style::default()
+                    .fg(if is_sel {
+                        theme::ACCENT_CODE
+                    } else {
+                        theme::FG_DIM
+                    })
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                cmd_text,
+                Style::default()
+                    .fg(theme::ACCENT_CODE)
+                    .bg(row_bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ];
+
+        let mut used_w = UnicodeWidthStr::width(pointer) + cmd_w;
+        if inner_w > used_w + 4 {
+            spans.push(Span::styled(pad_after_cmd, Style::default().bg(row_bg)));
+            used_w = UnicodeWidthStr::width(pointer) + cmd_col_w + 2;
+
+            if item.is_skill && inner_w > used_w + 10 {
+                let tag = "skill  ";
+                spans.push(Span::styled(
+                    tag,
+                    Style::default().fg(theme::ACCENT_HEADING).bg(row_bg),
+                ));
+                used_w += UnicodeWidthStr::width(tag);
+            }
+
+            let desc_avail = inner_w.saturating_sub(used_w);
+            if desc_avail >= 4 {
+                spans.push(Span::styled(
+                    truncate_display(&item.description, desc_avail),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme::FG_PRIMARY
+                        } else {
+                            theme::FG_MUTED
+                        })
+                        .bg(row_bg),
+                ));
+            }
+        }
+        lines.push(pad_surface_line(spans, inner_w, row_bg));
+    }
+
+    // Subtle footer hint row
+    let hint_left = if inner_w >= 48 {
+        "Tab complete · Enter run · ↑↓ select · Esc close"
+    } else {
+        "Tab · Enter · ↑↓ · Esc"
+    };
+    let count_right = if suggestions.len() > visible_items {
+        format!("{}/{}", sel + 1, suggestions.len())
+    } else {
+        String::new()
+    };
+    let mut footer_spans = Vec::new();
+    let count_w = UnicodeWidthStr::width(count_right.as_str());
+    let left_avail = inner_w.saturating_sub(if count_w > 0 { count_w + 2 } else { 0 });
+    let left_text = truncate_display(hint_left, left_avail);
+    let left_w = UnicodeWidthStr::width(left_text.as_str());
+    footer_spans.push(Span::styled(
+        left_text,
+        Style::default().fg(theme::FG_DIM).bg(bg),
+    ));
+    if !count_right.is_empty() && inner_w > left_w + count_w {
+        footer_spans.push(Span::styled(
+            " ".repeat(inner_w - left_w - count_w),
+            Style::default().bg(bg),
+        ));
+        footer_spans.push(Span::styled(
+            count_right,
+            Style::default().fg(theme::FG_MUTED).bg(bg),
+        ));
+    }
+    lines.push(pad_surface_line(footer_spans, inner_w, bg));
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(bg)),
+        Rect {
+            x: inner_x,
+            y: popup.y,
+            width: inner_w as u16,
+            height: popup.height,
+        },
+    );
 }
 
 fn shorten_home_path(path: &str) -> String {

@@ -1881,3 +1881,107 @@ fn models_modal_supports_startup_selection_filtering_refresh_and_mid_session_swi
     assert!(after.contains("Switched model to qwen3-coder-32b"));
     assert!(after.contains("Stripped 2 images"));
 }
+
+#[test]
+fn slash_completion_popup_filters_completes_navigates_and_dismisses_cleanly() {
+    let skills = Arc::new(SkillRegistry::from_skills(vec![Skill {
+        id: "grill-me".into(),
+        name: "Grill Me".into(),
+        description: "Pressure test design ideas".into(),
+        body: "# Grill Me".into(),
+        host_dir: std::path::PathBuf::from("/tmp/grill-me"),
+        files: vec![],
+    }]));
+
+    let mut state = AppState::with_skills(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+        skills,
+    );
+
+    // Typing `/` opens the popup listing built-ins and discovered skills.
+    state.handle_key_event(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    let suggestions = state.slash_suggestions();
+    assert!(suggestions.len() >= 10);
+    assert!(suggestions.iter().any(|s| s.command == "/model" && !s.is_skill));
+    assert!(suggestions.iter().any(|s| s.command == "/grill-me" && s.is_skill));
+
+    // Renders cleanly on standard and minimum 40x10 terminals without panicking.
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("/help"), "screen: {screen}");
+    assert!(screen.contains("/model"), "screen: {screen}");
+    assert!(screen.contains("Tab complete"), "screen: {screen}");
+
+    let mut tiny = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    tiny.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Down/Up move selection and wrap cleanly.
+    assert_eq!(state.slash_popup.selected, 0);
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(state.slash_popup.selected, 1);
+    state.handle_key_event(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.slash_popup.selected, 0);
+    state.handle_key_event(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(state.slash_popup.selected, suggestions.len() - 1);
+
+    // First Esc dismisses popup without clearing `/`; second Esc clears composer.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.slash_suggestions().is_empty());
+    assert_eq!(state.composer.text(), "/");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.composer.is_empty());
+
+    // Alias filtering: `/res` matches `/sessions` (alias `/resume`).
+    state.handle_paste("/res");
+    let res_matches = state.slash_suggestions();
+    assert!(!res_matches.is_empty());
+    assert_eq!(res_matches[0].command, "/sessions");
+
+    // Tab on `/mo` completes `/model ` (with trailing space) and closes popup automatically.
+    state.composer.clear();
+    state.handle_paste("/mo");
+    assert_eq!(state.slash_suggestions()[0].command, "/model");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Tab, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(state.composer.text(), "/model ");
+    assert!(state.slash_suggestions().is_empty());
+
+    // Enter on partial built-in `/he` executes `/help` immediately.
+    state.composer.clear();
+    state.handle_paste("/he");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(matches!(state.active_modal, Some(ActiveModal::Help { .. })));
+    state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Enter on partial skill `/gr` inserts `/grill-me ` without firing off an LLM prompt yet.
+    state.handle_paste("/gr");
+    assert_eq!(state.slash_suggestions()[0].command, "/grill-me");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(state.composer.text(), "/grill-me ");
+    assert!(state.slash_suggestions().is_empty());
+
+    // Exact `/grill-me` + Enter submits the skill turn immediately as before.
+    state.composer.clear();
+    state.handle_paste("/grill-me");
+    let act = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(act, AppAction::SubmitPrompt(_)));
+}
