@@ -1734,3 +1734,150 @@ fn sessions_tui_supports_multiselect_bulk_delete_rename_and_prune_confirmation()
         }
     );
 }
+
+#[test]
+fn models_modal_supports_startup_selection_filtering_refresh_and_mid_session_switch() {
+    use agent::llm::ModelInfo;
+
+    let models = vec![
+        ModelInfo {
+            id: "qwen3-coder-32b".into(),
+            max_model_len: Some(131_072),
+            supports_vision: Some(false),
+        },
+        ModelInfo {
+            id: "llama3.2-vision-11b".into(),
+            max_model_len: Some(65_536),
+            supports_vision: Some(true),
+        },
+        ModelInfo {
+            id: "deepseek-r1".into(),
+            max_model_len: None,
+            supports_vision: None,
+        },
+    ];
+
+    let mut state = AppState::new(
+        String::new(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.open_models_modal(models.clone(), true, false);
+
+    // Render startup-required modal on both normal and minimum 40x10 sizes without panicking.
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Select Model (3)"), "screen: {screen}");
+    assert!(screen.contains("qwen3-coder-32b"));
+    assert!(screen.contains("llama3.2-vision-11b"));
+    assert!(screen.contains("vision"));
+
+    let mut tiny = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    tiny.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Typing filters live; Esc clears filter first without quitting.
+    for ch in "vision".chars() {
+        assert_eq!(
+            state.handle_key_event(key(KeyCode::Char(ch), KeyModifiers::NONE)),
+            AppAction::None
+        );
+    }
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let filtered_screen = buffer_text(&terminal);
+    assert!(filtered_screen.contains("Select Model (1/3)"));
+    assert!(filtered_screen.contains("llama3.2-vision-11b"));
+    assert!(!filtered_screen.contains("deepseek-r1"));
+
+    // First Esc clears the filter; modal remains open.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_some());
+
+    // Ctrl+R requests model refresh.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        AppAction::RefreshModels
+    );
+    state.set_models_modal_items(models.clone());
+
+    // Second Esc in startup-required mode exits cleanly.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::Quit
+    );
+
+    // Re-open, filter to "vision", press Enter -> emits SwitchModel.
+    state.open_models_modal(models.clone(), true, false);
+    state.handle_paste("vision");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SwitchModel {
+            model: models[1].clone(),
+            lookup_metadata: false,
+        }
+    );
+    assert!(state.active_modal.is_none());
+
+    // Initial ModelSwitched updates state silently (no clutter notice on blank session).
+    state.apply_agent_event(AgentEvent::ModelSwitched {
+        model: "llama3.2-vision-11b".into(),
+        max_context_tokens: Some(65_536),
+        vision_enabled: true,
+        stripped_images: 0,
+        initial: true,
+    });
+    assert_eq!(state.model, "llama3.2-vision-11b");
+    assert_eq!(state.max_context_tokens, Some(65_536));
+    assert!(state.vision_enabled);
+    assert!(state.blocks.is_empty());
+
+    // Mid-conversation `/model` opens modal & requests RefreshModels.
+    state.handle_paste("/model");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::RefreshModels
+    );
+    assert!(matches!(state.active_modal, Some(ActiveModal::Models { required: false, loading: true, .. })));
+    // Esc closes non-required modal without quitting.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+
+    // Direct `/model qwen3-coder-32b` emits SwitchModel with lookup_metadata=true.
+    state.handle_paste("/model qwen3-coder-32b");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SwitchModel {
+            model: ModelInfo {
+                id: "qwen3-coder-32b".into(),
+                max_model_len: None,
+                supports_vision: None,
+            },
+            lookup_metadata: true,
+        }
+    );
+
+    // Mid-conversation ModelSwitched updates state and renders switch + stripped-image notices.
+    state.apply_agent_event(AgentEvent::ModelSwitched {
+        model: "qwen3-coder-32b".into(),
+        max_context_tokens: Some(131_072),
+        vision_enabled: false,
+        stripped_images: 2,
+        initial: false,
+    });
+    assert_eq!(state.model, "qwen3-coder-32b");
+    assert!(!state.vision_enabled);
+    assert_eq!(state.max_context_tokens, Some(131_072));
+
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after = buffer_text(&terminal);
+    assert!(after.contains("Switched model to qwen3-coder-32b"));
+    assert!(after.contains("Stripped 2 images"));
+}

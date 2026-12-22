@@ -29,8 +29,9 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{
     Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand,
 };
+use crate::config::ResumeTarget;
 use crate::fs_tools::WorkspaceFsTools;
-use crate::llm::LlmClient;
+use crate::llm::{LlmClient, ModelInfo};
 use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
 use crate::session::{LoadedSession, SessionStore, SessionWriter};
@@ -220,6 +221,10 @@ pub struct TuiLaunchConfig {
     pub webfetch: Option<Arc<dyn WebFetcher>>,
     pub skills: Arc<SkillRegistry>,
     pub agent_opts: AgentOptions,
+    pub vision_override: Option<bool>,
+    pub max_context_override: Option<u64>,
+    pub initial_models: Option<Vec<ModelInfo>>,
+    pub pending_resume: Option<ResumeTarget>,
     pub base_url: String,
     pub workspace: PathBuf,
     pub workspace_display: String,
@@ -250,6 +255,13 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     state.vision_enabled = launch.agent_opts.vision_enabled;
     state.session_persistence_enabled = launch.session_store.enabled();
 
+    let mut awaiting_initial_model = false;
+    if let Some(models) = launch.initial_models {
+        awaiting_initial_model = true;
+        state.open_models_modal(models, true, false);
+    }
+
+    let llm_for_models = Arc::clone(&launch.llm);
     let session_store_ui = Arc::clone(&launch.session_store);
     let workspace_ui = launch.workspace.clone();
 
@@ -280,6 +292,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
     let (q_tx, mut q_rx) = mpsc::channel::<PendingQuestion>(4);
+    let (models_tx, mut models_rx) = mpsc::channel::<Result<Vec<ModelInfo>, String>>(4);
     let prompter = Arc::new(TuiQuestionPrompter { tx: q_tx });
 
     // Shared active turn cancellation slot so Esc / Ctrl+C cancels immediately without queuing.
@@ -287,6 +300,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let worker_cancel_slot = Arc::clone(&cancel_slot);
     let session_store_agent = Arc::clone(&launch.session_store);
     let workspace_agent = launch.workspace;
+    let vision_override = launch.vision_override;
+    let max_context_override = launch.max_context_override;
+    let mut pending_resume = launch.pending_resume;
 
     let agent_handle = tokio::spawn(async move {
         let mut agent = Agent::with_toolbox(
@@ -301,6 +317,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             },
             launch.agent_opts,
         );
+        agent.set_capability_overrides(vision_override, max_context_override);
         if let Some((loaded, writer)) = resumed_for_agent {
             agent.restore_session(&loaded, session_store_agent, workspace_agent, writer);
         } else if let Some(writer) = fresh_writer_for_agent {
@@ -337,6 +354,18 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                 }
                 UiCommand::SwitchSession(id) => {
                     agent.switch_session(&id, &ev_tx).await;
+                }
+                UiCommand::SwitchModel {
+                    model,
+                    lookup_metadata,
+                    initial,
+                } => {
+                    agent
+                        .switch_model(model, lookup_metadata, initial, &ev_tx)
+                        .await;
+                    if initial && let Some(target) = pending_resume.take() {
+                        agent.resume_pending(target, &ev_tx).await;
+                    }
                 }
                 UiCommand::Shutdown => break,
             }
@@ -391,6 +420,16 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                 }
                 let _ = cmd_tx.send(UiCommand::Shutdown).await;
                 break;
+            }
+            maybe_models = models_rx.recv() => {
+                if let Some(res) = maybe_models {
+                    match res {
+                        Ok(items) => state.set_models_modal_items(items),
+                        Err(err) => state.set_models_modal_error(err),
+                    }
+                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    state.dirty = false;
+                }
             }
             maybe_q = q_rx.recv() => {
                 if let Some(pending) = maybe_q {
@@ -470,6 +509,31 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                         state.set_toast(format!("Delete failed: {err}"));
                                     }
                                 }
+                            }
+                            AppAction::RefreshModels => {
+                                let client = Arc::clone(&llm_for_models);
+                                let tx = models_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = client
+                                        .list_model_infos()
+                                        .await
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(res).await;
+                                });
+                            }
+                            AppAction::SwitchModel {
+                                model,
+                                lookup_metadata,
+                            } => {
+                                let initial = awaiting_initial_model;
+                                awaiting_initial_model = false;
+                                let _ = cmd_tx
+                                    .send(UiCommand::SwitchModel {
+                                        model,
+                                        lookup_metadata,
+                                        initial,
+                                    })
+                                    .await;
                             }
                             AppAction::CopyClipboard(text) => {
                                 let _ = write_osc52_clipboard(&text);

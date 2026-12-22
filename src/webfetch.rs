@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -85,10 +86,14 @@ impl WebFetchOutput {
 #[async_trait]
 pub trait WebFetcher: Send + Sync {
     async fn fetch(&self, args: WebFetchArgs, cancel: CancellationToken) -> WebFetchOutput;
+
+    /// Dynamically update whether raster image responses are accepted (used when switching models).
+    fn set_vision_enabled(&self, _enabled: bool) {}
 }
 
 pub struct HostWebFetcher {
     settings: WebFetchSettings,
+    vision_enabled: AtomicBool,
     http: reqwest::Client,
 }
 
@@ -109,7 +114,12 @@ impl HostWebFetcher {
         let http = builder
             .build()
             .map_err(|e| format!("failed building webfetch HTTP client: {e}"))?;
-        Ok(Self { settings, http })
+        let vision_enabled = AtomicBool::new(settings.vision_enabled);
+        Ok(Self {
+            settings,
+            vision_enabled,
+            http,
+        })
     }
 
     async fn validate_url(&self, url: &Url) -> Result<(), String> {
@@ -171,6 +181,10 @@ impl HostWebFetcher {
 
 #[async_trait]
 impl WebFetcher for HostWebFetcher {
+    fn set_vision_enabled(&self, enabled: bool) {
+        self.vision_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     async fn fetch(&self, args: WebFetchArgs, cancel: CancellationToken) -> WebFetchOutput {
         let mut current_url = match Url::parse(args.url.trim()) {
             Ok(u) => u,
@@ -258,7 +272,7 @@ impl WebFetcher for HostWebFetcher {
         let is_raster_image = media_type.starts_with("image/") && !media_type.contains("svg");
 
         if status.is_success() && is_raster_image {
-            if !self.settings.vision_enabled {
+            if !self.vision_enabled.load(Ordering::Relaxed) {
                 return WebFetchOutput::error(
                     format!(
                         "Error: '{current_url}' returned an image ({media_type}), but vision is not enabled for this session (launch with --vision if your model supports images)."

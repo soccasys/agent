@@ -285,6 +285,84 @@ pub trait LlmClient: Send + Sync {
     ) -> Result<DeltaStream, LlmError>;
 }
 
+/// Outcome of startup model discovery via `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelResolution {
+    /// A single model was resolved (explicitly configured, only model served, or matched a preferred session model).
+    Resolved(ModelInfo),
+    /// Multiple models are available and none was explicitly configured or auto-matched.
+    Choose(Vec<ModelInfo>),
+}
+
+/// Complete vision probing for a selected `ModelInfo` when vision is not explicitly pinned and
+/// `/v1/models` did not advertise multimodal support.
+pub async fn finalize_model_info(
+    client: &dyn LlmClient,
+    mut info: ModelInfo,
+    probe_vision: bool,
+) -> ModelInfo {
+    if probe_vision && info.supports_vision.is_none() {
+        info.supports_vision = client.probe_vision_support(&info.id).await;
+    }
+    info
+}
+
+/// Best-effort metadata lookup + optional vision probe for an explicit model ID (used by `--model`
+/// and `/model <id>`).
+pub async fn lookup_model_info(
+    client: &dyn LlmClient,
+    model_id: &str,
+    probe_vision: bool,
+) -> ModelInfo {
+    let found = client
+        .list_model_infos()
+        .await
+        .ok()
+        .and_then(|infos| infos.into_iter().find(|i| i.id == model_id));
+    let info = ModelInfo {
+        id: model_id.to_string(),
+        max_model_len: found.as_ref().and_then(|i| i.max_model_len),
+        supports_vision: found.as_ref().and_then(|i| i.supports_vision),
+    };
+    finalize_model_info(client, info, probe_vision).await
+}
+
+/// Resolve an explicit model, auto-select a single served model (or a matching `preferred` model
+/// such as a resumed session's saved model), or return all available models for interactive
+/// selection when multiple models are offered.
+pub async fn resolve_or_list_models(
+    client: &dyn LlmClient,
+    configured: Option<&str>,
+    preferred: Option<&str>,
+    base_url: &str,
+    probe_vision: bool,
+) -> Result<ModelResolution, LlmError> {
+    if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
+        let info = lookup_model_info(client, m, probe_vision).await;
+        return Ok(ModelResolution::Resolved(info));
+    }
+
+    let models = client.list_model_infos().await?;
+    match models.as_slice() {
+        [] => Err(LlmError::NoModels {
+            url: format!("{}/models", base_url.trim_end_matches('/')),
+        }),
+        [only] => {
+            let info = finalize_model_info(client, only.clone(), probe_vision).await;
+            Ok(ModelResolution::Resolved(info))
+        }
+        many => {
+            if let Some(pref) = preferred.filter(|s| !s.trim().is_empty())
+                && let Some(matched) = many.iter().find(|m| m.id == pref)
+            {
+                let info = finalize_model_info(client, matched.clone(), probe_vision).await;
+                return Ok(ModelResolution::Resolved(info));
+            }
+            Ok(ModelResolution::Choose(models))
+        }
+    }
+}
+
 /// Resolve an explicit model or auto-discover via `GET /v1/models`, returning model ID,
 /// optional server-advertised `max_model_len`, and optional `supports_vision` capability
 /// (falling back to a zero-inference `/tokenize` probe when `/v1/models` omits vision metadata).
@@ -293,43 +371,16 @@ pub async fn resolve_model_info(
     configured: Option<&str>,
     base_url: &str,
 ) -> Result<ModelInfo, LlmError> {
-    let mut info = if let Some(m) = configured.filter(|s| !s.trim().is_empty()) {
-        // Best-effort metadata lookup to learn max_model_len and vision support even when --model is explicit.
-        let found = client
-            .list_model_infos()
-            .await
-            .ok()
-            .and_then(|infos| infos.into_iter().find(|i| i.id == m));
-        ModelInfo {
-            id: m.to_string(),
-            max_model_len: found.as_ref().and_then(|i| i.max_model_len),
-            supports_vision: found.as_ref().and_then(|i| i.supports_vision),
-        }
-    } else {
-        let models = client.list_model_infos().await?;
-        match models.as_slice() {
-            [] => {
-                return Err(LlmError::NoModels {
-                    url: format!("{}/models", base_url.trim_end_matches('/')),
-                });
-            }
-            [only] => only.clone(),
-            many => {
-                return Err(LlmError::MultipleModels {
-                    models: many
-                        .iter()
-                        .map(|m| m.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                });
-            }
-        }
-    };
-
-    if info.supports_vision.is_none() {
-        info.supports_vision = client.probe_vision_support(&info.id).await;
+    match resolve_or_list_models(client, configured, None, base_url, true).await? {
+        ModelResolution::Resolved(info) => Ok(info),
+        ModelResolution::Choose(many) => Err(LlmError::MultipleModels {
+            models: many
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        }),
     }
-    Ok(info)
 }
 
 /// Resolve an explicit model or auto-discover via `GET /v1/models`.
@@ -1326,6 +1377,114 @@ mod tests {
         assert!(
             msg.contains("connection closed") || msg.contains("Connection reset") || msg.contains("client error"),
             "missing underlying hyper/OS cause chain: {msg}"
+        );
+    }
+
+    struct MockModelLlm {
+        models: Vec<ModelInfo>,
+        probed: std::sync::Mutex<Vec<String>>,
+        probe_result: Option<bool>,
+    }
+
+    #[async_trait]
+    impl LlmClient for MockModelLlm {
+        async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+            Ok(self.models.iter().map(|m| m.id.clone()).collect())
+        }
+
+        async fn list_model_infos(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            Ok(self.models.clone())
+        }
+
+        async fn probe_vision_support(&self, model: &str) -> Option<bool> {
+            self.probed.lock().unwrap().push(model.to_string());
+            self.probe_result
+        }
+
+        async fn chat_stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<DeltaStream, LlmError> {
+            Err(LlmError::Cancelled)
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_or_list_models_handles_multi_model_preferred_and_lazy_probe() {
+        let multi = MockModelLlm {
+            models: vec![
+                ModelInfo {
+                    id: "qwen3-coder".into(),
+                    max_model_len: Some(131_072),
+                    supports_vision: None,
+                },
+                ModelInfo {
+                    id: "llama3-vision".into(),
+                    max_model_len: Some(65_536),
+                    supports_vision: Some(true),
+                },
+            ],
+            probed: std::sync::Mutex::new(Vec::new()),
+            probe_result: Some(false),
+        };
+
+        // Multiple models without configured/preferred returns Choose without probing every model.
+        let res = resolve_or_list_models(&multi, None, None, "http://localhost:8000/v1", true)
+            .await
+            .unwrap();
+        assert!(matches!(res, ModelResolution::Choose(ref items) if items.len() == 2));
+        assert!(multi.probed.lock().unwrap().is_empty());
+
+        // Preferred resumed session model auto-resolves and probes only that model.
+        let res_pref = resolve_or_list_models(
+            &multi,
+            None,
+            Some("qwen3-coder"),
+            "http://localhost:8000/v1",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res_pref,
+            ModelResolution::Resolved(ModelInfo {
+                id: "qwen3-coder".into(),
+                max_model_len: Some(131_072),
+                supports_vision: Some(false),
+            })
+        );
+        assert_eq!(*multi.probed.lock().unwrap(), vec!["qwen3-coder".to_string()]);
+
+        // Missing preferred model falls back to Choose.
+        let res_missing = resolve_or_list_models(
+            &multi,
+            None,
+            Some("retired-model"),
+            "http://localhost:8000/v1",
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res_missing, ModelResolution::Choose(ref items) if items.len() == 2));
+
+        // Explicit configured model always resolves (even if not in /v1/models).
+        let res_explicit = resolve_or_list_models(
+            &multi,
+            Some("custom-alias"),
+            None,
+            "http://localhost:8000/v1",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res_explicit,
+            ModelResolution::Resolved(ModelInfo {
+                id: "custom-alias".into(),
+                max_model_len: None,
+                supports_vision: None,
+            })
         );
     }
 }

@@ -140,16 +140,16 @@ pub fn prune_images_in_history(messages: &mut [ChatMessage], max_images: usize) 
     replaced
 }
 
-/// Strip all `ImageUrl` parts before running tool-free context compaction so summarization
-/// never wastes vision tokens or violates server `--limit-mm-per-prompt` ceilings.
-pub fn strip_images_for_compaction(messages: &mut [ChatMessage]) -> usize {
+/// Strip all `ImageUrl` parts in `messages`, replacing each with `placeholder` text and
+/// collapsing text-only multipart messages back into plain strings. Returns stripped count.
+pub fn strip_images_with_placeholder(messages: &mut [ChatMessage], placeholder: &str) -> usize {
     let mut stripped = 0usize;
     for msg in messages.iter_mut() {
         if let Some(MessageContent::Parts(parts)) = &mut msg.content {
             for part in parts.iter_mut() {
                 if matches!(part, ContentPart::ImageUrl { .. }) {
                     *part = ContentPart::Text {
-                        text: "[Image data omitted during compaction]".to_string(),
+                        text: placeholder.to_string(),
                     };
                     stripped += 1;
                 }
@@ -158,6 +158,12 @@ pub fn strip_images_for_compaction(messages: &mut [ChatMessage]) -> usize {
         collapse_text_only_parts(msg);
     }
     stripped
+}
+
+/// Strip all `ImageUrl` parts before running tool-free context compaction so summarization
+/// never wastes vision tokens or violates server `--limit-mm-per-prompt` ceilings.
+pub fn strip_images_for_compaction(messages: &mut [ChatMessage]) -> usize {
+    strip_images_with_placeholder(messages, "[Image data omitted during compaction]")
 }
 
 fn extract_attachment_source(caption: &str) -> Option<String> {

@@ -7,10 +7,13 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::llm::ModelInfo;
 use crate::markdown::{pad_surface_line, wrap_plain_text};
 use crate::session::{SessionSummary, format_utc_compact};
 use crate::theme;
-use crate::tui::app::{ActiveModal, AgentUiStatus, AppState, QuestionPromptState};
+use crate::tui::app::{
+    ActiveModal, AgentUiStatus, AppState, QuestionPromptState, filtered_model_indices,
+};
 use crate::tui::layout::{
     self, CARD_PAD_Y, FrameLayout, PageGrid, TEXT_RAIL_OFFSET,
 };
@@ -534,6 +537,13 @@ fn draw_composer(
             ),
             Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
         ],
+        AgentUiStatus::SwitchingModel(model) => {
+            let short = truncate_display(model, 40);
+            vec![Span::styled(
+                format!("Switching model to {short}…"),
+                Style::default().fg(theme::ACCENT_YELLOW).bg(bg),
+            )]
+        }
         AgentUiStatus::AwaitingQuestion => vec![
             Span::styled(
                 "Awaiting answer…",
@@ -960,6 +970,7 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Some(ActiveModal::Help { .. }) => theme::ACCENT_BLUE,
         Some(ActiveModal::Skills { .. }) => theme::ACCENT_CODE,
         Some(ActiveModal::Sessions { .. }) => theme::ACCENT_HEADING,
+        Some(ActiveModal::Models { .. }) => theme::ACCENT_BLUE,
         None => return,
     };
 
@@ -987,6 +998,28 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             items,
             state.current_session_id.as_deref(),
             *selected,
+            inner_w,
+            bg,
+        ),
+        Some(ActiveModal::Models {
+            items,
+            filter,
+            selected,
+            required,
+            loading,
+            error,
+            ..
+        }) => build_models_modal_lines(
+            items,
+            filter,
+            if *required {
+                None
+            } else {
+                Some(state.model.as_str())
+            },
+            *selected,
+            *loading,
+            error.as_deref(),
             inner_w,
             bg,
         ),
@@ -1086,6 +1119,32 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             *scroll = (*scroll).min(max_scroll);
             *scroll
         }
+        Some(ActiveModal::Models {
+            items,
+            filter,
+            selected,
+            scroll,
+            follow_selected,
+            ..
+        }) => {
+            let filtered_len = filtered_model_indices(items, filter).len();
+            if filtered_len > 0 {
+                *selected = (*selected).min(filtered_len - 1);
+            } else {
+                *selected = 0;
+            }
+            if *follow_selected
+                && let Some((sel_start, sel_end)) = selected_range
+            {
+                if sel_start < *scroll {
+                    *scroll = sel_start;
+                } else if sel_end > *scroll + body_h {
+                    *scroll = sel_end.saturating_sub(body_h).min(sel_start);
+                }
+            }
+            *scroll = (*scroll).min(max_scroll);
+            *scroll
+        }
         None => 0,
     };
 
@@ -1140,6 +1199,66 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             if inner_w >= 36 {
                 spans.push(Span::styled(
                     "  ·  This workspace",
+                    Style::default().fg(theme::FG_DIM).bg(bg),
+                ));
+            }
+            spans
+        }
+        Some(ActiveModal::Models {
+            items,
+            filter,
+            required,
+            loading,
+            ..
+        }) => {
+            let title = if *required { "Select Model" } else { "Models" };
+            let mut spans = vec![Span::styled(
+                title,
+                Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            let matched = filtered_model_indices(items, filter).len();
+            if !items.is_empty() {
+                let count_label = if filter.trim().is_empty() {
+                    format!(" ({})", items.len())
+                } else {
+                    format!(" ({matched}/{})", items.len())
+                };
+                spans.push(Span::styled(
+                    count_label,
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                ));
+            }
+            if *loading {
+                spans.push(Span::styled(
+                    "  ·  Loading…",
+                    Style::default().fg(theme::ACCENT_YELLOW).bg(bg),
+                ));
+            } else if !filter.is_empty() {
+                let used: usize = spans
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                    .sum();
+                let avail = inner_w.saturating_sub(used + 5);
+                if avail >= 4 {
+                    spans.push(Span::styled(
+                        "  / ",
+                        Style::default().fg(theme::FG_DIM).bg(bg),
+                    ));
+                    spans.push(Span::styled(
+                        truncate_display(filter, avail),
+                        Style::default().fg(theme::FG_BRIGHT).bg(bg),
+                    ));
+                    spans.push(Span::styled(
+                        "▎",
+                        Style::default().fg(accent).bg(bg),
+                    ));
+                }
+            } else if inner_w >= 40 {
+                spans.push(Span::styled(
+                    "  ·  Type to filter",
                     Style::default().fg(theme::FG_DIM).bg(bg),
                 ));
             }
@@ -1241,6 +1360,28 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ("Esc close".to_string(), theme::FG_DIM)
             }
         }
+        Some(ActiveModal::Models {
+            filter, required, ..
+        }) => {
+            let hint = if !filter.is_empty() {
+                if inner_w >= 54 {
+                    "↑↓ select · Enter pick · Esc clear filter · Ctrl+R refresh".to_string()
+                } else {
+                    "↑↓ · Enter · Esc clear · ^R refresh".to_string()
+                }
+            } else if *required {
+                if inner_w >= 56 {
+                    "Type to filter · ↑↓ select · Enter pick · Ctrl+R refresh · Esc quit".to_string()
+                } else {
+                    "Filter · ↑↓ · Enter · ^R · Esc quit".to_string()
+                }
+            } else if inner_w >= 56 {
+                "Type to filter · ↑↓ select · Enter switch · Ctrl+R refresh · Esc close".to_string()
+            } else {
+                "Filter · ↑↓ · Enter · ^R · Esc".to_string()
+            };
+            (hint, theme::FG_DIM)
+        }
         None => ("Esc close".to_string(), theme::FG_DIM),
     };
     frame.render_widget(
@@ -1337,6 +1478,7 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
         "SLASH COMMANDS",
         &[
             ("/help", "Open this help dialog"),
+            ("/model [id]", "Browse or switch the active LLM model"),
             ("/skills", "Browse and insert discovered skills"),
             ("/sessions", "Browse, switch, or delete saved sessions"),
             ("/continue", "Resume an interrupted turn directly"),
@@ -1703,6 +1845,165 @@ fn build_sessions_modal_lines(
             ));
         }
 
+        let row_end = lines.len();
+        if is_sel {
+            selected_range = Some((row_start, row_end));
+        }
+    }
+
+    (lines, selected_range)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_models_modal_lines(
+    items: &[ModelInfo],
+    filter: &str,
+    current_model: Option<&str>,
+    selected: usize,
+    loading: bool,
+    error: Option<&str>,
+    inner_w: usize,
+    bg: Color,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let mut lines = Vec::new();
+    let pad_style = Style::default().bg(bg);
+
+    if let Some(err) = error {
+        for wline in wrap_plain_text(
+            &format!("Error: {err}"),
+            inner_w,
+            "",
+            pad_style,
+            Style::default().fg(theme::ACCENT_RED).bg(bg),
+        ) {
+            lines.push(pad_surface_line(
+                vec![Span::styled(
+                    wline.to_string(),
+                    Style::default().fg(theme::ACCENT_RED).bg(bg),
+                )],
+                inner_w,
+                bg,
+            ));
+        }
+        if !items.is_empty() {
+            lines.push(pad_surface_line(vec![], inner_w, bg));
+        }
+    }
+
+    if loading && items.is_empty() {
+        lines.push(pad_surface_line(
+            vec![Span::styled(
+                "Fetching available models from endpoint…",
+                Style::default().fg(theme::FG_MUTED).bg(bg),
+            )],
+            inner_w,
+            bg,
+        ));
+        return (lines, None);
+    }
+
+    if items.is_empty() {
+        lines.push(pad_surface_line(
+            vec![Span::styled(
+                "No models returned by endpoint. Press Ctrl+R to retry.",
+                Style::default().fg(theme::FG_MUTED).bg(bg),
+            )],
+            inner_w,
+            bg,
+        ));
+        return (lines, None);
+    }
+
+    let filtered = filtered_model_indices(items, filter);
+    if filtered.is_empty() {
+        lines.push(pad_surface_line(
+            vec![Span::styled(
+                truncate_display(&format!("No models match \"{filter}\"."), inner_w),
+                Style::default().fg(theme::FG_MUTED).bg(bg),
+            )],
+            inner_w,
+            bg,
+        ));
+        return (lines, None);
+    }
+
+    let sel_clamped = selected.min(filtered.len() - 1);
+    let highlight_bg = Color::Rgb(0x28, 0x2d, 0x35);
+    let mut selected_range = None;
+
+    for (pos, &idx) in filtered.iter().enumerate() {
+        let item = &items[idx];
+        let is_sel = pos == sel_clamped;
+        let is_current = current_model.is_some_and(|c| !c.is_empty() && c == item.id);
+        let row_start = lines.len();
+        let row_bg = if is_sel { highlight_bg } else { bg };
+        let pointer = if is_sel { "▸ " } else { "  " };
+
+        let mut badges: Vec<(String, Color)> = Vec::new();
+        if is_current {
+            badges.push((" (current)".to_string(), theme::ACCENT_BLUE));
+        }
+        if item.supports_vision == Some(true) {
+            badges.push((" · vision".to_string(), theme::ACCENT_CODE));
+        }
+        if let Some(ctx) = item.max_model_len {
+            let ctx_label = if ctx >= 1_000 {
+                format!(" · {}k", ctx / 1_000)
+            } else {
+                format!(" · {ctx}")
+            };
+            badges.push((ctx_label, theme::FG_DIM));
+        }
+
+        let badges_w: usize = badges
+            .iter()
+            .map(|(s, _)| UnicodeWidthStr::width(s.as_str()))
+            .sum();
+        let pointer_w = UnicodeWidthStr::width(pointer);
+        let show_badges = inner_w > pointer_w + badges_w + 10;
+        let id_max_w = if show_badges {
+            inner_w.saturating_sub(pointer_w + badges_w)
+        } else {
+            inner_w.saturating_sub(pointer_w)
+        }
+        .max(4);
+
+        let mut row_spans = vec![
+            Span::styled(
+                pointer,
+                Style::default()
+                    .fg(if is_sel {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::FG_DIM
+                    })
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_display(&item.id, id_max_w),
+                Style::default()
+                    .fg(if is_sel {
+                        theme::FG_BRIGHT
+                    } else {
+                        theme::FG_PRIMARY
+                    })
+                    .bg(row_bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ];
+
+        if show_badges {
+            for (label, color) in badges {
+                row_spans.push(Span::styled(label, Style::default().fg(color).bg(row_bg)));
+            }
+        }
+
+        lines.push(pad_surface_line(row_spans, inner_w, row_bg));
         let row_end = lines.len();
         if is_sel {
             selected_range = Some((row_start, row_end));

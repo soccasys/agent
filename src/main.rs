@@ -6,7 +6,7 @@ use clap::Parser;
 use agent::agent::AgentOptions;
 use agent::config::{AppConfig, CliArgs, CliCommand, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
-use agent::llm::{OpenAiClient, resolve_model_info};
+use agent::llm::{ModelResolution, OpenAiClient, resolve_or_list_models};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
 use agent::session::{
@@ -186,13 +186,41 @@ fn main() -> anyhow::Result<()> {
                 .context("failed to initialize LLM HTTP client")?,
         );
 
-        let model_info = resolve_model_info(
+        // When resuming without an explicit --model, prefer the saved session's model if still served.
+        let preferred_model = if cfg.llm.model.is_none()
+            && let Some(target) = &cfg.resume
+        {
+            session_store.list_sessions(&cfg.workspace).ok().and_then(|items| {
+                let matched = match target {
+                    ResumeTarget::Latest => items.into_iter().find(|s| !s.active),
+                    ResumeTarget::Id(id) => items.into_iter().find(|s| s.id == *id),
+                };
+                matched.map(|s| s.model).filter(|m| !m.trim().is_empty())
+            })
+        } else {
+            None
+        };
+
+        let resolution = resolve_or_list_models(
             llm_client.as_ref(),
             cfg.llm.model.as_deref(),
+            preferred_model.as_deref(),
             &cfg.llm.base_url,
+            cfg.llm.vision.is_none(),
         )
         .await
         .context("failed to resolve model from LLM server")?;
+
+        let (initial_model_id, initial_max_model_len, initial_supports_vision, initial_models) =
+            match resolution {
+                ModelResolution::Resolved(info) => (
+                    info.id,
+                    info.max_model_len,
+                    info.supports_vision,
+                    None,
+                ),
+                ModelResolution::Choose(models) => (String::new(), None, None, Some(models)),
+            };
 
         let sandbox = SandboxHost::new(cfg.workspace.clone(), cfg.sandbox.clone())
             .context("failed to initialize native Linux sandbox")?;
@@ -207,7 +235,7 @@ fn main() -> anyhow::Result<()> {
         let vision_enabled = cfg
             .llm
             .vision
-            .or(model_info.supports_vision)
+            .or(initial_supports_vision)
             .unwrap_or(false);
         cfg.webfetch.vision_enabled = vision_enabled;
         cfg.webfetch.image_limits = agent::images::ImageLimits::for_webfetch(
@@ -225,10 +253,10 @@ fn main() -> anyhow::Result<()> {
             None
         };
 
-        let max_context_tokens = cfg.agent.max_context_tokens.or(model_info.max_model_len);
+        let max_context_tokens = cfg.agent.max_context_tokens.or(initial_max_model_len);
 
         let agent_opts = AgentOptions {
-            model: model_info.id,
+            model: initial_model_id,
             system_prompt: cfg.llm.system_prompt,
             temperature: cfg.llm.temperature,
             max_tokens: cfg.llm.max_tokens,
@@ -242,28 +270,35 @@ fn main() -> anyhow::Result<()> {
             max_images_in_context: cfg.agent.max_images_in_context,
         };
 
-        // Resolve and lock any requested `--resume` session before entering the alternate screen.
-        let resumed_session = match &cfg.resume {
-            None => None,
-            Some(ResumeTarget::Latest) => Some(
-                session_store
-                    .open_latest_session(
-                        &cfg.workspace,
-                        &agent_opts.system_prompt,
-                        vision_enabled,
-                    )
-                    .context("failed to resume latest session")?,
-            ),
-            Some(ResumeTarget::Id(id)) => Some(
-                session_store
-                    .open_session(
-                        &cfg.workspace,
-                        id,
-                        &agent_opts.system_prompt,
-                        vision_enabled,
-                    )
-                    .with_context(|| format!("failed to resume session '{id}'"))?,
-            ),
+        // Resolve and lock any requested `--resume` session before entering the alternate screen
+        // when the model is already resolved; otherwise defer until the startup picker selects one
+        // so image hydration matches the chosen model's vision capability.
+        let (resumed_session, pending_resume) = if initial_models.is_some() {
+            (None, cfg.resume.clone())
+        } else {
+            let opened = match &cfg.resume {
+                None => None,
+                Some(ResumeTarget::Latest) => Some(
+                    session_store
+                        .open_latest_session(
+                            &cfg.workspace,
+                            &agent_opts.system_prompt,
+                            vision_enabled,
+                        )
+                        .context("failed to resume latest session")?,
+                ),
+                Some(ResumeTarget::Id(id)) => Some(
+                    session_store
+                        .open_session(
+                            &cfg.workspace,
+                            id,
+                            &agent_opts.system_prompt,
+                            vision_enabled,
+                        )
+                        .with_context(|| format!("failed to resume session '{id}'"))?,
+                ),
+            };
+            (opened, None)
         };
 
         let workspace_display = cfg.workspace.display().to_string();
@@ -275,6 +310,10 @@ fn main() -> anyhow::Result<()> {
             webfetch,
             skills,
             agent_opts,
+            vision_override: cfg.llm.vision,
+            max_context_override: cfg.agent.max_context_tokens,
+            initial_models,
+            pending_resume,
             base_url: cfg.llm.base_url,
             workspace: cfg.workspace,
             workspace_display,

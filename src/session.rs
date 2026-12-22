@@ -425,6 +425,9 @@ pub trait SessionWriter: Send + Sync {
     /// Returns true once at least one user turn has been durably written to disk.
     fn has_persisted_turns(&self) -> bool;
 
+    /// Update the recorded model name for an uninitialized lazy writer (before first write).
+    fn set_model(&mut self, _model: &str) {}
+
     /// Append a domain record and flush immediately to disk.
     fn append(&mut self, record: &SessionRecord) -> Result<(), SessionError>;
 }
@@ -800,6 +803,13 @@ impl SessionWriter for JsonlSessionWriter {
 
     fn has_persisted_turns(&self) -> bool {
         self.persisted_turns
+    }
+
+    fn set_model(&mut self, model: &str) {
+        if !self.initialized {
+            self.model = model.to_string();
+            self.meta.model = model.to_string();
+        }
     }
 
     fn append(&mut self, record: &SessionRecord) -> Result<(), SessionError> {

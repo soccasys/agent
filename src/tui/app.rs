@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::{AgentEvent, PromptSubmission};
+use crate::llm::ModelInfo;
 use crate::markdown::{
     BlockRenderCache, pad_surface_line, render_markdown_with_rail, wrap_plain_text_padded,
 };
@@ -30,6 +31,7 @@ pub enum AgentUiStatus {
     FetchingWeb(String),
     Exploring(String),
     Compacting,
+    SwitchingModel(String),
     AwaitingQuestion,
 }
 
@@ -75,6 +77,11 @@ pub enum AppAction {
     OpenSessionsModal,
     SwitchSession(String),
     DeleteSession(String),
+    RefreshModels,
+    SwitchModel {
+        model: ModelInfo,
+        lookup_metadata: bool,
+    },
     CopyClipboard(String),
     Quit,
 }
@@ -1363,6 +1370,38 @@ pub enum ActiveModal {
         follow_selected: bool,
         confirm_delete: Option<String>,
     },
+    /// Interactive model picker/switcher (startup when >1 models, or `/model`).
+    Models {
+        items: Vec<ModelInfo>,
+        filter: String,
+        selected: usize,
+        scroll: usize,
+        follow_selected: bool,
+        required: bool,
+        loading: bool,
+        error: Option<String>,
+    },
+}
+
+/// Filter `items` by case-insensitive substring on `id`, ranking prefix matches ahead of
+/// non-prefix substring matches while preserving server order within each tier.
+pub fn filtered_model_indices(items: &[ModelInfo], filter: &str) -> Vec<usize> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut prefix = Vec::new();
+    let mut substring = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let lower = item.id.to_ascii_lowercase();
+        if lower.starts_with(&q) {
+            prefix.push(idx);
+        } else if lower.contains(&q) {
+            substring.push(idx);
+        }
+    }
+    prefix.extend(substring);
+    prefix
 }
 
 pub struct AppState {
@@ -1474,6 +1513,91 @@ impl AppState {
     /// captured during the most recent `AppAction::SubmitPrompt`.
     pub fn take_prompt_submission(&mut self) -> Option<PromptSubmission> {
         self.last_prompt_submission.take()
+    }
+
+    pub fn open_models_modal(&mut self, items: Vec<ModelInfo>, required: bool, loading: bool) {
+        self.selection = None;
+        self.last_modal_total_lines = 0;
+        let selected = items
+            .iter()
+            .position(|m| !self.model.is_empty() && m.id == self.model)
+            .unwrap_or(0);
+        let follow = !items.is_empty();
+        self.active_modal = Some(ActiveModal::Models {
+            items,
+            filter: String::new(),
+            selected,
+            scroll: 0,
+            follow_selected: follow,
+            required,
+            loading,
+            error: None,
+        });
+        self.dirty = true;
+    }
+
+    pub fn set_models_modal_items(&mut self, items: Vec<ModelInfo>) {
+        if let Some(ActiveModal::Models {
+            items: existing,
+            filter,
+            selected,
+            scroll,
+            follow_selected,
+            loading,
+            error,
+            ..
+        }) = &mut self.active_modal
+        {
+            let prev_id = filtered_model_indices(existing, filter)
+                .get(*selected)
+                .and_then(|&idx| existing.get(idx))
+                .map(|m| m.id.clone());
+            *existing = items;
+            *loading = false;
+            *error = None;
+            let filtered = filtered_model_indices(existing, filter);
+            if filtered.is_empty() {
+                *selected = 0;
+                *scroll = 0;
+                *follow_selected = false;
+            } else if let Some(target_id) = prev_id.as_deref()
+                && let Some(pos) = filtered.iter().position(|&idx| existing[idx].id == target_id)
+            {
+                *selected = pos;
+                *follow_selected = true;
+            } else if !self.model.is_empty()
+                && let Some(pos) = filtered
+                    .iter()
+                    .position(|&idx| existing[idx].id == self.model)
+            {
+                *selected = pos;
+                *follow_selected = true;
+            } else {
+                *selected = (*selected).min(filtered.len() - 1);
+                *follow_selected = true;
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_models_modal_error(&mut self, err: String) {
+        if let Some(ActiveModal::Models {
+            items,
+            required,
+            loading,
+            error,
+            ..
+        }) = &mut self.active_modal
+        {
+            *loading = false;
+            if !*required && items.is_empty() {
+                self.active_modal = None;
+                self.set_toast(format!("Failed to list models: {err}"));
+            } else {
+                *error = Some(err);
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn open_sessions_modal(&mut self, items: Vec<SessionSummary>) {
@@ -1695,7 +1819,8 @@ impl AppState {
             | AgentUiStatus::RunningBash(_)
             | AgentUiStatus::FetchingWeb(_)
             | AgentUiStatus::Exploring(_)
-            | AgentUiStatus::Compacting => TerminalTitleState::Working,
+            | AgentUiStatus::Compacting
+            | AgentUiStatus::SwitchingModel(_) => TerminalTitleState::Working,
         }
     }
 
@@ -2053,7 +2178,25 @@ impl AppState {
 
     pub fn handle_paste(&mut self, text: &str) {
         self.acknowledge_terminal_title();
-        if self.active_modal.is_some() {
+        if let Some(modal) = &mut self.active_modal {
+            if let ActiveModal::Models {
+                items,
+                filter,
+                selected,
+                scroll,
+                follow_selected,
+                ..
+            } = modal
+            {
+                let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !cleaned.is_empty() {
+                    filter.push_str(&cleaned);
+                    *selected = 0;
+                    *scroll = 0;
+                    *follow_selected = !filtered_model_indices(items, filter).is_empty();
+                    self.dirty = true;
+                }
+            }
             return;
         }
         if let Some(q) = &mut self.active_question {
@@ -2078,6 +2221,159 @@ impl AppState {
         };
         let page_step = self.last_modal_viewport_height.saturating_sub(2).max(3);
         let skill_count = self.skills.len();
+
+        // Handle Models modal input before generic modal dispatch because typing filters live.
+        if let ActiveModal::Models {
+            items,
+            filter,
+            selected,
+            scroll,
+            follow_selected,
+            required,
+            loading,
+            error,
+        } = modal
+        {
+            let filtered = filtered_model_indices(items, filter);
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => {
+                    if !filter.is_empty() {
+                        filter.clear();
+                        *selected = 0;
+                        *scroll = 0;
+                        *follow_selected = !items.is_empty();
+                        self.dirty = true;
+                        return AppAction::None;
+                    }
+                    if *required {
+                        return AppAction::Quit;
+                    }
+                    self.active_modal = None;
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                    *loading = true;
+                    *error = None;
+                    self.dirty = true;
+                    return AppAction::RefreshModels;
+                }
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                    if !filter.is_empty() {
+                        filter.clear();
+                        *selected = 0;
+                        *scroll = 0;
+                        *follow_selected = !items.is_empty();
+                        self.dirty = true;
+                    }
+                    return AppAction::None;
+                }
+                (KeyCode::Backspace, _) => {
+                    if filter.pop().is_some() {
+                        *selected = 0;
+                        *scroll = 0;
+                        *follow_selected = !filtered_model_indices(items, filter).is_empty();
+                        self.dirty = true;
+                    }
+                    return AppAction::None;
+                }
+                (KeyCode::Up, _) => {
+                    if !filtered.is_empty() && *selected > 0 {
+                        *selected -= 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(1);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::Down, _) => {
+                    if !filtered.is_empty() && *selected + 1 < filtered.len() {
+                        *selected += 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + 1).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::PageUp, _) => {
+                    if !filtered.is_empty() {
+                        let item_step = (self.last_modal_viewport_height / 2).max(1);
+                        *selected = selected.saturating_sub(item_step);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(page_step);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::PageDown, _) => {
+                    if !filtered.is_empty() {
+                        let item_step = (self.last_modal_viewport_height / 2).max(1);
+                        *selected = (*selected + item_step).min(filtered.len() - 1);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + page_step).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::Home, _) => {
+                    *selected = 0;
+                    *scroll = 0;
+                    *follow_selected = !filtered.is_empty();
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::End, _) => {
+                    if !filtered.is_empty() {
+                        *selected = filtered.len() - 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = max_scroll;
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                (KeyCode::Enter, _) => {
+                    if let Some(&idx) = filtered.get(*selected)
+                        && let Some(chosen) = items.get(idx).cloned()
+                    {
+                        let is_required = *required;
+                        if !is_required && chosen.id == self.model {
+                            self.active_modal = None;
+                            self.set_toast(format!("Already using {}", chosen.id));
+                            return AppAction::None;
+                        }
+                        self.active_modal = None;
+                        self.status = AgentUiStatus::SwitchingModel(chosen.id.clone());
+                        self.dirty = true;
+                        return AppAction::SwitchModel {
+                            model: chosen,
+                            lookup_metadata: false,
+                        };
+                    }
+                    return AppAction::None;
+                }
+                (KeyCode::Char(ch), m)
+                    if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                {
+                    filter.push(ch);
+                    *selected = 0;
+                    *scroll = 0;
+                    *follow_selected = !filtered_model_indices(items, filter).is_empty();
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                _ => return AppAction::None,
+            }
+        }
 
         // Intercept delete confirmation inside the Sessions modal before normal navigation.
         if let ActiveModal::Sessions { confirm_delete, .. } = modal
@@ -2142,6 +2438,7 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::Down, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -2178,6 +2475,7 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::PageUp, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -2216,6 +2514,7 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::PageDown, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -2254,6 +2553,7 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::Home, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -2282,6 +2582,7 @@ impl AppState {
                     *follow_selected = !items.is_empty();
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::End, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -2318,6 +2619,7 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Models { .. } => {}
             },
             (KeyCode::Char('d'), KeyModifiers::NONE) | (KeyCode::Delete, _) => {
                 if let ActiveModal::Sessions {
@@ -2368,7 +2670,7 @@ impl AppState {
                         }
                     }
                 }
-                ActiveModal::Help { .. } => {}
+                ActiveModal::Help { .. } | ActiveModal::Models { .. } => {}
             },
             _ => {}
         }
@@ -2399,6 +2701,11 @@ impl AppState {
                 ..
             }
             | ActiveModal::Sessions {
+                scroll,
+                follow_selected,
+                ..
+            }
+            | ActiveModal::Models {
                 scroll,
                 follow_selected,
                 ..
@@ -2674,6 +2981,32 @@ impl AppState {
                     self.active_modal = Some(ActiveModal::Help { scroll: 0 });
                     self.dirty = true;
                     return AppAction::None;
+                }
+                "/model" => {
+                    if self.is_busy() {
+                        self.set_toast("Cancel active turn first (Esc) before /model");
+                        return AppAction::None;
+                    }
+                    let arg = raw.strip_prefix("/model").unwrap_or("").trim().to_string();
+                    self.composer.clear();
+                    if arg.is_empty() {
+                        self.open_models_modal(Vec::new(), false, true);
+                        return AppAction::RefreshModels;
+                    }
+                    if arg == self.model {
+                        self.set_toast(format!("Already using {arg}"));
+                        return AppAction::None;
+                    }
+                    self.status = AgentUiStatus::SwitchingModel(arg.clone());
+                    self.dirty = true;
+                    return AppAction::SwitchModel {
+                        model: ModelInfo {
+                            id: arg,
+                            max_model_len: None,
+                            supports_vision: None,
+                        },
+                        lookup_metadata: true,
+                    };
                 }
                 "/compact" => {
                     if self.is_busy() {
@@ -3123,6 +3456,50 @@ impl AppState {
             }
             AgentEvent::SessionChanged { session_id } => {
                 self.current_session_id = session_id;
+            }
+            AgentEvent::ModelSwitched {
+                model,
+                max_context_tokens,
+                vision_enabled,
+                stripped_images,
+                initial,
+            } => {
+                let prev_vision = self.vision_enabled;
+                self.model = model.clone();
+                self.max_context_tokens = max_context_tokens;
+                self.vision_enabled = vision_enabled;
+                if matches!(self.status, AgentUiStatus::SwitchingModel(_)) {
+                    self.status = AgentUiStatus::Idle;
+                }
+                if !initial {
+                    let mut details = Vec::new();
+                    if let Some(ctx) = max_context_tokens {
+                        details.push(format!("{}k ctx", ctx / 1000));
+                    }
+                    if vision_enabled != prev_vision {
+                        details.push(if vision_enabled {
+                            "vision enabled".to_string()
+                        } else {
+                            "vision disabled".to_string()
+                        });
+                    }
+                    let suffix = if details.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", details.join(" · "))
+                    };
+                    self.push_notice(NoticeKind::Info, format!("Switched model to {model}{suffix}."));
+                    if stripped_images > 0 {
+                        let plural = if stripped_images == 1 { "" } else { "s" };
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            format!(
+                                "Stripped {stripped_images} image{plural} from conversation history after switching to a non-vision model."
+                            ),
+                        );
+                    }
+                    self.set_toast(format!("Model: {model}"));
+                }
             }
             AgentEvent::SessionWarning(msg) => {
                 self.push_notice(NoticeKind::Warning, msg);

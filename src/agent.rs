@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 use crate::compaction::{
     COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
     deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
-    strip_images_for_compaction,
+    strip_images_for_compaction, strip_images_with_placeholder,
 };
-use crate::config::DEFAULT_COMPACT_THRESHOLD_RATIO;
+use crate::config::{DEFAULT_COMPACT_THRESHOLD_RATIO, ResumeTarget};
 use crate::explore::{ExploreArgs, ExploreOptions, ExploreRunner, explore_tool_definition};
 use crate::fs_tools::{
     EditFileArgs, GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, WriteFileArgs,
@@ -23,8 +23,8 @@ use crate::images::{
     read_image_tool_definition,
 };
 use crate::llm::{
-    ChatMessage, ChatRequest, LlmClient, LlmError, Role, StreamDelta, ToolCall, ToolCallAssembler,
-    ToolDefinition, Usage,
+    ChatMessage, ChatRequest, LlmClient, LlmError, ModelInfo, Role, StreamDelta, ToolCall,
+    ToolCallAssembler, ToolDefinition, Usage, finalize_model_info, lookup_model_info,
 };
 use crate::question::{
     QuestionAnswer, QuestionArgs, QuestionPrompter, QuestionResponse, format_answers_for_llm,
@@ -68,6 +68,11 @@ pub enum UiCommand {
     Compact,
     ClearHistory,
     SwitchSession(String),
+    SwitchModel {
+        model: ModelInfo,
+        lookup_metadata: bool,
+        initial: bool,
+    },
     Shutdown,
 }
 
@@ -148,6 +153,14 @@ pub enum AgentEvent {
     SessionChanged {
         session_id: Option<String>,
     },
+    /// Emitted after startup model selection or `/model` completes capability/context resolution.
+    ModelSwitched {
+        model: String,
+        max_context_tokens: Option<u64>,
+        vision_enabled: bool,
+        stripped_images: usize,
+        initial: bool,
+    },
     /// Non-fatal session persistence or switch error surfaced as a notice/toast.
     SessionWarning(String),
 }
@@ -207,6 +220,8 @@ pub struct Agent {
     llm: Arc<dyn LlmClient>,
     toolbox: AgentToolbox,
     options: AgentOptions,
+    vision_override: Option<bool>,
+    max_context_override: Option<u64>,
     effective_system_prompt: String,
     tool_defs: Vec<ToolDefinition>,
     messages: Vec<ChatMessage>,
@@ -284,43 +299,7 @@ impl Agent {
         toolbox: AgentToolbox,
         options: AgentOptions,
     ) -> Self {
-        let mut tool_defs = Vec::new();
-        if toolbox.fs_tools.is_some() {
-            tool_defs.push(read_file_tool_definition());
-            if options.vision_enabled {
-                tool_defs.push(read_image_tool_definition());
-            }
-            tool_defs.push(edit_file_tool_definition());
-            tool_defs.push(write_file_tool_definition());
-            tool_defs.push(glob_tool_definition());
-            tool_defs.push(grep_tool_definition());
-        }
-        tool_defs.push(bash_tool_definition(options.allow_network));
-        if toolbox.webfetch.is_some() {
-            tool_defs.push(webfetch_tool_definition_with_vision(options.vision_enabled));
-        }
-        if toolbox.fs_tools.is_some() && toolbox.ro_bash.is_some() {
-            tool_defs.push(explore_tool_definition());
-        }
-        if toolbox.prompter.is_some() {
-            tool_defs.push(question_tool_definition());
-        }
-
-        let mut effective_system_prompt = options.system_prompt.clone();
-        if options.vision_enabled && !effective_system_prompt.contains("read_image") {
-            let web_note = if toolbox.webfetch.is_some() {
-                " `webfetch` can also fetch remote PNG/JPEG/WebP/GIF image URLs for visual inspection."
-            } else {
-                ""
-            };
-            effective_system_prompt.push_str(&format!(
-                "\n\nVision tools enabled: use `read_image` to inspect local PNG/JPEG/WebP/GIF images inside the workspace (or `/skills/<id>/...`).{web_note}"
-            ));
-        }
-        if !toolbox.skills.is_empty() {
-            tool_defs.push(toolbox.skills.skill_tool_definition());
-            effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
-        }
+        let (tool_defs, effective_system_prompt) = build_tools_and_prompt(&toolbox, &options);
 
         let messages = vec![ChatMessage::system(effective_system_prompt.clone())];
         let noop_store: Arc<dyn SessionStore> = Arc::new(NoopSessionStore);
@@ -331,6 +310,8 @@ impl Agent {
             llm,
             toolbox,
             options,
+            vision_override: None,
+            max_context_override: None,
             effective_system_prompt,
             tool_defs,
             messages,
@@ -341,6 +322,33 @@ impl Agent {
             workspace: PathBuf::new(),
             session_write_warned: false,
         }
+    }
+
+    /// Record explicit user overrides for vision and max context tokens so model switches
+    /// respect pinned flags/config while auto-updating unpinned capabilities.
+    pub fn set_capability_overrides(
+        &mut self,
+        vision_override: Option<bool>,
+        max_context_override: Option<u64>,
+    ) {
+        self.vision_override = vision_override;
+        self.max_context_override = max_context_override;
+    }
+
+    pub fn model(&self) -> &str {
+        &self.options.model
+    }
+
+    pub fn vision_enabled(&self) -> bool {
+        self.options.vision_enabled
+    }
+
+    pub fn max_context_tokens(&self) -> Option<u64> {
+        self.options.max_context_tokens
+    }
+
+    pub fn tool_definitions(&self) -> &[ToolDefinition] {
+        &self.tool_defs
     }
 
     pub fn messages(&self) -> &[ChatMessage] {
@@ -446,6 +454,149 @@ impl Agent {
                 let _ = events
                     .send(AgentEvent::SessionWarning(format!(
                         "Failed to open session '{session_id}': {err}"
+                    )))
+                    .await;
+            }
+        }
+    }
+
+    /// Switch the active model (either during startup selection or mid-conversation via `/model`),
+    /// resolving metadata/vision support, rebuilding tool definitions and system prompt, updating
+    /// `webfetch` vision state, and stripping in-memory images on a vision→text-only transition.
+    pub async fn switch_model(
+        &mut self,
+        model: ModelInfo,
+        lookup_metadata: bool,
+        initial: bool,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        let probe_vision = self.vision_override.is_none();
+        let resolved = if lookup_metadata {
+            lookup_model_info(self.llm.as_ref(), &model.id, probe_vision).await
+        } else {
+            finalize_model_info(self.llm.as_ref(), model, probe_vision).await
+        };
+
+        let old_vision = self.options.vision_enabled;
+        let new_vision = self
+            .vision_override
+            .or(resolved.supports_vision)
+            .unwrap_or(false);
+        let new_max_context = self.max_context_override.or(resolved.max_model_len);
+
+        let stripped_images = if old_vision && !new_vision {
+            strip_images_with_placeholder(
+                &mut self.messages,
+                "[Image data omitted: switched to non-vision model]",
+            )
+        } else {
+            0
+        };
+
+        self.options.model = resolved.id.clone();
+        self.options.vision_enabled = new_vision;
+        self.options.max_context_tokens = new_max_context;
+
+        let (tool_defs, effective_system_prompt) =
+            build_tools_and_prompt(&self.toolbox, &self.options);
+        self.tool_defs = tool_defs;
+        self.effective_system_prompt = effective_system_prompt;
+        if self.messages.is_empty() {
+            self.messages
+                .push(ChatMessage::system(self.effective_system_prompt.clone()));
+        } else {
+            self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
+        }
+
+        if let Some(wf) = &self.toolbox.webfetch {
+            wf.set_vision_enabled(new_vision);
+        }
+        self.session_writer.set_model(&resolved.id);
+
+        if !initial && self.session_writer.has_persisted_turns() {
+            let mut note = format!("Switched model to {}", resolved.id);
+            if new_vision != old_vision {
+                note.push_str(if new_vision {
+                    " (vision enabled)"
+                } else {
+                    " (vision disabled)"
+                });
+            }
+            self.persist_record(
+                &SessionRecord::Notice {
+                    kind: SessionNoticeKind::Info,
+                    text: note,
+                },
+                Some(events),
+            );
+            if stripped_images > 0 {
+                let plural = if stripped_images == 1 { "" } else { "s" };
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: format!(
+                            "Stripped {stripped_images} image{plural} from conversation history after switching to a non-vision model."
+                        ),
+                    },
+                    Some(events),
+                );
+            }
+        }
+
+        let _ = events
+            .send(AgentEvent::ModelSwitched {
+                model: resolved.id,
+                max_context_tokens: new_max_context,
+                vision_enabled: new_vision,
+                stripped_images,
+                initial,
+            })
+            .await;
+    }
+
+    /// Open a deferred `--resume` target once startup model selection has finalized vision/prompt.
+    pub async fn resume_pending(
+        &mut self,
+        target: ResumeTarget,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if !self.session_store.enabled() {
+            return;
+        }
+        let res = match &target {
+            ResumeTarget::Latest => self.session_store.open_latest_session(
+                &self.workspace,
+                &self.effective_system_prompt,
+                self.options.vision_enabled,
+            ),
+            ResumeTarget::Id(id) => self.session_store.open_session(
+                &self.workspace,
+                id,
+                &self.effective_system_prompt,
+                self.options.vision_enabled,
+            ),
+        };
+        match res {
+            Ok((loaded, new_writer)) => {
+                self.messages = loaded.messages.clone();
+                if self.messages.is_empty() {
+                    self.messages
+                        .push(ChatMessage::system(self.effective_system_prompt.clone()));
+                } else {
+                    self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
+                }
+                self.last_prompt_tokens = loaded.last_prompt_tokens;
+                self.loop_detector.reset();
+                self.session_writer = new_writer;
+                self.session_write_warned = false;
+                let _ = events
+                    .send(AgentEvent::SessionRestored(Box::new(loaded)))
+                    .await;
+            }
+            Err(err) => {
+                let _ = events
+                    .send(AgentEvent::SessionWarning(format!(
+                        "Failed to resume session: {err}"
                     )))
                     .await;
             }
@@ -2045,6 +2196,50 @@ pub fn is_history_structurally_valid(messages: &[ChatMessage]) -> bool {
     true
 }
 
+fn build_tools_and_prompt(
+    toolbox: &AgentToolbox,
+    options: &AgentOptions,
+) -> (Vec<ToolDefinition>, String) {
+    let mut tool_defs = Vec::new();
+    if toolbox.fs_tools.is_some() {
+        tool_defs.push(read_file_tool_definition());
+        if options.vision_enabled {
+            tool_defs.push(read_image_tool_definition());
+        }
+        tool_defs.push(edit_file_tool_definition());
+        tool_defs.push(write_file_tool_definition());
+        tool_defs.push(glob_tool_definition());
+        tool_defs.push(grep_tool_definition());
+    }
+    tool_defs.push(bash_tool_definition(options.allow_network));
+    if toolbox.webfetch.is_some() {
+        tool_defs.push(webfetch_tool_definition_with_vision(options.vision_enabled));
+    }
+    if toolbox.fs_tools.is_some() && toolbox.ro_bash.is_some() {
+        tool_defs.push(explore_tool_definition());
+    }
+    if toolbox.prompter.is_some() {
+        tool_defs.push(question_tool_definition());
+    }
+
+    let mut effective_system_prompt = options.system_prompt.clone();
+    if options.vision_enabled && !effective_system_prompt.contains("read_image") {
+        let web_note = if toolbox.webfetch.is_some() {
+            " `webfetch` can also fetch remote PNG/JPEG/WebP/GIF image URLs for visual inspection."
+        } else {
+            ""
+        };
+        effective_system_prompt.push_str(&format!(
+            "\n\nVision tools enabled: use `read_image` to inspect local PNG/JPEG/WebP/GIF images inside the workspace (or `/skills/<id>/...`).{web_note}"
+        ));
+    }
+    if !toolbox.skills.is_empty() {
+        tool_defs.push(toolbox.skills.skill_tool_definition());
+        effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
+    }
+    (tool_defs, effective_system_prompt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2937,5 +3132,146 @@ mod tests {
         let reqs = llm.requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[1].messages.last().unwrap().role, Role::Tool);
+    }
+
+    #[tokio::test]
+    async fn switch_model_rebuilds_tools_updates_webfetch_and_strips_images_on_vision_downgrade() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyWebFetcher {
+            vision: AtomicBool,
+        }
+
+        #[async_trait]
+        impl WebFetcher for SpyWebFetcher {
+            fn set_vision_enabled(&self, enabled: bool) {
+                self.vision.store(enabled, Ordering::SeqCst);
+            }
+            async fn fetch(
+                &self,
+                _args: WebFetchArgs,
+                _cancel: CancellationToken,
+            ) -> crate::webfetch::WebFetchOutput {
+                crate::webfetch::WebFetchOutput {
+                    llm_output: "ok".into(),
+                    summary: "ok".into(),
+                    attachment: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let ws = TempDir::new().unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+        let webfetch = Arc::new(SpyWebFetcher {
+            vision: AtomicBool::new(true),
+        });
+        let llm = Arc::new(RecordingLlm::new(vec![]));
+
+        let mut opts = test_opts(4);
+        opts.model = "vl-model".into();
+        opts.vision_enabled = true;
+        opts.max_context_tokens = Some(131_072);
+
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: Some(Arc::clone(&webfetch) as Arc<dyn WebFetcher>),
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+        assert!(agent.tool_definitions().iter().any(|t| t.function.name == "read_image"));
+
+        // Seed an in-memory multimodal image message.
+        agent.messages.push(ChatMessage::user_parts(vec![
+            crate::llm::ContentPart::Text {
+                text: "[Tool image attachment: ui.png]".into(),
+            },
+            crate::llm::ContentPart::ImageUrl {
+                image_url: crate::llm::ImageUrl {
+                    url: "data:image/png;base64,AAAA".into(),
+                    detail: None,
+                },
+            },
+        ]));
+
+        let (tx, mut rx) = mpsc::channel(16);
+        agent
+            .switch_model(
+                ModelInfo {
+                    id: "text-only-model".into(),
+                    max_model_len: Some(32_768),
+                    supports_vision: Some(false),
+                },
+                false,
+                false,
+                &tx,
+            )
+            .await;
+
+        assert_eq!(agent.model(), "text-only-model");
+        assert!(!agent.vision_enabled());
+        assert_eq!(agent.max_context_tokens(), Some(32_768));
+        assert!(!webfetch.vision.load(Ordering::SeqCst));
+        assert!(
+            !agent
+                .tool_definitions()
+                .iter()
+                .any(|t| t.function.name == "read_image")
+        );
+        // Existing image payload must be stripped cleanly.
+        assert!(
+            !agent
+                .messages()
+                .iter()
+                .any(|m| m.content.as_ref().is_some_and(crate::llm::MessageContent::has_images))
+        );
+
+        let ev = rx.recv().await.unwrap();
+        match ev {
+            AgentEvent::ModelSwitched {
+                model,
+                max_context_tokens,
+                vision_enabled,
+                stripped_images,
+                initial,
+            } => {
+                assert_eq!(model, "text-only-model");
+                assert_eq!(max_context_tokens, Some(32_768));
+                assert!(!vision_enabled);
+                assert_eq!(stripped_images, 1);
+                assert!(!initial);
+            }
+            other => panic!("expected ModelSwitched, got {other:?}"),
+        }
+
+        // Pinned overrides must be preserved when switching models.
+        agent.set_capability_overrides(Some(true), Some(64_000));
+        agent
+            .switch_model(
+                ModelInfo {
+                    id: "another-model".into(),
+                    max_model_len: Some(8_192),
+                    supports_vision: Some(false),
+                },
+                false,
+                false,
+                &tx,
+            )
+            .await;
+        assert!(agent.vision_enabled());
+        assert_eq!(agent.max_context_tokens(), Some(64_000));
+        assert!(webfetch.vision.load(Ordering::SeqCst));
+        assert!(agent.tool_definitions().iter().any(|t| t.function.name == "read_image"));
     }
 }
