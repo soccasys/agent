@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -57,6 +57,20 @@ pub enum ConfigError {
     },
 }
 
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Manage saved sessions across all workspaces in a dedicated offline TUI
+    Sessions {
+        /// Start filtered to the current workspace only
+        #[arg(long)]
+        current: bool,
+
+        /// Print saved sessions to stdout offline and exit instead of opening the TUI
+        #[arg(long)]
+        list: bool,
+    },
+}
+
 #[derive(Debug, Clone, Default, Parser)]
 #[command(
     name = "agent",
@@ -64,84 +78,88 @@ pub enum ConfigError {
     about = "Single-binary Rust terminal agent for local OpenAI-compatible vLLM servers"
 )]
 pub struct CliArgs {
+    /// Optional subcommand (e.g. `agent sessions`)
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Path to optional TOML configuration file
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
     /// OpenAI-compatible API base URL (e.g. http://192.168.1.8:8000/v1)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub base_url: Option<String>,
 
     /// Optional API key / bearer token
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub api_key: Option<String>,
 
     /// Model ID (auto-discovered via GET /v1/models when omitted)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub model: Option<String>,
 
     /// Enable or disable vision/image-reading tools (auto-detected from /v1/models when omitted)
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     pub vision: Option<bool>,
 
     /// Target project root mounted read-write at /work (defaults to cwd)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub workspace: Option<PathBuf>,
 
     /// Custom system prompt override
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub system_prompt: Option<String>,
 
     /// Sampling temperature [0.0, 2.0]
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub temperature: Option<f32>,
 
     /// Maximum completion tokens per LLM request
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_tokens: Option<u32>,
 
     /// Maximum consecutive tool-call turns per user prompt
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_turns: Option<usize>,
 
     /// Explicit context token budget for automatic compaction (defaults to server max_model_len)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub max_context_tokens: Option<u64>,
 
     /// Optional maximum turns for a read-only `explore` subagent call (unlimited when omitted)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub subagent_max_turns: Option<usize>,
 
     /// Optional HTTP/HTTPS proxy URL for `webfetch` (e.g. http://127.0.0.1:8080)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub webfetch_proxy: Option<String>,
 
     /// Allowed domains for `webfetch` (repeatable, e.g. docs.rs or *.rust-lang.org)
-    #[arg(long = "webfetch-allow-domain")]
+    #[arg(long = "webfetch-allow-domain", global = true)]
     pub webfetch_allowed_domains: Vec<String>,
 
     /// Allow host network access inside the bash sandbox (offline by default)
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     pub allow_network: Option<bool>,
 
     /// Additional host paths to bind-mount read-only inside the sandbox (repeatable)
-    #[arg(long = "ro-bind")]
+    #[arg(long = "ro-bind", global = true)]
     pub ro_binds: Vec<PathBuf>,
 
     /// Extra directories prepended to PATH inside the sandbox (repeatable)
-    #[arg(long = "extra-path")]
+    #[arg(long = "extra-path", global = true)]
     pub extra_paths: Vec<String>,
 
     /// Extra environment variables (KEY=VALUE) injected into the sandbox (repeatable)
-    #[arg(long = "extra-env")]
+    #[arg(long = "extra-env", global = true)]
     pub extra_envs: Vec<String>,
 
     /// Additional skill directories to scan for <id>/SKILL.md (repeatable)
-    #[arg(long = "skills-dir")]
+    #[arg(long = "skills-dir", global = true)]
     pub skills_dirs: Vec<PathBuf>,
 
     /// Start with reasoning blocks expanded
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
     pub reasoning_expanded: Option<bool>,
 
     /// Resume a saved session for this workspace (omit ID to resume the latest idle session)
@@ -153,7 +171,7 @@ pub struct CliArgs {
     pub no_save: bool,
 
     /// Override root directory for persisted sessions (default: $XDG_STATE_HOME/agent/sessions)
-    #[arg(long = "sessions-dir")]
+    #[arg(long = "sessions-dir", global = true)]
     pub sessions_dir: Option<PathBuf>,
 
     /// List saved sessions for the active workspace and exit
@@ -1173,5 +1191,54 @@ max_age_days = 0
             AppConfig::load_with_env(&cli_latest, dir.path(), |_| None).unwrap();
         assert_eq!(cfg_latest.resume, Some(ResumeTarget::Latest));
         assert!(cfg_latest.session.enabled);
+    }
+
+    #[test]
+    fn sessions_subcommand_accepts_global_flags_before_and_after() {
+        let after = CliArgs::try_parse_from([
+            "agent",
+            "sessions",
+            "--current",
+            "--list",
+            "--sessions-dir",
+            "/tmp/custom-sessions",
+            "--base-url",
+            "http://127.0.0.1:9000/v1",
+        ])
+        .unwrap();
+        assert_eq!(
+            after.command,
+            Some(CliCommand::Sessions {
+                current: true,
+                list: true
+            })
+        );
+        assert_eq!(
+            after.sessions_dir,
+            Some(PathBuf::from("/tmp/custom-sessions"))
+        );
+        assert_eq!(
+            after.base_url.as_deref(),
+            Some("http://127.0.0.1:9000/v1")
+        );
+
+        let before = CliArgs::try_parse_from([
+            "agent",
+            "--sessions-dir",
+            "/tmp/custom-sessions",
+            "sessions",
+        ])
+        .unwrap();
+        assert_eq!(
+            before.command,
+            Some(CliCommand::Sessions {
+                current: false,
+                list: false
+            })
+        );
+        assert_eq!(
+            before.sessions_dir,
+            Some(PathBuf::from("/tmp/custom-sessions"))
+        );
     }
 }

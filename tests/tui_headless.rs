@@ -17,6 +17,9 @@ use agent::theme;
 use agent::tui::app::{ActiveModal, AppAction, AppState, TerminalTitleState};
 use agent::tui::layout::{self, TEXT_RAIL_OFFSET};
 use agent::tui::render;
+use agent::tui::sessions::{
+    SessionsAction, SessionsApp, SessionsMode, SortOrder, WorkspaceScope, draw_sessions,
+};
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
@@ -1316,6 +1319,8 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
             title: "Current active session".into(),
             interrupted: false,
             active: true,
+            size_bytes: 2048,
+            workspace_exists: true,
         },
         SessionSummary {
             id: "20261222-090000-bbbbbb".into(),
@@ -1327,6 +1332,8 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
             title: "Other terminal session".into(),
             interrupted: false,
             active: true,
+            size_bytes: 4096,
+            workspace_exists: true,
         },
         SessionSummary {
             id: "20261222-080000-cccccc".into(),
@@ -1338,6 +1345,8 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
             title: "Interrupted refactor work".into(),
             interrupted: true,
             active: false,
+            size_bytes: 1024,
+            workspace_exists: true,
         },
     ];
     state.open_sessions_modal(items);
@@ -1480,5 +1489,248 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
     assert_eq!(
         state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::ContinueTurn
+    );
+}
+
+fn sample_manager_sessions() -> Vec<SessionSummary> {
+    vec![
+        SessionSummary {
+            id: "20261222-140000-111111".into(),
+            workspace: std::path::PathBuf::from("/home/dev/repo-alpha"),
+            model: "qwen3-coder".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_500,
+            turn_count: 5,
+            title: "Fix markdown table wrapping".into(),
+            interrupted: true,
+            active: false,
+            size_bytes: 12 * 1024,
+            workspace_exists: true,
+        },
+        SessionSummary {
+            id: "20261221-100000-222222".into(),
+            workspace: std::path::PathBuf::from("/home/dev/repo-beta"),
+            model: "qwen3-vl".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_300,
+            turn_count: 14,
+            title: "Refactor OAuth middleware".into(),
+            interrupted: false,
+            active: false,
+            size_bytes: 2 * 1024 * 1024,
+            workspace_exists: true,
+        },
+        SessionSummary {
+            id: "20261220-090000-333333".into(),
+            workspace: std::path::PathBuf::from("/home/dev/repo-alpha"),
+            model: "qwen3-coder".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_200,
+            turn_count: 2,
+            title: "Live running session".into(),
+            interrupted: false,
+            active: true,
+            size_bytes: 4096,
+            workspace_exists: true,
+        },
+        SessionSummary {
+            id: "20261101-080000-444444".into(),
+            workspace: std::path::PathBuf::from("/tmp/deleted-experiment"),
+            model: "qwen3-coder".into(),
+            created_at: 1_690_000_000,
+            updated_at: 1_690_000_100,
+            turn_count: 1,
+            title: "Old deleted workspace prototype".into(),
+            interrupted: false,
+            active: false,
+            size_bytes: 2048,
+            workspace_exists: false,
+        },
+    ]
+}
+
+#[test]
+fn sessions_tui_renders_all_workspaces_filter_scope_sort_and_resume() {
+    let mut app = SessionsApp::new(
+        sample_manager_sessions(),
+        std::path::PathBuf::from("/home/dev/repo-alpha"),
+        Some(std::path::PathBuf::from("/home/dev")),
+        false,
+        50,
+        Some(30),
+    );
+
+    // Renders cleanly at standard, minimum (40x10), and sub-minimum (30x8) dimensions.
+    for (w, h) in [(30, 8), (40, 10), (110, 30)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw_sessions(f, &mut app)).unwrap();
+        let screen = buffer_text(&term);
+        if w < render::MIN_TERMINAL_WIDTH || h < render::MIN_TERMINAL_HEIGHT {
+            assert!(screen.contains("Terminal too small"), "screen: {screen}");
+        } else if w == 110 {
+            assert!(screen.contains("All workspaces"), "screen: {screen}");
+            assert!(screen.contains("Fix markdown table wrapping"), "screen: {screen}");
+            assert!(screen.contains("Refactor OAuth middleware"), "screen: {screen}");
+            assert!(screen.contains("~/repo-alpha"), "screen: {screen}");
+            assert!(screen.contains("~/repo-beta"), "screen: {screen}");
+            assert!(screen.contains("(interrupted)"), "screen: {screen}");
+            assert!(screen.contains("(active)"), "screen: {screen}");
+            assert!(screen.contains("(missing)"), "screen: {screen}");
+        }
+    }
+
+    // Live search `/` filters across title, model, workspace, and ID.
+    app.handle_key_event(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert_eq!(app.mode, SessionsMode::Search);
+    app.handle_paste("oauth");
+    assert_eq!(app.filtered_indices.len(), 1);
+    assert_eq!(app.current_item().unwrap().id, "20261221-100000-222222");
+
+    // Enter applies filter and returns to Normal mode; Enter again resumes that cross-workspace session.
+    app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.mode, SessionsMode::Normal);
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::Resume {
+            workspace: std::path::PathBuf::from("/home/dev/repo-beta"),
+            session_id: "20261221-100000-222222".into(),
+        }
+    );
+
+    // Esc clears active search filter before quitting.
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        SessionsAction::None
+    );
+    assert_eq!(app.filtered_indices.len(), 4);
+
+    // `w` toggles to Current workspace only (2 sessions in repo-alpha).
+    app.handle_key_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(app.scope, WorkspaceScope::Current);
+    assert_eq!(app.filtered_indices.len(), 2);
+
+    // Back to All workspaces, `s` cycles sort order to Size (2.0 MiB session moves to top).
+    app.handle_key_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
+    app.handle_key_event(key(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.sort_order, SortOrder::Size);
+    assert_eq!(
+        app.all_sessions[app.filtered_indices[0]].id,
+        "20261221-100000-222222"
+    );
+
+    // Refuses to resume active session or missing-workspace session.
+    // Cycle back to Recent so indices are deterministic: 0=alpha-idle, 1=beta-idle, 2=active, 3=missing.
+    app.handle_key_event(key(KeyCode::Char('s'), KeyModifiers::NONE)); // Workspace
+    app.handle_key_event(key(KeyCode::Char('s'), KeyModifiers::NONE)); // Turns
+    app.handle_key_event(key(KeyCode::Char('s'), KeyModifiers::NONE)); // Recent
+    assert_eq!(app.sort_order, SortOrder::Recent);
+
+    app.selected_idx = 2; // active
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::None
+    );
+    assert!(app.toast.as_ref().unwrap().0.contains("another agent process"));
+
+    app.selected_idx = 3; // missing workspace
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::None
+    );
+    assert!(app.toast.as_ref().unwrap().0.contains("no longer exists"));
+}
+
+#[test]
+fn sessions_tui_supports_multiselect_bulk_delete_rename_and_prune_confirmation() {
+    let mut app = SessionsApp::new(
+        sample_manager_sessions(),
+        std::path::PathBuf::from("/home/dev/repo-alpha"),
+        Some(std::path::PathBuf::from("/home/dev")),
+        false,
+        50,
+        Some(30),
+    );
+
+    // 1. Inline rename (`r`), edit title, reject empty, submit new title.
+    app.handle_key_event(key(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, SessionsMode::Rename { .. }));
+
+    // Clear with Ctrl+U and try submitting empty -> stays in Rename mode with error toast.
+    app.handle_key_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::None
+    );
+    assert!(matches!(app.mode, SessionsMode::Rename { .. }));
+
+    // Paste new title and submit -> emits Rename action.
+    app.handle_paste("Markdown table fix");
+    let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    term.draw(|f| draw_sessions(f, &mut app)).unwrap();
+    let rename_screen = buffer_text(&term);
+    assert!(rename_screen.contains("Rename title"), "screen: {rename_screen}");
+    assert!(
+        rename_screen.contains("Markdown table fix"),
+        "screen: {rename_screen}"
+    );
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::Rename {
+            workspace: std::path::PathBuf::from("/home/dev/repo-alpha"),
+            session_id: "20261222-140000-111111".into(),
+            new_title: "Markdown table fix".into(),
+        }
+    );
+    assert_eq!(app.mode, SessionsMode::Normal);
+
+    // 2. Multi-select with Space (active session cannot be selected) and `a` select-all idle.
+    app.selected_idx = 2; // active
+    app.handle_key_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.marked.is_empty());
+
+    app.selected_idx = 0;
+    app.handle_key_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.selected_idx = 1;
+    app.handle_key_event(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert_eq!(app.marked.len(), 2);
+
+    // Press `d` -> opens bulk ConfirmDelete card showing count, then `y` emits DeleteBatch.
+    app.handle_key_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, SessionsMode::ConfirmDelete { .. }));
+    term.draw(|f| draw_sessions(f, &mut app)).unwrap();
+    let del_screen = buffer_text(&term);
+    assert!(
+        del_screen.contains("Delete 2 selected sessions"),
+        "screen: {del_screen}"
+    );
+    let del_action = app.handle_key_event(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match del_action {
+        SessionsAction::DeleteBatch { targets, is_prune } => {
+            assert!(!is_prune);
+            assert_eq!(targets.len(), 2);
+        }
+        other => panic!("expected DeleteBatch, got {other:?}"),
+    }
+
+    // 3. Prune (`p`) detects the orphaned missing-workspace session and asks confirmation.
+    let now_secs = 1_700_000_600u64;
+    app.handle_key_event_at(key(KeyCode::Char('p'), KeyModifiers::NONE), now_secs);
+    assert!(matches!(app.mode, SessionsMode::ConfirmPrune { .. }));
+    term.draw(|f| draw_sessions(f, &mut app)).unwrap();
+    let prune_screen = buffer_text(&term);
+    assert!(
+        prune_screen.contains("Prune 1 idle session")
+            && prune_screen.contains("1 missing workspace"),
+        "screen: {prune_screen}"
+    );
+    assert_eq!(
+        app.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        SessionsAction::DeleteBatch {
+            targets: vec![(
+                std::path::PathBuf::from("/tmp/deleted-experiment"),
+                "20261101-080000-444444".into(),
+            )],
+            is_prune: true,
+        }
     );
 }

@@ -13,7 +13,7 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Skills Support:** Discovers `<id>/SKILL.md` skills from `<workspace>/.agent/skills`, `~/.config/agent/skills`, and explicit `--skills-dir` / `skills.paths` directories, exposes them via both the `skill` tool and `/<skill-id>` slash commands, and bind-mounts companion files read-only at `/skills/<id>` inside the sandbox.
 - **Workspace File, Image & Search Tools:** Fast, workspace-jailed `read_file`, `edit_file` (with colored unified diff cards in the TUI), `write_file`, `.gitignore`-aware `glob`, `grep`, and vision-gated `read_image` (PNG/JPEG/WebP/GIF for workspace and `/skills/<id>` files).
 - **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (plus validated raster image fetching when vision is enabled, with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, read-only `bash`, `report_findings`) with live progress updates.
-- **Resumable Sessions & Crash Recovery:** Persists full-fidelity conversation history and TUI transcripts automatically (zero-dependency append-only JSONL + sidecar image blobs under `$XDG_STATE_HOME/agent/sessions`, invisible to the sandbox; opt out via `--no-save`). Explicitly resume after an interruption via `agent --resume [id]` or the in-TUI `/sessions` modal, repair mid-tool-batch crashes cleanly, and continue interrupted turns with `/continue`.
+- **Resumable Sessions & Dedicated Session Manager TUI:** Persists full-fidelity conversation history and TUI transcripts automatically (zero-dependency append-only JSONL + sidecar image blobs under `$XDG_STATE_HOME/agent/sessions`, invisible to the sandbox; opt out via `--no-save`). Manage sessions across all workspaces offline in a dedicated TUI via `agent sessions` (search, scope/sort, rename titles, multi-select bulk delete, orphan/retention prune, and direct cross-workspace resume), or resume directly via `agent --resume [id]` and the in-TUI `/sessions` modal.
 - **Context Compaction, Image Retention & Loop Protection:** Automatic read-only tool output deduplication, rolling in-context image retention cap (`agent.max_images_in_context`) with image stripping on compaction, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
 
 ## Quick Start
@@ -55,9 +55,12 @@ cargo run -- \
   --skills-dir ~/.config/opencode/skills
 ```
 
-To resume the latest saved session for the current workspace (or inspect/delete saved sessions offline):
+To browse and manage saved sessions across all workspaces (or resume/inspect/delete offline):
 
 ```bash
+agent sessions                  # launch dedicated offline session manager TUI across all workspaces
+agent sessions --current        # open session manager pre-filtered to the current workspace
+agent sessions --list           # list saved sessions across all workspaces offline and exit
 agent --resume                  # resume latest idle session in this workspace
 agent --resume <session-id>     # resume a specific session
 agent --list-sessions           # list workspace sessions offline
@@ -109,6 +112,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--sessions-dir <PATH>` | Override session storage root (`AGENT_SESSIONS_DIR`; default: `$XDG_STATE_HOME/agent/sessions`) |
 | `--list-sessions` | List saved sessions for the active workspace offline and exit |
 | `--delete-session <SESSION_ID>` | Delete an idle saved session for the active workspace offline and exit |
+| `sessions [--current] [--list]` | Subcommand: open the dedicated offline session manager TUI across all workspaces (`--current` filters to active workspace; `--list` prints plain text and exits) |
 
 ### Configuration File & Environment Variables
 
@@ -181,6 +185,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
 - **Slash Commands & Modals:** `/help` opens a scrollable floating help dialog (`Esc` to close), `/skills` opens an interactive floating skill picker (`↑`/`↓`, `Enter` to insert `/<id> `, `Esc` to close), and `/sessions` (or `/resume`) opens an interactive floating session browser (`↑`/`↓`, `Enter` to switch into an idle session, `d`/`Delete` + confirm to delete, `Esc` to close) without polluting the transcript; also `/continue` (resume an interrupted turn directly), `/<skill-id> [prompt]`, `/compact`, `/clear` (starts a fresh session non-destructively), `/copy`, `/quit` (or `/exit`).
+- **Session Manager TUI (`agent sessions`):** Navigate with `↑`/`↓` (`j`/`k`), `PgUp`/`PgDn`, `g`/`G`, or mouse; `/` live-filters by title/ID/workspace/model; `w` toggles all workspaces vs current workspace; `s` cycles sort (`recent`, `size`, `workspace`, `turns`); `Enter` resumes an idle session directly in its workspace; `r` renames the session title inline; `Space` / `a` / `c` manage multi-selection; `d`/`Delete` deletes selected/highlighted sessions with confirmation; `p` prunes orphaned (missing-workspace) and expired idle sessions with confirmation; `R`/`F5` refreshes; `q`/`Esc` exits.
 
 ## Documentation
 
@@ -221,7 +226,8 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │       ├── mod.rs               # Terminal lifecycle guard, crossterm/tokio event loop, OSC 52
 │       ├── app.rs               # Pure AppState, composer, scroll state, modals, slash commands
 │       ├── layout.rs            # CSS-inspired box-model tokens, responsive gutters, semantic vertical gaps
-│       └── render.rs            # Virtualized ratatui transcript, composer, modals, status bar
+│       ├── render.rs            # Virtualized ratatui transcript, composer, modals, status bar
+│       └── sessions.rs          # Dedicated offline cross-workspace session manager TUI (`agent sessions`)
 └── tests/
     ├── llm_sse_integration.rs   # Local mock HTTP/SSE server & model discovery integration tests
     ├── sandbox_isolation.rs     # Real Linux kernel namespace confinement & teardown tests

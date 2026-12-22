@@ -4,15 +4,16 @@ use anyhow::Context;
 use clap::Parser;
 
 use agent::agent::AgentOptions;
-use agent::config::{AppConfig, CliArgs, ResumeTarget};
+use agent::config::{AppConfig, CliArgs, CliCommand, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
 use agent::llm::{OpenAiClient, resolve_model_info};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
 use agent::session::{
-    JsonlSessionStore, NoopSessionStore, SessionStore, format_utc_compact,
+    JsonlSessionStore, NoopSessionStore, SessionStore, format_bytes_compact, format_utc_compact,
 };
 use agent::skills::SkillRegistry;
+use agent::tui::sessions::{SessionsTuiOutcome, run_sessions_tui};
 use agent::tui::{TuiLaunchConfig, run_tui};
 use agent::webfetch::{HostWebFetcher, WebFetcher};
 
@@ -25,6 +26,7 @@ fn main() -> anyhow::Result<()> {
 
     let cli = CliArgs::parse();
     let mut cfg = AppConfig::load(&cli).context("failed to load configuration")?;
+    let initial_workspace = cfg.workspace.clone();
 
     // Handle offline session management flags immediately without contacting vLLM or entering TUI.
     if let Some(del_id) = cli.delete_session.as_deref() {
@@ -71,6 +73,98 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize tokio runtime")?;
+
+    // Handle `agent sessions` subcommand completely offline unless the user chooses to resume a session.
+    if let Some(CliCommand::Sessions { current, list }) = cli.command {
+        let store = JsonlSessionStore::new(&cfg.session);
+        if list {
+            let sessions = if current {
+                store
+                    .list_sessions(&cfg.workspace)
+                    .context("failed to list saved sessions")?
+            } else {
+                store
+                    .list_all_sessions()
+                    .context("failed to list all saved sessions")?
+            };
+            if sessions.is_empty() {
+                if current {
+                    println!("No saved sessions for {}.", cfg.workspace.display());
+                } else {
+                    println!("No saved sessions found.");
+                }
+                return Ok(());
+            }
+            if current {
+                println!("Saved sessions for {}:", cfg.workspace.display());
+            } else {
+                println!("Saved sessions across all workspaces:");
+            }
+            for s in sessions {
+                let status = if s.active {
+                    " [active]"
+                } else if !s.workspace_exists {
+                    " [missing workspace]"
+                } else if s.interrupted {
+                    " [interrupted]"
+                } else {
+                    ""
+                };
+                let turns = if s.turn_count == 1 {
+                    "1 turn".to_string()
+                } else {
+                    format!("{} turns", s.turn_count)
+                };
+                println!(
+                    "  {}  {}  {:>8}  {:>9}{}  {}  —  {}",
+                    s.id,
+                    format_utc_compact(s.updated_at),
+                    turns,
+                    format_bytes_compact(s.size_bytes),
+                    status,
+                    s.workspace.display(),
+                    s.title
+                );
+            }
+            return Ok(());
+        }
+
+        let store_arc: Arc<dyn SessionStore> = Arc::new(store);
+        let outcome = rt.block_on(run_sessions_tui(
+            store_arc,
+            cfg.workspace.clone(),
+            current,
+        ))?;
+        match outcome {
+            SessionsTuiOutcome::Quit => return Ok(()),
+            SessionsTuiOutcome::Resume {
+                workspace,
+                session_id,
+            } => {
+                let canonical = std::fs::canonicalize(&workspace).with_context(|| {
+                    format!(
+                        "cannot resume session '{session_id}': workspace '{}' does not exist",
+                        workspace.display()
+                    )
+                })?;
+                if !canonical.is_dir() {
+                    anyhow::bail!(
+                        "cannot resume session '{session_id}': workspace '{}' is not a directory",
+                        canonical.display()
+                    );
+                }
+                cfg.workspace = canonical;
+                cfg.resume = Some(ResumeTarget::Id(session_id));
+                cfg.session.enabled = true;
+            }
+        }
+    }
+
+    let final_workspace = cfg.workspace.clone();
     let session_store: Arc<dyn SessionStore> = if cfg.session.enabled {
         let store = JsonlSessionStore::new(&cfg.session);
         let _ = store.prune_sessions(&cfg.workspace);
@@ -85,11 +179,6 @@ fn main() -> anyhow::Result<()> {
         &cfg.skills.extra_dirs,
     ));
     cfg.sandbox.ro_bind_targets = skills.sandbox_ro_mounts();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("failed to initialize tokio runtime")?;
 
     let exit_summary = rt.block_on(async move {
         let llm_client = Arc::new(
@@ -197,7 +286,25 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     if let Some(id) = exit_summary.saved_session_id {
-        eprintln!("Resume with: agent --resume {id}");
+        if final_workspace != initial_workspace {
+            eprintln!(
+                "Resume with: agent --workspace {} --resume {id}",
+                shell_quote_path(&final_workspace)
+            );
+        } else {
+            eprintln!("Resume with: agent --resume {id}");
+        }
     }
     Ok(())
+}
+
+fn shell_quote_path(path: &std::path::Path) -> String {
+    let s = path.display().to_string();
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'+' | b':'))
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }

@@ -47,6 +47,8 @@ pub enum SessionError {
     },
     #[error("invalid session ID '{0}' (must contain only ASCII letters, digits, '-' or '_')")]
     InvalidId(String),
+    #[error("invalid session title: {0}")]
+    InvalidTitle(String),
     #[error("session '{0}' not found for this workspace")]
     NotFound(String),
     #[error("no saved sessions found for workspace '{0}'")]
@@ -224,9 +226,14 @@ pub enum SessionRecord {
         outcome: TurnOutcome,
         timestamp: u64,
     },
+    /// User-assigned custom session title (updates `meta.json` without affecting LLM history).
+    TitleChanged {
+        title: String,
+        timestamp: u64,
+    },
 }
 
-/// Lightweight summary of a saved session for `--list-sessions` and the `/sessions` modal.
+/// Lightweight summary of a saved session for `--list-sessions`, `/sessions`, and `agent sessions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
@@ -238,6 +245,107 @@ pub struct SessionSummary {
     pub title: String,
     pub interrupted: bool,
     pub active: bool,
+    pub size_bytes: u64,
+    pub workspace_exists: bool,
+}
+
+/// Categorized idle sessions eligible for deletion by a prune operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrunePlan {
+    /// Idle sessions whose recorded workspace directory no longer exists on disk.
+    pub orphaned: Vec<SessionSummary>,
+    /// Idle sessions exceeding age or per-workspace count retention limits.
+    pub expired: Vec<SessionSummary>,
+}
+
+impl PrunePlan {
+    pub fn total_count(&self) -> usize {
+        self.orphaned.len() + self.expired.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.orphaned.is_empty() && self.expired.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.orphaned
+            .iter()
+            .chain(self.expired.iter())
+            .map(|s| s.size_bytes)
+            .sum()
+    }
+
+    pub fn all_targets(&self) -> Vec<(PathBuf, String)> {
+        self.orphaned
+            .iter()
+            .chain(self.expired.iter())
+            .map(|s| (s.workspace.clone(), s.id.clone()))
+            .collect()
+    }
+}
+
+/// Pure retention/orphan planner used by both `agent sessions` prune confirmation and tests.
+///
+/// Active (locked) sessions are never included. Sessions whose workspace no longer exists are
+/// classified under `orphaned` (and not double-counted under `expired`). Remaining idle sessions
+/// are grouped per workspace (newest `updated_at` first) and marked `expired` if older than
+/// `max_age_days` or exceeding `max_sessions_per_workspace`.
+pub fn plan_prune_sessions(
+    sessions: &[SessionSummary],
+    max_sessions_per_workspace: usize,
+    max_age_days: Option<u64>,
+    now_secs: u64,
+) -> PrunePlan {
+    let max_age_secs = max_age_days
+        .filter(|&d| d > 0)
+        .map(|d| d.saturating_mul(86_400));
+
+    let mut orphaned = Vec::new();
+    let mut by_workspace: HashMap<&Path, Vec<&SessionSummary>> = HashMap::new();
+
+    for s in sessions {
+        if s.active {
+            continue;
+        }
+        if !s.workspace_exists {
+            orphaned.push(s.clone());
+        } else {
+            by_workspace.entry(s.workspace.as_path()).or_default().push(s);
+        }
+    }
+
+    let mut expired = Vec::new();
+    for mut group in by_workspace.into_values() {
+        group.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut kept = 0usize;
+        for s in group {
+            let too_old =
+                max_age_secs.is_some_and(|limit| now_secs.saturating_sub(s.updated_at) > limit);
+            let over_cap = max_sessions_per_workspace > 0 && kept >= max_sessions_per_workspace;
+            if too_old || over_cap {
+                expired.push(s.clone());
+            } else {
+                kept += 1;
+            }
+        }
+    }
+
+    orphaned.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    expired.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    PrunePlan { orphaned, expired }
 }
 
 /// Pure domain snapshot of a visual transcript block, converted 1:1 into `TranscriptBlock` by the TUI.
@@ -336,6 +444,9 @@ pub trait SessionStore: Send + Sync {
     /// List all saved sessions for `workspace`, sorted newest `updated_at` first.
     fn list_sessions(&self, workspace: &Path) -> Result<Vec<SessionSummary>, SessionError>;
 
+    /// List all saved sessions across all workspaces, sorted newest `updated_at` first.
+    fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, SessionError>;
+
     /// Lock, load, and repair a specific saved session for `workspace`.
     fn open_session(
         &self,
@@ -353,11 +464,24 @@ pub trait SessionStore: Send + Sync {
         vision_enabled: bool,
     ) -> Result<(LoadedSession, Box<dyn SessionWriter>), SessionError>;
 
+    /// Rename an idle saved session's title (refuses to modify locked/active sessions).
+    fn rename_session(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        new_title: &str,
+    ) -> Result<String, SessionError>;
+
     /// Delete an idle saved session for `workspace` (refuses to delete locked/active sessions).
     fn delete_session(&self, workspace: &Path, session_id: &str) -> Result<(), SessionError>;
 
     /// Lazily prune oldest idle sessions exceeding configured retention caps.
     fn prune_sessions(&self, workspace: &Path) -> Result<usize, SessionError>;
+
+    /// Return configured `(max_sessions_per_workspace, max_age_days)` retention limits.
+    fn retention_limits(&self) -> (usize, Option<u64>) {
+        (DEFAULT_MAX_SESSIONS_PER_WORKSPACE, Some(DEFAULT_MAX_SESSION_AGE_DAYS))
+    }
 }
 
 /// No-op session store used for `--no-save` / `[session] enabled = false` and pure unit tests.
@@ -397,6 +521,10 @@ impl SessionStore for NoopSessionStore {
         Ok(Vec::new())
     }
 
+    fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        Ok(Vec::new())
+    }
+
     fn open_session(
         &self,
         _workspace: &Path,
@@ -416,12 +544,25 @@ impl SessionStore for NoopSessionStore {
         Err(SessionError::NoSessions(workspace.to_path_buf()))
     }
 
+    fn rename_session(
+        &self,
+        _workspace: &Path,
+        session_id: &str,
+        _new_title: &str,
+    ) -> Result<String, SessionError> {
+        Err(SessionError::NotFound(session_id.to_string()))
+    }
+
     fn delete_session(&self, _workspace: &Path, session_id: &str) -> Result<(), SessionError> {
         Err(SessionError::NotFound(session_id.to_string()))
     }
 
     fn prune_sessions(&self, _workspace: &Path) -> Result<usize, SessionError> {
         Ok(0)
+    }
+
+    fn retention_limits(&self) -> (usize, Option<u64>) {
+        (0, None)
     }
 }
 
@@ -735,48 +876,32 @@ impl SessionStore for JsonlSessionStore {
         if !bucket.is_dir() {
             return Ok(Vec::new());
         }
-        let entries = fs::read_dir(&bucket).map_err(|source| SessionError::Io {
-            path: bucket.clone(),
+        let mut summaries = scan_bucket_dir(&bucket, Some(workspace))?;
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(summaries)
+    }
+
+    fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        if !self.root_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let buckets = fs::read_dir(&self.root_dir).map_err(|source| SessionError::Io {
+            path: self.root_dir.clone(),
             source,
         })?;
         let mut summaries = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || !path.join(EVENTS_FILE).is_file() {
+        for entry in buckets.flatten() {
+            let bucket = entry.path();
+            if !bucket.is_dir() {
                 continue;
             }
-            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if validate_session_id(dir_name).is_err() {
-                continue;
+            if let Ok(mut items) = scan_bucket_dir(&bucket, None) {
+                summaries.append(&mut items);
             }
-            let active = SessionLock::is_locked(&path);
-            let meta = match read_meta(&path) {
-                Some(m) => m,
-                None => match reconstruct_meta_from_events(&path, dir_name, workspace) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                },
-            };
-            if meta.turn_count == 0 {
-                continue;
-            }
-            summaries.push(SessionSummary {
-                id: meta.id,
-                workspace: meta.workspace,
-                model: meta.model,
-                created_at: meta.created_at,
-                updated_at: meta.updated_at,
-                turn_count: meta.turn_count,
-                title: if meta.title.is_empty() {
-                    "(untitled session)".to_string()
-                } else {
-                    meta.title
-                },
-                interrupted: !active && meta.in_progress,
-                active,
-            });
         }
         summaries.sort_by(|a, b| {
             b.updated_at
@@ -867,6 +992,39 @@ impl SessionStore for JsonlSessionStore {
         }
     }
 
+    fn rename_session(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        new_title: &str,
+    ) -> Result<String, SessionError> {
+        validate_session_id(session_id)?;
+        let normalized = normalize_custom_title(new_title)?;
+        let session_dir = self.session_dir(workspace, session_id)?;
+        if !session_dir.join(EVENTS_FILE).is_file() {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        // Acquire exclusive lock so we never race with an active agent process.
+        let _lock = SessionLock::try_acquire(&session_dir, session_id)?;
+        let mut meta = match read_meta(&session_dir) {
+            Some(m) => m,
+            None => reconstruct_meta_from_events(&session_dir, session_id, workspace)?,
+        };
+        let events_path = session_dir.join(EVENTS_FILE);
+        let mut events_file = open_private_append(&events_path)?;
+        write_jsonl_line(
+            &mut events_file,
+            &events_path,
+            &SessionRecord::TitleChanged {
+                title: normalized.clone(),
+                timestamp: unix_now_secs(),
+            },
+        )?;
+        meta.title = normalized.clone();
+        write_meta_atomic(&session_dir, &meta)?;
+        Ok(normalized)
+    }
+
     fn delete_session(&self, workspace: &Path, session_id: &str) -> Result<(), SessionError> {
         validate_session_id(session_id)?;
         let session_dir = self.session_dir(workspace, session_id)?;
@@ -877,9 +1035,13 @@ impl SessionStore for JsonlSessionStore {
         let lock = SessionLock::try_acquire(&session_dir, session_id)?;
         drop(lock);
         fs::remove_dir_all(&session_dir).map_err(|source| SessionError::Io {
-            path: session_dir,
+            path: session_dir.clone(),
             source,
         })?;
+        // Best-effort cleanup of empty workspace bucket directory.
+        if let Some(bucket) = session_dir.parent() {
+            let _ = fs::remove_dir(bucket);
+        }
         Ok(())
     }
 
@@ -913,6 +1075,83 @@ impl SessionStore for JsonlSessionStore {
         }
         Ok(removed)
     }
+
+    fn retention_limits(&self) -> (usize, Option<u64>) {
+        (self.max_sessions_per_workspace, self.max_age_days)
+    }
+}
+
+fn scan_bucket_dir(
+    bucket: &Path,
+    fallback_workspace: Option<&Path>,
+) -> Result<Vec<SessionSummary>, SessionError> {
+    let entries = fs::read_dir(bucket).map_err(|source| SessionError::Io {
+        path: bucket.to_path_buf(),
+        source,
+    })?;
+    let mut summaries = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(EVENTS_FILE).is_file() {
+            continue;
+        }
+        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_session_id(dir_name).is_err() {
+            continue;
+        }
+        let active = SessionLock::is_locked(&path);
+        let fallback_ws = fallback_workspace.unwrap_or_else(|| Path::new(""));
+        let meta = match read_meta(&path) {
+            Some(m) => m,
+            None => match reconstruct_meta_from_events(&path, dir_name, fallback_ws) {
+                Ok(m) if !m.workspace.as_os_str().is_empty() => m,
+                _ => continue,
+            },
+        };
+        if meta.turn_count == 0 {
+            continue;
+        }
+        let size_bytes = dir_size_bytes(&path);
+        let workspace_exists = meta.workspace.is_dir();
+        summaries.push(SessionSummary {
+            id: meta.id,
+            workspace: meta.workspace,
+            model: meta.model,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+            turn_count: meta.turn_count,
+            title: if meta.title.is_empty() {
+                "(untitled session)".to_string()
+            } else {
+                meta.title
+            },
+            interrupted: !active && meta.in_progress,
+            active,
+            size_bytes,
+            workspace_exists,
+        });
+    }
+    Ok(summaries)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(md) = fs::symlink_metadata(&path) {
+            if md.is_file() {
+                total = total.saturating_add(md.len());
+            } else if md.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&path));
+            }
+        }
+    }
+    total
 }
 
 struct PendingToolBatch {
@@ -1330,6 +1569,7 @@ fn load_and_repair_session(
                 );
                 in_turn = false;
             }
+            SessionRecord::TitleChanged { .. } => {}
         }
     }
 
@@ -1601,6 +1841,9 @@ fn reconstruct_meta_from_events(
             SessionRecord::Compacted { timestamp, .. } => {
                 meta.updated_at = timestamp;
             }
+            SessionRecord::TitleChanged { title, .. } => {
+                meta.title = title;
+            }
             _ => {}
         }
     }
@@ -1710,6 +1953,51 @@ pub fn summarize_title(text: &str) -> String {
     out
 }
 
+/// Normalize a user-provided custom session title (collapses whitespace, rejects empty, caps at 120 chars).
+pub fn normalize_custom_title(text: &str) -> Result<String, SessionError> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Err(SessionError::InvalidTitle(
+            "session title cannot be empty".to_string(),
+        ));
+    }
+    let mut out = String::new();
+    for ch in collapsed.chars().take(120) {
+        out.push(ch);
+    }
+    if collapsed.chars().count() > 120 {
+        out.push('…');
+    }
+    Ok(out)
+}
+
+/// Human-friendly binary byte count (`512 B`, `14.2 KiB`, `2.3 MiB`, `1.1 GiB`).
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        let v = b / KIB;
+        if v >= 100.0 {
+            format!("{v:.0} KiB")
+        } else {
+            format!("{v:.1} KiB")
+        }
+    } else if b < GIB {
+        let v = b / MIB;
+        if v >= 100.0 {
+            format!("{v:.0} MiB")
+        } else {
+            format!("{v:.1} MiB")
+        }
+    } else {
+        format!("{:.1} GiB", b / GIB)
+    }
+}
+
 /// Deterministic 16-hex-char bucket name derived from canonicalized workspace path.
 pub fn workspace_hash(workspace: &Path) -> String {
     let bytes = workspace.as_os_str().as_encoded_bytes();
@@ -1779,6 +2067,12 @@ pub fn format_session_id_timestamp(epoch_secs: u64) -> String {
 pub fn format_utc_compact(epoch_secs: u64) -> String {
     let (y, m, d, hh, mm, _) = utc_components(epoch_secs);
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+/// Short UTC timestamp (`YYYY-MM-DD HH:MM`) for dense table/list columns.
+pub fn format_utc_short(epoch_secs: u64) -> String {
+    let (y, m, d, hh, mm, _) = utc_components(epoch_secs);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex digest (zero external deps).
@@ -2234,5 +2528,184 @@ mod tests {
             &loaded.transcript[2],
             TranscriptSnapshot::Notice { kind: SessionNoticeKind::Info, .. }
         ));
+    }
+
+    #[test]
+    fn list_all_sessions_aggregates_across_workspaces_tracks_size_and_missing_dirs() {
+        let dir = TempDir::new().unwrap();
+        let ws_a = dir.path().join("repo-a");
+        let ws_b = dir.path().join("repo-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        let mut wa = store.create_session(&ws_a, "model-a").unwrap();
+        let id_a = wa.session_id().unwrap().to_string();
+        wa.append(&SessionRecord::UserPrompt {
+            display_text: "Work in A".into(),
+            llm_prompt: "Work in A".into(),
+            preloaded_skill: None,
+            timestamp: 1_700_000_100,
+        })
+        .unwrap();
+        wa.append(&SessionRecord::TurnEnded {
+            outcome: TurnOutcome::Completed,
+            timestamp: 1_700_000_110,
+        })
+        .unwrap();
+        drop(wa);
+
+        let mut wb = store.create_session(&ws_b, "model-b").unwrap();
+        let id_b = wb.session_id().unwrap().to_string();
+        wb.append(&SessionRecord::UserPrompt {
+            display_text: "Work in B".into(),
+            llm_prompt: "Work in B".into(),
+            preloaded_skill: None,
+            timestamp: 1_700_000_200,
+        })
+        .unwrap();
+        wb.append(&SessionRecord::TurnEnded {
+            outcome: TurnOutcome::Completed,
+            timestamp: 1_700_000_220,
+        })
+        .unwrap();
+        drop(wb);
+
+        // Remove ws_b from disk to verify missing-workspace detection.
+        fs::remove_dir_all(&ws_b).unwrap();
+
+        let all = store.list_all_sessions().unwrap();
+        assert_eq!(all.len(), 2);
+        // Sorted newest updated_at first -> id_b then id_a.
+        assert_eq!(all[0].id, id_b);
+        assert_eq!(all[0].workspace, ws_b);
+        assert!(!all[0].workspace_exists);
+        assert!(all[0].size_bytes > 0);
+
+        assert_eq!(all[1].id, id_a);
+        assert_eq!(all[1].workspace, ws_a);
+        assert!(all[1].workspace_exists);
+        assert!(all[1].size_bytes > 0);
+
+        // Deleting sole session in ws_b also removes its now-empty bucket directory.
+        let bucket_b = store.workspace_bucket(&ws_b);
+        assert!(bucket_b.is_dir());
+        store.delete_session(&ws_b, &id_b).unwrap();
+        assert!(!bucket_b.exists());
+    }
+
+    #[test]
+    fn rename_session_persists_across_meta_and_reconstruction_and_respects_locks() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        let mut w = store.create_session(&ws, "qwen").unwrap();
+        let id = w.session_id().unwrap().to_string();
+        w.append(&SessionRecord::UserPrompt {
+            display_text: "initial prompt text".into(),
+            llm_prompt: "initial prompt text".into(),
+            preloaded_skill: None,
+            timestamp: 1_700_000_000,
+        })
+        .unwrap();
+        w.append(&SessionRecord::AssistantFinal {
+            content: "reply".into(),
+        })
+        .unwrap();
+        w.append(&SessionRecord::TurnEnded {
+            outcome: TurnOutcome::Completed,
+            timestamp: 1_700_000_010,
+        })
+        .unwrap();
+
+        // While locked, rename must fail with Locked.
+        assert!(matches!(
+            store.rename_session(&ws, &id, "New Title"),
+            Err(SessionError::Locked(_))
+        ));
+        drop(w);
+
+        // Empty / whitespace-only title rejected.
+        assert!(matches!(
+            store.rename_session(&ws, &id, "   \n\t "),
+            Err(SessionError::InvalidTitle(_))
+        ));
+
+        // Valid rename updates meta.json and keeps updated_at unchanged.
+        let saved = store
+            .rename_session(&ws, &id, "  Fix   auth   bug  ")
+            .unwrap();
+        assert_eq!(saved, "Fix auth bug");
+        let list = store.list_sessions(&ws).unwrap();
+        assert_eq!(list[0].title, "Fix auth bug");
+        assert_eq!(list[0].updated_at, 1_700_000_010);
+
+        // Deleting meta.json still reconstructs the custom title from TitleChanged in events.jsonl.
+        let meta_path = store.session_dir(&ws, &id).unwrap().join(META_FILE);
+        fs::remove_file(&meta_path).unwrap();
+        let rebuilt = store.list_all_sessions().unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].title, "Fix auth bug");
+
+        // Opening the renamed session keeps LLM messages and visual transcript structurally valid.
+        let (loaded, _lock) = store.open_session(&ws, &id, "sys", false).unwrap();
+        assert!(is_history_structurally_valid(&loaded.messages));
+        assert_eq!(loaded.messages.len(), 3); // system + user + assistant
+        assert_eq!(loaded.transcript.len(), 2);
+    }
+
+    #[test]
+    fn plan_prune_sessions_separates_orphaned_and_expired_and_skips_active() {
+        let now = 2_000_000_000u64;
+        let old = now - 40 * 86_400;
+        let recent = now - 3600;
+        let mk = |id: &str, ws: &str, updated_at: u64, active: bool, ws_exists: bool, size: u64| {
+            SessionSummary {
+                id: id.into(),
+                workspace: PathBuf::from(ws),
+                model: "m".into(),
+                created_at: updated_at,
+                updated_at,
+                turn_count: 1,
+                title: id.into(),
+                interrupted: false,
+                active,
+                size_bytes: size,
+                workspace_exists: ws_exists,
+            }
+        };
+
+        let sessions = vec![
+            mk("active-old", "/a", old, true, true, 100),
+            mk("active-orphan", "/gone", old, true, false, 200),
+            mk("idle-orphan-old", "/gone", old, false, false, 300),
+            mk("ws-a-newest", "/a", recent, false, true, 400),
+            mk("ws-a-second", "/a", recent - 10, false, true, 500),
+            mk("ws-a-overcap", "/a", recent - 20, false, true, 600),
+            mk("ws-b-too-old", "/b", old, false, true, 700),
+        ];
+
+        // Cap 2 per workspace, max age 30 days.
+        let plan = plan_prune_sessions(&sessions, 2, Some(30), now);
+        assert_eq!(plan.orphaned.len(), 1);
+        assert_eq!(plan.orphaned[0].id, "idle-orphan-old");
+
+        let expired_ids: Vec<&str> = plan.expired.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(expired_ids, vec!["ws-a-overcap", "ws-b-too-old"]);
+        assert_eq!(plan.total_count(), 3);
+        assert_eq!(plan.total_bytes(), 300 + 600 + 700);
+    }
+
+    #[test]
+    fn format_bytes_compact_formats_units_cleanly() {
+        assert_eq!(format_bytes_compact(0), "0 B");
+        assert_eq!(format_bytes_compact(512), "512 B");
+        assert_eq!(format_bytes_compact(1024), "1.0 KiB");
+        assert_eq!(format_bytes_compact(1536), "1.5 KiB");
+        assert_eq!(format_bytes_compact(150 * 1024), "150 KiB");
+        assert_eq!(format_bytes_compact(2 * 1024 * 1024 + 512 * 1024), "2.5 MiB");
+        assert_eq!(format_bytes_compact(2 * 1024 * 1024 * 1024), "2.0 GiB");
     }
 }

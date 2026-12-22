@@ -273,3 +273,78 @@ async fn cli_resume_fails_fast_before_tui_on_missing_locked_or_workspace_mismatc
 
     server.abort();
 }
+
+#[test]
+fn cli_sessions_list_subcommand_works_offline_across_workspaces_and_supports_current_filter() {
+    let dir = TempDir::new().unwrap();
+    let ws_a = dir.path().join("alpha-repo");
+    let ws_b = dir.path().join("beta-repo");
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let ws_a = std::fs::canonicalize(&ws_a).unwrap();
+    let ws_b = std::fs::canonicalize(&ws_b).unwrap();
+
+    let store = JsonlSessionStore::with_root(sessions_dir.clone(), 50, Some(30));
+    let id_a = seed_session(&store, &ws_a, "Alpha task", false);
+    let id_b = seed_session(&store, &ws_b, "Beta task", true);
+    store
+        .rename_session(&ws_a, &id_a, "Custom Alpha Title")
+        .unwrap();
+
+    // Delete ws_b so it shows up as [missing workspace] in cross-workspace listing.
+    std::fs::remove_dir_all(&ws_b).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agent");
+
+    // 1. `agent sessions --list` lists across ALL workspaces offline.
+    let all_out = Command::new(bin)
+        .args([
+            "sessions",
+            "--list",
+            "--workspace",
+            ws_a.to_str().unwrap(),
+            "--sessions-dir",
+            sessions_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        all_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let stdout_all = String::from_utf8_lossy(&all_out.stdout);
+    assert!(stdout_all.contains(&id_a), "stdout: {stdout_all}");
+    assert!(stdout_all.contains(&id_b), "stdout: {stdout_all}");
+    assert!(
+        stdout_all.contains("Custom Alpha Title"),
+        "stdout: {stdout_all}"
+    );
+    assert!(
+        stdout_all.contains("[missing workspace]"),
+        "stdout: {stdout_all}"
+    );
+
+    // 2. `agent sessions --list --current` filters to only the current workspace.
+    let cur_out = Command::new(bin)
+        .args([
+            "--sessions-dir",
+            sessions_dir.to_str().unwrap(),
+            "sessions",
+            "--list",
+            "--current",
+            "--workspace",
+            ws_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cur_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cur_out.stderr)
+    );
+    let stdout_cur = String::from_utf8_lossy(&cur_out.stdout);
+    assert!(stdout_cur.contains(&id_a), "stdout: {stdout_cur}");
+    assert!(!stdout_cur.contains(&id_b), "stdout: {stdout_cur}");
+}

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod layout;
 pub mod render;
+pub mod sessions;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -134,12 +135,12 @@ pub fn restore_terminal() {
     }
 }
 
-struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+pub(crate) struct TerminalGuard {
+    pub(crate) terminal: Terminal<CrosstermBackend<io::Stdout>>,
 }
 
 impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(
@@ -166,11 +167,14 @@ impl Drop for TerminalGuard {
 }
 
 pub fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        prev(info);
-    }));
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev(info);
+        }));
+    });
 }
 
 struct PendingQuestion {
