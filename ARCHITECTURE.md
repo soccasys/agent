@@ -104,23 +104,25 @@ sequenceDiagram
     TUI->>Agent: UiCommand::SubmitPrompt(text)
     Agent->>vLLM: POST /chat/completions (stream: true)
     loop SSE Chunks
-        vLLM-->>Agent: delta (reasoning / content / tool_calls)
+        vLLM-->>Agent: delta (reasoning / content / tool_calls / usage)
         Agent-->>TUI: AgentEvent::ReasoningDelta / ContentDelta
         Note over TUI: Coalesce deltas - redraw at <= 33ms tick
     end
+    Agent-->>TUI: AgentEvent::StepUsage (live context size + guarded step tok/s)
     Agent->>Tool: Execute bash / fs / webfetch / explore / question
-    Tool-->>Agent: Progress / Result (or oneshot QuestionResponse)
+    Tool-->>Agent: Progress / ExploreUsage / Result (or oneshot QuestionResponse)
     Agent-->>TUI: ToolFinished / ToolActivity / Explore* / QuestionAnswered
     Agent->>vLLM: Follow-up POST with tool result
     vLLM-->>Agent: Final content deltas + usage
-    Agent-->>TUI: AgentEvent::TurnUsage + TurnFinished
+    Agent-->>TUI: AgentEvent::StepUsage + TurnUsage + TurnFinished
 ```
 
 ### Channel & Cancellation Contract
 
 - **`UiCommand` (TUI -> Agent, bounded `mpsc`):** `SubmitPrompt(PromptSubmission)` (carrying user-visible `display_text`, expanded `llm_prompt`, and optional `preloaded_skill`), `RunShellCommand(String)`, `ContinueTurn`, `Compact`, `ClearHistory`, `SwitchSession(String)`, `SwitchModel { model, lookup_metadata, initial }`, `Shutdown`.
 - **`PendingQuestion` (Agent -> TUI, bounded `mpsc` + `oneshot`):** Sent by `TuiQuestionPrompter::ask(...)`; suspends the agent loop until the TUI sends back `QuestionResponse` (`Answered`, `Dismissed`, or `Cancelled`) or the turn's `CancellationToken` fires.
-- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `AssistantStepStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted`, `ToolFinished`, `WebFetchStarted`, `ToolActivity { call_id, tool_name, summary, diff_preview, is_error }`, `ExploreStarted`, `ExploreProgress`, `ExploreFinished`, `QuestionAnswered`, `SkillLoaded`, `ContextCompacted`, `LoopGuardWarning(String)`, `TurnUsage`, `MaxTurnsReached(usize)`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`, `ShellCommandFinished`, `SessionRestored(Box<LoadedSession>)`, `SessionChanged { session_id }`, `ModelSwitched { model, max_context_tokens, vision_enabled, stripped_images, initial }`, `SessionWarning(String)`.
+- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `AssistantStepStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted`, `ToolFinished`, `WebFetchStarted`, `ToolActivity { call_id, tool_name, summary, diff_preview, is_error }`, `ExploreStarted`, `ExploreProgress`, `ExploreUsage`, `ExploreFinished`, `QuestionAnswered`, `SkillLoaded`, `ContextCompacted`, `LoopGuardWarning(String)`, `StepUsage`, `TurnUsage`, `MaxTurnsReached(usize)`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`, `ShellCommandFinished`, `SessionRestored(Box<LoadedSession>)`, `SessionChanged { session_id }`, `ModelSwitched { model, max_context_tokens, vision_enabled, stripped_images, initial }`, `SessionWarning(String)`.
+- **Telemetry Split (`StepUsage` vs. `TurnUsage`):** `StepUsage` fires immediately after each LLM round-trip with exact latest-step occupancy (`prompt_tokens + completion_tokens`) and guarded per-step decode speed (`≥ 8` completion tokens and `≥ 100ms`, carrying forward prior `tok/s` on tiny tool-call steps) to keep the status bar live without mutating assistant footers. `TurnUsage` fires once at turn completion to stamp turn-wide elapsed time and turn-average `tok/s` onto the final assistant message footer while preserving the latest guarded step `tok/s` in the status bar. `ContextCompacted` clears stale status-bar telemetry immediately.
 - **Render Coalescing:** Incoming delta bursts drain eagerly and flip `state.dirty = true`; a 33 ms frame timer triggers redraws while user keyboard/paste/mouse/resize events redraw immediately.
 - **Immediate Cancellation & Signal Hygiene:** The active turn's `CancellationToken` lives in an `Arc<Mutex<Option<CancellationToken>>>` shared between the TUI loop and the agent worker. Pressing `Esc` or `Ctrl+C` while busy cancels that token directly—without waiting behind queued `UiCommand` messages—immediately aborting `reqwest` streams, `webfetch`, `explore` subagents, `question` waits, and sandbox PID-1 trees. Both `SIGTERM` and `SIGHUP` (e.g. SSH disconnect / closed terminal) trigger graceful cancellation, worker shutdown, and RAII terminal restoration.
 
@@ -223,7 +225,7 @@ flowchart TD
 
 - Spawns an isolated child turn loop sharing `LlmClient`, `WorkspaceFsTools`, and `ro_bash` (`SandboxHost::into_readonly()`), advertising only `read_file`, `read_image` (when vision is enabled), `glob`, `grep`, read-only `bash`, and `report_findings` (no write tools and no recursive `explore`).
 - Runs with unlimited turns by default (relying on `report_findings`, plain-text exit, loop/repetition guards, compaction, and user abort), with an optional `subagent_max_turns` cap when tighter bounds are desired; also enforces read-only tool deduplication, auto-compaction, streaming repetition detection, and 3× tool-loop breaking.
-- Emits non-blocking `ExploreProgress` updates into the parent TUI card on each tool call and terminates immediately on `report_findings` (falling back to final assistant text if omitted) or parent `CancellationToken` abort.
+- Emits non-blocking `ExploreProgress` and per-step `ExploreUsage` (subagent context occupancy + decode `tok/s`) updates into the parent TUI `ExploreCard` without affecting the main status bar, and terminates immediately on `report_findings` (falling back to final assistant text if omitted) or parent `CancellationToken` abort.
 
 ### 6.4 Skills Discovery & Injection (`src/skills.rs`)
 
@@ -266,9 +268,9 @@ flowchart LR
 - **Per-Tool Checkpoint Cadence:**
   1. `Header` written lazily alongside the first `UserPrompt`.
   2. `UserPrompt` flushed before calling the LLM.
-  3. `AssistantReasoning` flushed when reasoning completes; `AssistantToolBatch` flushed **before** running any tool in the batch.
+  3. `AssistantReasoning` flushed when reasoning completes; `StepUsage` and `AssistantToolBatch` flushed **before** running any tool in the batch (and `StepUsage` flushes on early cancel/error after completed steps so `--resume` restores accurate context occupancy without touching earlier assistant footers).
   4. Each individual tool flushes its typed result record (`ToolBashFinished`, `ToolActivityFinished`, `ToolExploreFinished`, `ToolQuestionFinished`, `ToolSkillFinished`, or `ToolResultSynthetic`) immediately upon completion; `ToolBatchImages` externalizes base64 `data:` URIs to `blobs/<sha256>` and writes `blob://<sha256>;mime=<mime>` references.
-  5. `AssistantFinal`, `TurnUsage`, `Compacted`, `LoopGuardWarning`, `Notice`, and `TurnEnded` flush on completion/compaction/error.
+  5. `AssistantFinal`, `TurnUsage`, `Compacted` (which also clears stale `last_usage` telemetry), `LoopGuardWarning`, `Notice`, and `TurnEnded` flush on completion/compaction/error.
 - **Deterministic Reload & Repair (`load_and_repair_session`):**
   - Verifies `Header.schema_version == 1` and canonicalized `Header.workspace == current_workspace` (failing fast with `SessionError::WorkspaceMismatch` otherwise).
   - Discards a truncated/corrupt **final** JSONL line (emitting a warning and setting `interrupted = true`), while rejecting mid-file corruption.

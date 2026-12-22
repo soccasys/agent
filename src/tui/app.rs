@@ -156,6 +156,9 @@ pub enum TranscriptBlock {
         live_status: Option<String>,
         steps: Option<usize>,
         duration: Option<Duration>,
+        context_tokens: Option<u64>,
+        max_context_tokens: Option<u64>,
+        tokens_per_sec: Option<f64>,
         is_error: bool,
         preview: String,
         version: u64,
@@ -569,6 +572,9 @@ impl TranscriptBlock {
                 live_status,
                 steps,
                 duration,
+                context_tokens,
+                max_context_tokens,
+                tokens_per_sec,
                 is_error,
                 preview,
                 version,
@@ -587,14 +593,27 @@ impl TranscriptBlock {
                 let bar = Style::default().fg(accent).bg(bg);
                 let mut lines = vec![pad_surface_line(vec![Span::styled("▎", bar)], width, bg)];
 
+                let tel = format_explore_telemetry(
+                    *context_tokens,
+                    *max_context_tokens,
+                    *tokens_per_sec,
+                );
                 let meta = if let Some(live) = live_status {
-                    live.clone()
+                    if tel.is_empty() {
+                        live.clone()
+                    } else {
+                        format!("{live} · {tel}")
+                    }
                 } else {
                     let st = steps.unwrap_or(0);
-                    let dur = duration
-                        .map(|d| format!(" · {:.1}s", d.as_secs_f64()))
-                        .unwrap_or_default();
-                    format!("done ({st} steps{dur})")
+                    let mut parts = vec![format!("{st} steps")];
+                    if let Some(d) = duration {
+                        parts.push(format!("{:.1}s", d.as_secs_f64()));
+                    }
+                    if !tel.is_empty() {
+                        parts.push(tel);
+                    }
+                    format!("done ({})", parts.join(" · "))
                 };
                 let verb = "explore  ";
                 let prefix_w = 2 + UnicodeWidthStr::width(verb);
@@ -625,15 +644,31 @@ impl TranscriptBlock {
                         bg,
                     ));
                 } else {
-                    lines.push(pad_surface_line(
-                        vec![
-                            Span::styled("▎ ", bar),
-                            Span::styled(verb, verb_style),
-                            Span::styled(meta, meta_style),
-                        ],
-                        width,
-                        bg,
-                    ));
+                    if prefix_w + meta_w + CARD_PAD_RIGHT <= width {
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(verb, verb_style),
+                                Span::styled(meta, meta_style),
+                            ],
+                            width,
+                            bg,
+                        ));
+                    } else {
+                        lines.push(pad_surface_line(
+                            vec![Span::styled("▎ ", bar), Span::styled(verb, verb_style)],
+                            width,
+                            bg,
+                        ));
+                        lines.extend(wrap_plain_text_padded(
+                            &meta,
+                            width,
+                            CARD_PAD_RIGHT,
+                            "▎ ",
+                            bar,
+                            meta_style,
+                        ));
+                    }
                     lines.extend(wrap_plain_text_padded(
                         mission,
                         width,
@@ -1476,6 +1511,7 @@ pub struct AppState {
     pub tool_output_expanded_default: bool,
     pub max_context_tokens: Option<u64>,
     pub telemetry: Option<TurnTelemetry>,
+    step_tps_updated_this_turn: bool,
     pub toast: Option<(String, Instant)>,
     pub dirty: bool,
 }
@@ -1538,6 +1574,7 @@ impl AppState {
             tool_output_expanded_default: true,
             max_context_tokens: None,
             telemetry: None,
+            step_tps_updated_this_turn: false,
             toast: None,
             dirty: true,
         };
@@ -1857,6 +1894,8 @@ impl AppState {
                     mission,
                     steps,
                     duration_ms,
+                    context_tokens,
+                    tokens_per_sec,
                     is_error,
                     preview,
                 } => TranscriptBlock::ExploreCard {
@@ -1865,6 +1904,9 @@ impl AppState {
                     live_status: None,
                     steps: Some(*steps),
                     duration: Some(Duration::from_millis(*duration_ms)),
+                    context_tokens: *context_tokens,
+                    max_context_tokens: self.max_context_tokens,
+                    tokens_per_sec: *tokens_per_sec,
                     is_error: *is_error,
                     preview: preview.clone(),
                     version: 1,
@@ -1890,6 +1932,7 @@ impl AppState {
             elapsed: Duration::from_millis(u.elapsed_ms),
             tokens_per_sec: u.tokens_per_sec,
         });
+        self.step_tps_updated_this_turn = false;
 
         for warn in &loaded.warnings {
             self.push_notice(NoticeKind::Warning, warn.clone());
@@ -3253,6 +3296,7 @@ impl AppState {
                     self.blocks.clear();
                     self.selection = None;
                     self.telemetry = None;
+                    self.step_tps_updated_this_turn = false;
                     self.idle_title_marker = IdleTitleMarker::None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
@@ -3369,6 +3413,7 @@ impl AppState {
                 self.status = AgentUiStatus::Thinking;
                 self.idle_title_marker = IdleTitleMarker::None;
                 self.pending_turn_outcome = PendingTurnOutcome::Completed;
+                self.step_tps_updated_this_turn = false;
             }
             AgentEvent::AssistantStepStarted => {
                 self.finalize_active_streaming_blocks();
@@ -3531,6 +3576,9 @@ impl AppState {
                     live_status: Some("starting…".into()),
                     steps: None,
                     duration: None,
+                    context_tokens: None,
+                    max_context_tokens: self.max_context_tokens,
+                    tokens_per_sec: None,
                     is_error: false,
                     preview: String::new(),
                     version: 1,
@@ -3549,10 +3597,37 @@ impl AppState {
                     *version += 1;
                 }
             }
+            AgentEvent::ExploreUsage {
+                call_id,
+                context_tokens,
+                tokens_per_sec,
+            } => {
+                if let Some(TranscriptBlock::ExploreCard {
+                    context_tokens: ctx,
+                    tokens_per_sec: tps,
+                    version,
+                    ..
+                }) = self.blocks.iter_mut().rev().find(
+                    |b| matches!(b, TranscriptBlock::ExploreCard { call_id: id, .. } if id == &call_id),
+                ) {
+                    if context_tokens.is_none() {
+                        *ctx = None;
+                        *tps = None;
+                    } else {
+                        *ctx = context_tokens;
+                        if let Some(v) = tokens_per_sec {
+                            *tps = Some(v);
+                        }
+                    }
+                    *version += 1;
+                }
+            }
             AgentEvent::ExploreFinished {
                 call_id,
                 steps,
                 duration,
+                context_tokens,
+                tokens_per_sec,
                 is_error,
                 preview,
             } => {
@@ -3561,6 +3636,8 @@ impl AppState {
                     live_status,
                     steps: st,
                     duration: dur,
+                    context_tokens: ctx,
+                    tokens_per_sec: tps,
                     is_error: err,
                     preview: prev,
                     version,
@@ -3571,6 +3648,12 @@ impl AppState {
                     *live_status = None;
                     *st = Some(steps);
                     *dur = Some(duration);
+                    if context_tokens.is_some() {
+                        *ctx = context_tokens;
+                    }
+                    if let Some(v) = tokens_per_sec {
+                        *tps = Some(v);
+                    }
                     *err = is_error;
                     *prev = preview;
                     *version += 1;
@@ -3581,6 +3664,8 @@ impl AppState {
                 summary_chars,
                 automatic,
             } => {
+                self.telemetry = None;
+                self.step_tps_updated_this_turn = false;
                 let kind_label = if automatic {
                     "Auto-compacted"
                 } else {
@@ -3596,6 +3681,28 @@ impl AppState {
             AgentEvent::LoopGuardWarning(msg) => {
                 self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Warning, msg);
+            }
+            AgentEvent::StepUsage {
+                prompt_tokens,
+                completion_tokens,
+                tokens_per_sec,
+            } => {
+                if tokens_per_sec.is_some() {
+                    self.step_tps_updated_this_turn = true;
+                }
+                let carried_tps = tokens_per_sec
+                    .or_else(|| self.telemetry.as_ref().and_then(|t| t.tokens_per_sec));
+                let prev_elapsed = self
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.elapsed)
+                    .unwrap_or(Duration::ZERO);
+                self.telemetry = Some(TurnTelemetry {
+                    prompt_tokens,
+                    completion_tokens,
+                    elapsed: prev_elapsed,
+                    tokens_per_sec: carried_tps,
+                });
             }
             AgentEvent::TurnUsage {
                 prompt_tokens,
@@ -3618,11 +3725,20 @@ impl AppState {
                     *footer = Some(meta);
                     *version += 1;
                 }
+                let bar_tps = if self.step_tps_updated_this_turn {
+                    self.telemetry
+                        .as_ref()
+                        .and_then(|t| t.tokens_per_sec)
+                        .or(tokens_per_sec)
+                } else {
+                    tokens_per_sec
+                        .or_else(|| self.telemetry.as_ref().and_then(|t| t.tokens_per_sec))
+                };
                 self.telemetry = Some(TurnTelemetry {
                     prompt_tokens,
                     completion_tokens,
                     elapsed,
-                    tokens_per_sec,
+                    tokens_per_sec: bar_tps,
                 });
             }
             AgentEvent::MaxTurnsReached(limit) => {
@@ -3758,6 +3874,31 @@ impl AppState {
             }
         }
     }
+}
+
+fn format_explore_telemetry(
+    context_tokens: Option<u64>,
+    max_context_tokens: Option<u64>,
+    tokens_per_sec: Option<f64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(tok) = context_tokens.filter(|&t| t > 0) {
+        let pct = max_context_tokens
+            .filter(|&m| m > 0)
+            .map(|m| {
+                let p = ((tok as f64 / m as f64) * 100.0).round() as u64;
+                format!(" ({p}%)")
+            })
+            .unwrap_or_default();
+        parts.push(format!(
+            "{} tok{pct}",
+            crate::tui::render::format_compact_tokens(tok)
+        ));
+    }
+    if let Some(tps) = tokens_per_sec {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    parts.join(" · ")
 }
 
 fn workspace_title_label(workspace_display: &str) -> String {

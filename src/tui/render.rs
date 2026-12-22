@@ -912,7 +912,7 @@ fn draw_status_bar(frame: &mut Frame<'_>, grid: PageGrid, area: Rect, state: &Ap
             .max_context_tokens
             .filter(|&m| m > 0)
             .map(|max_ctx| {
-                let pct = ((tel.prompt_tokens as f64 / max_ctx as f64) * 100.0).round() as u64;
+                let pct = ((total as f64 / max_ctx as f64) * 100.0).round() as u64;
                 format!(" ({pct}%)")
             })
             .unwrap_or_default();
@@ -2244,7 +2244,7 @@ fn shorten_home_path(path: &str) -> String {
     path.to_string()
 }
 
-fn format_compact_tokens(n: u64) -> String {
+pub(crate) fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000 {
         format!("{:.1}K", n as f64 / 1_000.0)
     } else {

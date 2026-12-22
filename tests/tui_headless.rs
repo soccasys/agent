@@ -499,6 +499,8 @@ fn renders_diff_card_explore_progress_and_compact_command() {
         call_id: "x1".into(),
         steps: 3,
         duration: Duration::from_secs(2),
+        context_tokens: Some(12_000),
+        tokens_per_sec: Some(48.5),
         is_error: false,
         preview: "Auth tokens are validated in src/auth.rs".into(),
     });
@@ -519,7 +521,9 @@ fn renders_diff_card_explore_progress_and_compact_command() {
     assert!(screen.contains("+new"));
     assert!(screen.contains("explore"));
     assert!(screen.contains("done (3 steps"));
-    assert!(screen.contains("(25%)"));
+    assert!(screen.contains("12.0K tok (12%)"));
+    assert!(screen.contains("48.5 tok/s"));
+    assert!(screen.contains("(26%)"));
 
     // /compact triggers AppAction::Compact
     state.handle_paste("/compact");
@@ -2065,4 +2069,112 @@ fn bang_shell_command_shows_shell_mode_runs_and_reverts_to_normal_mode() {
     assert!(after.contains("git status"), "after: {after}");
     assert!(after.contains("On branch main"), "after: {after}");
     assert!(after.contains("qwen3"), "composer caption should return to normal model mode");
+}
+
+#[test]
+fn live_step_usage_compaction_reset_and_explore_subagent_telemetry_render_accurately() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.max_context_tokens = Some(100_000);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+
+    // Start a multi-step turn: StepUsage immediately updates the bottom status bar before TurnFinished.
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::StepUsage {
+        prompt_tokens: 19_500,
+        completion_tokens: 500,
+        tokens_per_sec: Some(62.4),
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let step1 = buffer_text(&terminal);
+    assert!(step1.contains("20.0K tok (20%) · 62.4 tok/s"), "step1: {step1}");
+
+    // A tiny step (tokens_per_sec = None) updates context occupancy while carrying forward 62.4 tok/s.
+    state.apply_agent_event(AgentEvent::StepUsage {
+        prompt_tokens: 34_800,
+        completion_tokens: 200,
+        tokens_per_sec: None,
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let step2 = buffer_text(&terminal);
+    assert!(step2.contains("35.0K tok (35%) · 62.4 tok/s"), "step2: {step2}");
+
+    // Explore subagent updates live ExploreCard with its own context + tok/s without touching the main bar.
+    state.apply_agent_event(AgentEvent::ExploreStarted {
+        call_id: "x1".into(),
+        mission: "inspect parser".into(),
+    });
+    state.apply_agent_event(AgentEvent::ExploreUsage {
+        call_id: "x1".into(),
+        context_tokens: Some(8_000),
+        tokens_per_sec: Some(71.2),
+    });
+    state.apply_agent_event(AgentEvent::ExploreProgress {
+        call_id: "x1".into(),
+        status: "step 2: read src/lib.rs".into(),
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let during_explore = buffer_text(&terminal);
+    assert!(
+        during_explore.contains("8.0K tok (8%) · 71.2 tok/s"),
+        "during_explore: {during_explore}"
+    );
+    assert!(
+        during_explore.contains("35.0K tok (35%) · 62.4 tok/s"),
+        "main status bar must stay pinned to main context: {during_explore}"
+    );
+
+    // Narrow 40x12 viewport wraps ExploreCard telemetry cleanly without panicking.
+    let mut narrow = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    narrow.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Final step updates latest step tok/s to 41.0; TurnUsage puts turn-average 55.0 on the
+    // assistant footer while keeping latest step 41.0 in the bottom status bar.
+    state.apply_agent_event(AgentEvent::ExploreFinished {
+        call_id: "x1".into(),
+        steps: 3,
+        duration: Duration::from_secs(3),
+        context_tokens: Some(11_000),
+        tokens_per_sec: Some(68.0),
+        is_error: false,
+        preview: "Parser verified.".into(),
+    });
+    state.apply_agent_event(AgentEvent::ContentDelta("All done.".into()));
+    state.apply_agent_event(AgentEvent::StepUsage {
+        prompt_tokens: 49_000,
+        completion_tokens: 1_000,
+        tokens_per_sec: Some(41.0),
+    });
+    state.apply_agent_event(AgentEvent::TurnUsage {
+        prompt_tokens: 49_000,
+        completion_tokens: 1_000,
+        elapsed: Duration::from_secs(6),
+        tokens_per_sec: Some(55.0),
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let done = buffer_text(&terminal);
+    assert!(done.contains("qwen3 · 6.0s · 55.0 tok/s"), "footer: {done}");
+    assert!(done.contains("50.0K tok (50%) · 41.0 tok/s"), "bar: {done}");
+    assert!(
+        done.contains("11.0K tok (11%) · 68.0 tok/s"),
+        "explore finished card: {done}"
+    );
+
+    // ContextCompacted clears stale telemetry from the status bar immediately.
+    state.apply_agent_event(AgentEvent::ContextCompacted {
+        before_messages: 12,
+        summary_chars: 400,
+        automatic: false,
+    });
+    assert!(state.telemetry.is_none());
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let compacted = buffer_text(&terminal);
+    assert!(!compacted.contains("50.0K tok"), "compacted: {compacted}");
 }

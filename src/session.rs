@@ -168,6 +168,10 @@ pub enum SessionRecord {
         mission: String,
         steps: usize,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_per_sec: Option<f64>,
         is_error: bool,
         preview: String,
         llm_message: ChatMessage,
@@ -199,11 +203,22 @@ pub enum SessionRecord {
     AssistantFinal {
         content: String,
     },
+    /// Per-step context/speed checkpoint persisted before tool batches or on early turn exit
+    /// (cancel/error) so `--resume` restores accurate context occupancy without touching assistant footers.
+    StepUsage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_per_sec: Option<f64>,
+        model: String,
+    },
     TurnUsage {
         prompt_tokens: u64,
         completion_tokens: u64,
         elapsed_ms: u64,
         tokens_per_sec: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_tokens_per_sec: Option<f64>,
         model: String,
     },
     Compacted {
@@ -362,7 +377,7 @@ pub fn plan_prune_sessions(
 }
 
 /// Pure domain snapshot of a visual transcript block, converted 1:1 into `TranscriptBlock` by the TUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptSnapshot {
     User {
         text: String,
@@ -403,6 +418,8 @@ pub enum TranscriptSnapshot {
         mission: String,
         steps: usize,
         duration_ms: u64,
+        context_tokens: Option<u64>,
+        tokens_per_sec: Option<f64>,
         is_error: bool,
         preview: String,
     },
@@ -860,7 +877,7 @@ impl SessionWriter for JsonlSessionWriter {
                 self.meta.updated_at = *timestamp;
                 meta_dirty = true;
             }
-            SessionRecord::TurnUsage { model, .. }
+            SessionRecord::StepUsage { model, .. } | SessionRecord::TurnUsage { model, .. }
                 if !model.is_empty() && self.meta.model != *model =>
             {
                 self.meta.model = model.clone();
@@ -1444,6 +1461,8 @@ fn load_and_repair_session(
                 mission,
                 steps,
                 duration_ms,
+                context_tokens,
+                tokens_per_sec,
                 is_error,
                 preview,
                 llm_message,
@@ -1453,6 +1472,8 @@ fn load_and_repair_session(
                     mission,
                     steps,
                     duration_ms,
+                    context_tokens,
+                    tokens_per_sec,
                     is_error,
                     preview,
                 });
@@ -1522,11 +1543,29 @@ fn load_and_repair_session(
                     footer: None,
                 });
             }
+            SessionRecord::StepUsage {
+                prompt_tokens,
+                completion_tokens,
+                tokens_per_sec,
+                model,
+            } => {
+                last_prompt_tokens = prompt_tokens;
+                let carried_tps = tokens_per_sec
+                    .or_else(|| last_usage.as_ref().and_then(|u| u.tokens_per_sec));
+                last_usage = Some(SavedTurnUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    elapsed_ms: 0,
+                    tokens_per_sec: carried_tps,
+                    model,
+                });
+            }
             SessionRecord::TurnUsage {
                 prompt_tokens,
                 completion_tokens,
                 elapsed_ms,
                 tokens_per_sec,
+                step_tokens_per_sec,
                 model,
             } => {
                 last_prompt_tokens = prompt_tokens;
@@ -1544,11 +1583,14 @@ fn load_and_repair_session(
                 {
                     *footer = Some(meta);
                 }
+                let bar_tps = step_tokens_per_sec
+                    .or(tokens_per_sec)
+                    .or_else(|| last_usage.as_ref().and_then(|u| u.tokens_per_sec));
                 last_usage = Some(SavedTurnUsage {
                     prompt_tokens,
                     completion_tokens,
                     elapsed_ms,
-                    tokens_per_sec,
+                    tokens_per_sec: bar_tps,
                     model,
                 });
             }
@@ -1573,6 +1615,7 @@ fn load_and_repair_session(
                 messages = compacted_messages;
                 pending_shell_context.clear();
                 last_prompt_tokens = 0;
+                last_usage = None;
                 let kind_label = if automatic {
                     "Auto-compacted"
                 } else {
@@ -1705,6 +1748,8 @@ fn interrupted_tool_snapshot(tc: &ToolCall) -> TranscriptSnapshot {
                 mission,
                 steps: 0,
                 duration_ms: 0,
+                context_tokens: None,
+                tokens_per_sec: None,
                 is_error: true,
                 preview: "Interrupted before completion.".to_string(),
             }
@@ -2781,5 +2826,94 @@ mod tests {
         assert_eq!(format_bytes_compact(150 * 1024), "150 KiB");
         assert_eq!(format_bytes_compact(2 * 1024 * 1024 + 512 * 1024), "2.5 MiB");
         assert_eq!(format_bytes_compact(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn replay_handles_step_usage_compaction_telemetry_reset_and_explore_telemetry() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        let mut w = store.create_session(&ws, "qwen3").unwrap();
+        let id = w.session_id().unwrap().to_string();
+        w.append(&SessionRecord::UserPrompt {
+            display_text: "q1".into(),
+            llm_prompt: "q1".into(),
+            preloaded_skill: None,
+            timestamp: 1_700_000_000,
+        })
+        .unwrap();
+        w.append(&SessionRecord::ToolExploreFinished {
+            call_id: "x1".into(),
+            mission: "inspect src".into(),
+            steps: 2,
+            duration_ms: 1500,
+            context_tokens: Some(4_200),
+            tokens_per_sec: Some(52.3),
+            is_error: false,
+            preview: "ok".into(),
+            llm_message: ChatMessage::tool_result("x1", "ok"),
+        })
+        .unwrap();
+        w.append(&SessionRecord::AssistantFinal {
+            content: "answer 1".into(),
+        })
+        .unwrap();
+        w.append(&SessionRecord::TurnUsage {
+            prompt_tokens: 15_000,
+            completion_tokens: 200,
+            elapsed_ms: 4_000,
+            tokens_per_sec: Some(50.0),
+            step_tokens_per_sec: Some(44.0),
+            model: "qwen3".into(),
+        })
+        .unwrap();
+        w.append(&SessionRecord::StepUsage {
+            prompt_tokens: 28_000,
+            completion_tokens: 100,
+            tokens_per_sec: Some(38.5),
+            model: "qwen3".into(),
+        })
+        .unwrap();
+        drop(w);
+
+        let (loaded, mut w2) = store.open_session(&ws, &id, "sys", false).unwrap();
+        // StepUsage updates context/speed without overwriting turn 1's assistant footer.
+        assert_eq!(loaded.last_prompt_tokens, 28_000);
+        let usage = loaded.last_usage.as_ref().unwrap();
+        assert_eq!(usage.prompt_tokens, 28_000);
+        assert_eq!(usage.completion_tokens, 100);
+        assert_eq!(usage.tokens_per_sec, Some(38.5));
+        assert!(loaded.transcript.iter().any(|b| matches!(
+            b,
+            TranscriptSnapshot::AssistantMarkdown { footer: Some(f), .. } if f.contains("50.0 tok/s")
+        )));
+        assert!(loaded.transcript.iter().any(|b| matches!(
+            b,
+            TranscriptSnapshot::ExploreCard {
+                context_tokens: Some(4_200),
+                tokens_per_sec: Some(tps),
+                ..
+            } if (*tps - 52.3).abs() < 1e-6
+        )));
+
+        // Compacting must clear both last_prompt_tokens and last_usage on replay.
+        w2.append(&SessionRecord::Compacted {
+            compacted_messages: vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("[Context compacted] summary"),
+            ],
+            before_messages: 4,
+            summary_chars: 28,
+            automatic: false,
+            timestamp: 1_700_000_020,
+        })
+        .unwrap();
+        drop(w2);
+
+        let (loaded_after, _w3) = store.open_session(&ws, &id, "sys", false).unwrap();
+        assert_eq!(loaded_after.last_prompt_tokens, 0);
+        assert!(loaded_after.last_usage.is_none());
     }
 }

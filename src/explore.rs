@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::{compute_step_tokens_per_sec, compute_tokens_per_sec};
 use crate::compaction::{
     COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
     deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
@@ -18,7 +19,7 @@ use crate::fs_tools::{
 use crate::images::{ImageAttachment, ImageLimits, ReadImageArgs, read_image_tool_definition};
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, StreamDelta, ToolCall, ToolCallAssembler,
-    ToolDefinition, ToolFunctionDef,
+    ToolDefinition, ToolFunctionDef, Usage,
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition_with_mode};
 
@@ -37,10 +38,23 @@ struct ReportFindingsArgs {
 }
 
 #[derive(Debug, Clone)]
+pub enum ExploreUpdate {
+    Status(String),
+    Usage {
+        /// Subagent context occupancy (`prompt_tokens + completion_tokens`), or `None` after subagent compaction.
+        context_tokens: Option<u64>,
+        /// Latest guarded subagent step decode speed, or `None` when the step was too small to measure reliably.
+        tokens_per_sec: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ExploreOutcome {
     pub findings: String,
     pub steps_taken: usize,
     pub duration: Duration,
+    pub context_tokens: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
     pub cancelled: bool,
     pub is_error: bool,
 }
@@ -86,10 +100,10 @@ impl ExploreRunner {
         &self,
         args: ExploreArgs,
         cancel: CancellationToken,
-        mut on_progress: F,
+        mut on_update: F,
     ) -> ExploreOutcome
     where
-        F: FnMut(String) + Send,
+        F: FnMut(ExploreUpdate) + Send,
     {
         let started = Instant::now();
         let system_prompt = build_explorer_system_prompt(&args, self.options.vision_enabled);
@@ -111,8 +125,16 @@ impl ExploreRunner {
 
         let mut loop_detector = ToolLoopDetector::new(3);
         let mut last_prompt_tokens: u64 = 0;
+        let mut last_context_tokens: Option<u64> = None;
+        let mut last_step_tps: Option<f64> = None;
+        let mut total_completion_tokens: u64 = 0;
+        let mut total_stream_time = Duration::ZERO;
         let mut last_assistant_text = String::new();
         let mut steps_taken = 0usize;
+
+        let final_tps = |last_step: Option<f64>, total_comp: u64, stream_time: Duration| {
+            last_step.or_else(|| compute_tokens_per_sec(total_comp, stream_time))
+        };
 
         let compact_trigger = self
             .options
@@ -131,6 +153,12 @@ impl ExploreRunner {
                     findings: "Exploration cancelled by user.".into(),
                     steps_taken,
                     duration: started.elapsed(),
+                    context_tokens: last_context_tokens,
+                    tokens_per_sec: final_tps(
+                        last_step_tps,
+                        total_completion_tokens,
+                        total_stream_time,
+                    ),
                     cancelled: true,
                     is_error: true,
                 };
@@ -147,7 +175,9 @@ impl ExploreRunner {
                 && last_prompt_tokens >= trigger
                 && messages.len() > 3
             {
-                on_progress(format!("{step_tag}: compacting subagent context..."));
+                on_update(ExploreUpdate::Status(format!(
+                    "{step_tag}: compacting subagent context..."
+                )));
                 if let Ok(summary) = self
                     .summarize_for_compaction(&messages, cancel.clone())
                     .await
@@ -155,7 +185,13 @@ impl ExploreRunner {
                     messages =
                         build_compacted_history(&system_prompt, &summary, Some(&args.mission));
                     last_prompt_tokens = 0;
+                    last_context_tokens = None;
+                    last_step_tps = None;
                     loop_detector.reset();
+                    on_update(ExploreUpdate::Usage {
+                        context_tokens: None,
+                        tokens_per_sec: None,
+                    });
                 }
             }
 
@@ -167,6 +203,9 @@ impl ExploreRunner {
                 max_tokens: self.options.max_tokens,
             };
 
+            let stream_started = Instant::now();
+            let mut first_token_at: Option<Instant> = None;
+
             let mut stream = match self.llm.chat_stream(req, cancel.clone()).await {
                 Ok(s) => s,
                 Err(LlmError::Cancelled) => {
@@ -174,6 +213,12 @@ impl ExploreRunner {
                         findings: "Exploration cancelled by user.".into(),
                         steps_taken,
                         duration: started.elapsed(),
+                        context_tokens: last_context_tokens,
+                        tokens_per_sec: final_tps(
+                            last_step_tps,
+                            total_completion_tokens,
+                            total_stream_time,
+                        ),
                         cancelled: true,
                         is_error: true,
                     };
@@ -183,6 +228,12 @@ impl ExploreRunner {
                         findings: format!("Explore subagent LLM error: {err}"),
                         steps_taken,
                         duration: started.elapsed(),
+                        context_tokens: last_context_tokens,
+                        tokens_per_sec: final_tps(
+                            last_step_tps,
+                            total_completion_tokens,
+                            total_stream_time,
+                        ),
                         cancelled: false,
                         is_error: true,
                     };
@@ -192,11 +243,13 @@ impl ExploreRunner {
             let mut reasoning = String::new();
             let mut content = String::new();
             let mut tool_asm = ToolCallAssembler::default();
+            let mut step_usage: Option<Usage> = None;
             let mut repetition_hit = false;
 
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(StreamDelta::Reasoning(chunk)) => {
+                        first_token_at.get_or_insert_with(Instant::now);
                         reasoning.push_str(&chunk);
                         if detect_streaming_repetition(&reasoning) {
                             repetition_hit = true;
@@ -204,6 +257,7 @@ impl ExploreRunner {
                         }
                     }
                     Ok(StreamDelta::Content(chunk)) => {
+                        first_token_at.get_or_insert_with(Instant::now);
                         content.push_str(&chunk);
                         if detect_streaming_repetition(&content) {
                             repetition_hit = true;
@@ -216,10 +270,11 @@ impl ExploreRunner {
                         name,
                         arguments,
                     }) => {
+                        first_token_at.get_or_insert_with(Instant::now);
                         tool_asm.push(index, id, name, arguments);
                     }
                     Ok(StreamDelta::Usage(u)) => {
-                        last_prompt_tokens = u.prompt_tokens;
+                        step_usage = Some(u);
                     }
                     Ok(StreamDelta::FinishReason(_)) => {}
                     Err(LlmError::Cancelled) => {
@@ -227,6 +282,12 @@ impl ExploreRunner {
                             findings: "Exploration cancelled by user.".into(),
                             steps_taken,
                             duration: started.elapsed(),
+                            context_tokens: last_context_tokens,
+                            tokens_per_sec: final_tps(
+                                last_step_tps,
+                                total_completion_tokens,
+                                total_stream_time,
+                            ),
                             cancelled: true,
                             is_error: true,
                         };
@@ -236,6 +297,12 @@ impl ExploreRunner {
                             findings: format!("Explore subagent stream error: {err}"),
                             steps_taken,
                             duration: started.elapsed(),
+                            context_tokens: last_context_tokens,
+                            tokens_per_sec: final_tps(
+                                last_step_tps,
+                                total_completion_tokens,
+                                total_stream_time,
+                            ),
                             cancelled: false,
                             is_error: true,
                         };
@@ -243,8 +310,30 @@ impl ExploreRunner {
                 }
             }
 
+            let step_elapsed = first_token_at
+                .map(|t| t.elapsed())
+                .filter(|d| !d.is_zero())
+                .unwrap_or_else(|| stream_started.elapsed());
+            total_stream_time += step_elapsed;
+
+            if let Some(u) = step_usage {
+                last_prompt_tokens = u.prompt_tokens;
+                last_context_tokens = Some(u.prompt_tokens + u.completion_tokens);
+                total_completion_tokens += u.completion_tokens;
+                let step_tps = compute_step_tokens_per_sec(u.completion_tokens, step_elapsed);
+                if step_tps.is_some() {
+                    last_step_tps = step_tps;
+                }
+                on_update(ExploreUpdate::Usage {
+                    context_tokens: last_context_tokens,
+                    tokens_per_sec: step_tps,
+                });
+            }
+
             if repetition_hit {
-                on_progress(format!("{step_tag}: repetition detected, nudging subagent..."));
+                on_update(ExploreUpdate::Status(format!(
+                    "{step_tag}: repetition detected, nudging subagent..."
+                )));
                 messages.push(ChatMessage::user(
                     "SYSTEM WARNING: Streaming repetition detected. Stop repeating yourself and either inspect a different file or call `report_findings` with what you know.",
                 ));
@@ -268,13 +357,21 @@ impl ExploreRunner {
                     findings,
                     steps_taken,
                     duration: started.elapsed(),
+                    context_tokens: last_context_tokens,
+                    tokens_per_sec: final_tps(
+                        last_step_tps,
+                        total_completion_tokens,
+                        total_stream_time,
+                    ),
                     cancelled: false,
                     is_error: false,
                 };
             }
 
             if loop_detector.observe(&tool_calls) {
-                on_progress(format!("{step_tag}: repeated tool loop detected, breaking..."));
+                on_update(ExploreUpdate::Status(format!(
+                    "{step_tag}: repeated tool loop detected, breaking..."
+                )));
                 messages.push(ChatMessage::user(
                     "SYSTEM WARNING: You requested the exact same tool call 3 times in a row. Stop looping and either try a different query or call `report_findings` now.",
                 ));
@@ -301,13 +398,20 @@ impl ExploreRunner {
                         findings: "Exploration cancelled by user.".into(),
                         steps_taken,
                         duration: started.elapsed(),
+                        context_tokens: last_context_tokens,
+                        tokens_per_sec: final_tps(
+                            last_step_tps,
+                            total_completion_tokens,
+                            total_stream_time,
+                        ),
                         cancelled: true,
                         is_error: true,
                     };
                 }
 
+                let mut status_cb = |s: String| on_update(ExploreUpdate::Status(s));
                 match self
-                    .execute_subagent_tool(tc, steps_taken, cancel.clone(), &mut on_progress)
+                    .execute_subagent_tool(tc, steps_taken, cancel.clone(), &mut status_cb)
                     .await
                 {
                     SubToolOutcome::Result(msg, img) => {
@@ -328,6 +432,12 @@ impl ExploreRunner {
                             findings: "Exploration cancelled by user.".into(),
                             steps_taken,
                             duration: started.elapsed(),
+                            context_tokens: last_context_tokens,
+                            tokens_per_sec: final_tps(
+                                last_step_tps,
+                                total_completion_tokens,
+                                total_stream_time,
+                            ),
                             cancelled: true,
                             is_error: true,
                         };
@@ -346,6 +456,12 @@ impl ExploreRunner {
                     findings,
                     steps_taken,
                     duration: started.elapsed(),
+                    context_tokens: last_context_tokens,
+                    tokens_per_sec: final_tps(
+                        last_step_tps,
+                        total_completion_tokens,
+                        total_stream_time,
+                    ),
                     cancelled: false,
                     is_error: false,
                 };
@@ -373,6 +489,8 @@ impl ExploreRunner {
             findings: fallback,
             steps_taken,
             duration: started.elapsed(),
+            context_tokens: last_context_tokens,
+            tokens_per_sec: final_tps(last_step_tps, total_completion_tokens, total_stream_time),
             cancelled: false,
             is_error: false,
         }

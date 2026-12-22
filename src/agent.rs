@@ -12,7 +12,9 @@ use crate::compaction::{
     strip_images_for_compaction, strip_images_with_placeholder,
 };
 use crate::config::{DEFAULT_COMPACT_THRESHOLD_RATIO, ResumeTarget};
-use crate::explore::{ExploreArgs, ExploreOptions, ExploreRunner, explore_tool_definition};
+use crate::explore::{
+    ExploreArgs, ExploreOptions, ExploreRunner, ExploreUpdate, explore_tool_definition,
+};
 use crate::fs_tools::{
     EditFileArgs, GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, WriteFileArgs,
     edit_file_tool_definition, glob_tool_definition, grep_tool_definition,
@@ -117,10 +119,17 @@ pub enum AgentEvent {
         call_id: String,
         status: String,
     },
+    ExploreUsage {
+        call_id: String,
+        context_tokens: Option<u64>,
+        tokens_per_sec: Option<f64>,
+    },
     ExploreFinished {
         call_id: String,
         steps: usize,
         duration: Duration,
+        context_tokens: Option<u64>,
+        tokens_per_sec: Option<f64>,
         is_error: bool,
         preview: String,
     },
@@ -138,6 +147,12 @@ pub enum AgentEvent {
         automatic: bool,
     },
     LoopGuardWarning(String),
+    /// Per-step context occupancy and decode speed emitted as soon as each LLM step finishes.
+    StepUsage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        tokens_per_sec: Option<f64>,
+    },
     TurnUsage {
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -908,7 +923,10 @@ impl Agent {
         self.loop_detector.reset();
 
         let turn_started = Instant::now();
-        let mut total_prompt_tokens: u64 = 0;
+        let mut last_step_prompt_tokens: u64 = 0;
+        let mut last_step_completion_tokens: u64 = 0;
+        let mut last_step_tps: Option<f64> = None;
+        let mut step_usage_persisted = true;
         let mut total_completion_tokens: u64 = 0;
         let mut total_stream_time = Duration::ZERO;
 
@@ -938,41 +956,50 @@ impl Agent {
             prune_images_in_history(&mut self.messages, self.options.max_images_in_context);
 
             // 2. Auto-compact context if usage crossed configured threshold.
-            if self.should_auto_compact()
-                && let Err(err) = self
+            if self.should_auto_compact() {
+                match self
                     .compact_history(cancel.clone(), events, true, active_goal.as_deref())
                     .await
-            {
-                if matches!(err, LlmError::Cancelled) {
-                    self.persist_record(
-                        &SessionRecord::Notice {
-                            kind: SessionNoticeKind::Warning,
-                            text: "Turn cancelled by user.".into(),
-                        },
-                        Some(events),
-                    );
-                    self.persist_record(
-                        &SessionRecord::TurnEnded {
-                            outcome: TurnOutcome::Cancelled,
-                            timestamp: unix_now_secs(),
-                        },
-                        Some(events),
-                    );
-                    let _ = events.send(AgentEvent::TurnCancelled).await;
-                    let _ = events.send(AgentEvent::TurnFinished).await;
-                    return;
+                {
+                    Ok(()) => {
+                        last_step_prompt_tokens = 0;
+                        last_step_completion_tokens = 0;
+                        last_step_tps = None;
+                        step_usage_persisted = true;
+                    }
+                    Err(err) => {
+                        if matches!(err, LlmError::Cancelled) {
+                            self.persist_record(
+                                &SessionRecord::Notice {
+                                    kind: SessionNoticeKind::Warning,
+                                    text: "Turn cancelled by user.".into(),
+                                },
+                                Some(events),
+                            );
+                            self.persist_record(
+                                &SessionRecord::TurnEnded {
+                                    outcome: TurnOutcome::Cancelled,
+                                    timestamp: unix_now_secs(),
+                                },
+                                Some(events),
+                            );
+                            let _ = events.send(AgentEvent::TurnCancelled).await;
+                            let _ = events.send(AgentEvent::TurnFinished).await;
+                            return;
+                        }
+                        let warn = format!(
+                            "Auto-compaction failed ({err}); continuing with existing context."
+                        );
+                        self.persist_record(
+                            &SessionRecord::LoopGuardWarning {
+                                message: warn.clone(),
+                                injected_user_message: None,
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::LoopGuardWarning(warn)).await;
+                    }
                 }
-                let warn = format!(
-                    "Auto-compaction failed ({err}); continuing with existing context."
-                );
-                self.persist_record(
-                    &SessionRecord::LoopGuardWarning {
-                        message: warn.clone(),
-                        injected_user_message: None,
-                    },
-                    Some(events),
-                );
-                let _ = events.send(AgentEvent::LoopGuardWarning(warn)).await;
             }
 
             let _ = events.send(AgentEvent::AssistantStepStarted).await;
@@ -1094,8 +1121,21 @@ impl Agent {
 
             if let Some(u) = step_usage {
                 self.last_prompt_tokens = u.prompt_tokens;
-                total_prompt_tokens = u.prompt_tokens;
+                last_step_prompt_tokens = u.prompt_tokens;
+                last_step_completion_tokens = u.completion_tokens;
                 total_completion_tokens += u.completion_tokens;
+                let step_tps = compute_step_tokens_per_sec(u.completion_tokens, step_elapsed);
+                if step_tps.is_some() {
+                    last_step_tps = step_tps;
+                }
+                step_usage_persisted = false;
+                let _ = events
+                    .send(AgentEvent::StepUsage {
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                        tokens_per_sec: step_tps,
+                    })
+                    .await;
             }
 
             if !reasoning.is_empty() {
@@ -1116,6 +1156,18 @@ impl Agent {
             }
 
             if repetition_detected {
+                if !step_usage_persisted {
+                    self.persist_record(
+                        &SessionRecord::StepUsage {
+                            prompt_tokens: last_step_prompt_tokens,
+                            completion_tokens: last_step_completion_tokens,
+                            tokens_per_sec: last_step_tps,
+                            model: self.options.model.clone(),
+                        },
+                        Some(events),
+                    );
+                    step_usage_persisted = true;
+                }
                 let ui_warn =
                     "Streaming repetition detected; interrupting and prompting model to recover."
                         .to_string();
@@ -1136,6 +1188,17 @@ impl Agent {
             }
 
             if let Some(err) = stream_err {
+                if !step_usage_persisted {
+                    self.persist_record(
+                        &SessionRecord::StepUsage {
+                            prompt_tokens: last_step_prompt_tokens,
+                            completion_tokens: last_step_completion_tokens,
+                            tokens_per_sec: last_step_tps,
+                            model: self.options.model.clone(),
+                        },
+                        Some(events),
+                    );
+                }
                 match err {
                     LlmError::Cancelled => {
                         self.persist_record(
@@ -1178,6 +1241,17 @@ impl Agent {
             }
 
             if cancel.is_cancelled() {
+                if !step_usage_persisted {
+                    self.persist_record(
+                        &SessionRecord::StepUsage {
+                            prompt_tokens: last_step_prompt_tokens,
+                            completion_tokens: last_step_completion_tokens,
+                            tokens_per_sec: last_step_tps,
+                            model: self.options.model.clone(),
+                        },
+                        Some(events),
+                    );
+                }
                 self.persist_record(
                     &SessionRecord::Notice {
                         kind: SessionNoticeKind::Warning,
@@ -1206,10 +1280,11 @@ impl Agent {
                 let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
                 self.persist_record(
                     &SessionRecord::TurnUsage {
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
+                        prompt_tokens: last_step_prompt_tokens,
+                        completion_tokens: last_step_completion_tokens,
                         elapsed_ms: elapsed.as_millis() as u64,
                         tokens_per_sec: tps,
+                        step_tokens_per_sec: last_step_tps,
                         model: self.options.model.clone(),
                     },
                     Some(events),
@@ -1223,14 +1298,27 @@ impl Agent {
                 );
                 emit_usage(
                     events,
-                    total_prompt_tokens,
-                    total_completion_tokens,
+                    last_step_prompt_tokens,
+                    last_step_completion_tokens,
                     elapsed,
-                    total_stream_time,
+                    tps,
                 )
                 .await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
+            }
+
+            if !step_usage_persisted {
+                self.persist_record(
+                    &SessionRecord::StepUsage {
+                        prompt_tokens: last_step_prompt_tokens,
+                        completion_tokens: last_step_completion_tokens,
+                        tokens_per_sec: last_step_tps,
+                        model: self.options.model.clone(),
+                    },
+                    Some(events),
+                );
+                step_usage_persisted = true;
             }
 
             // Detect 3 consecutive identical tool-call batches and break the loop cleanly.
@@ -1376,10 +1464,11 @@ impl Agent {
                 );
                 self.persist_record(
                     &SessionRecord::TurnUsage {
-                        prompt_tokens: total_prompt_tokens,
-                        completion_tokens: total_completion_tokens,
+                        prompt_tokens: last_step_prompt_tokens,
+                        completion_tokens: last_step_completion_tokens,
                         elapsed_ms: elapsed.as_millis() as u64,
                         tokens_per_sec: tps,
+                        step_tokens_per_sec: last_step_tps,
                         model: self.options.model.clone(),
                     },
                     Some(events),
@@ -1396,10 +1485,10 @@ impl Agent {
                     .await;
                 emit_usage(
                     events,
-                    total_prompt_tokens,
-                    total_completion_tokens,
+                    last_step_prompt_tokens,
+                    last_step_completion_tokens,
                     elapsed,
-                    total_stream_time,
+                    tps,
                 )
                 .await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
@@ -1866,11 +1955,23 @@ impl Agent {
         let call_id_for_cb = tc.id.clone();
         let events_for_cb = events.clone();
         let outcome = runner
-            .run(args, cancel, move |status| {
-                let _ = events_for_cb.try_send(AgentEvent::ExploreProgress {
-                    call_id: call_id_for_cb.clone(),
-                    status,
-                });
+            .run(args, cancel, move |update| match update {
+                ExploreUpdate::Status(status) => {
+                    let _ = events_for_cb.try_send(AgentEvent::ExploreProgress {
+                        call_id: call_id_for_cb.clone(),
+                        status,
+                    });
+                }
+                ExploreUpdate::Usage {
+                    context_tokens,
+                    tokens_per_sec,
+                } => {
+                    let _ = events_for_cb.try_send(AgentEvent::ExploreUsage {
+                        call_id: call_id_for_cb.clone(),
+                        context_tokens,
+                        tokens_per_sec,
+                    });
+                }
             })
             .await;
 
@@ -1882,6 +1983,8 @@ impl Agent {
                     mission,
                     steps: outcome.steps_taken,
                     duration_ms: outcome.duration.as_millis() as u64,
+                    context_tokens: outcome.context_tokens,
+                    tokens_per_sec: outcome.tokens_per_sec,
                     is_error: true,
                     preview: "Cancelled by user.".to_string(),
                     llm_message,
@@ -1895,6 +1998,8 @@ impl Agent {
                 call_id: tc.id.clone(),
                 steps: outcome.steps_taken,
                 duration: outcome.duration,
+                context_tokens: outcome.context_tokens,
+                tokens_per_sec: outcome.tokens_per_sec,
                 is_error: outcome.is_error,
                 preview: preview.clone(),
             })
@@ -1907,6 +2012,8 @@ impl Agent {
                 mission,
                 steps: outcome.steps_taken,
                 duration_ms: outcome.duration.as_millis() as u64,
+                context_tokens: outcome.context_tokens,
+                tokens_per_sec: outcome.tokens_per_sec,
                 is_error: outcome.is_error,
                 preview,
                 llm_message: llm_message.clone(),
@@ -2244,9 +2351,30 @@ impl ToolStepOutcome {
     }
 }
 
-fn compute_tokens_per_sec(completion_tokens: u64, stream_time: Duration) -> Option<f64> {
+pub(crate) const STEP_TPS_MIN_COMPLETION_TOKENS: u64 = 8;
+pub(crate) const STEP_TPS_MIN_ELAPSED: Duration = Duration::from_millis(100);
+
+pub(crate) fn compute_tokens_per_sec(
+    completion_tokens: u64,
+    stream_time: Duration,
+) -> Option<f64> {
     if completion_tokens > 0 && stream_time.as_secs_f64() > 0.001 {
         Some(completion_tokens as f64 / stream_time.as_secs_f64())
+    } else {
+        None
+    }
+}
+
+/// Compute per-step decode throughput, suppressing tiny/sub-100ms steps whose timer jitter
+/// would otherwise produce noisy `tok/s` spikes in the live status bar.
+pub(crate) fn compute_step_tokens_per_sec(
+    completion_tokens: u64,
+    step_elapsed: Duration,
+) -> Option<f64> {
+    if completion_tokens >= STEP_TPS_MIN_COMPLETION_TOKENS
+        && step_elapsed >= STEP_TPS_MIN_ELAPSED
+    {
+        Some(completion_tokens as f64 / step_elapsed.as_secs_f64())
     } else {
         None
     }
@@ -2257,9 +2385,8 @@ async fn emit_usage(
     prompt_tokens: u64,
     completion_tokens: u64,
     elapsed: Duration,
-    stream_time: Duration,
+    tokens_per_sec: Option<f64>,
 ) {
-    let tokens_per_sec = compute_tokens_per_sec(completion_tokens, stream_time);
     let _ = events
         .send(AgentEvent::TurnUsage {
             prompt_tokens,
@@ -3489,5 +3616,260 @@ mod tests {
         drop(agent2);
         let (loaded2, _writer3) = store.open_session(&ws, &sid, "sys", false).unwrap();
         assert!(loaded2.pending_shell_context.is_empty());
+    }
+
+    #[test]
+    fn step_tokens_per_sec_guard_suppresses_tiny_or_sub_100ms_steps() {
+        assert_eq!(compute_step_tokens_per_sec(0, Duration::from_millis(500)), None);
+        assert_eq!(compute_step_tokens_per_sec(7, Duration::from_millis(500)), None);
+        assert_eq!(compute_step_tokens_per_sec(20, Duration::from_millis(99)), None);
+        let tps = compute_step_tokens_per_sec(20, Duration::from_millis(500)).unwrap();
+        assert!((tps - 40.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn multi_step_turn_emits_live_step_usage_persists_before_cancel_and_avoids_double_counting() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(crate::session::JsonlSessionStore::with_root(
+            dir.path().join("sessions"),
+            50,
+            Some(30),
+        ));
+        let writer = store.create_session(&ws, "test-model").unwrap();
+        let sid = writer.session_id().unwrap().to_string();
+
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.clone(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        // Turn 1: 2 steps (read_file then final answer). Verify StepUsage arrives before
+        // ToolActivity and TurnUsage uses latest step's completion_tokens (not summed!).
+        // Turn 2: 1 tool step succeeds (growing context to 22_000 + 80), then step 2 errors.
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"a.txt"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 10_000,
+                    completion_tokens: 300,
+                    total_tokens: 10_300,
+                })),
+            ],
+            vec![
+                Ok(StreamDelta::Content("Read a.txt.".into())),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 12_000,
+                    completion_tokens: 50,
+                    total_tokens: 12_050,
+                })),
+            ],
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c2".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"a.txt"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 22_000,
+                    completion_tokens: 80,
+                    total_tokens: 22_080,
+                })),
+            ],
+            vec![Err(LlmError::Decode("simulated mid-turn error".into()))],
+        ]));
+
+        let bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash,
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(6),
+        );
+        agent.attach_session(Arc::clone(&store), ws.clone(), writer);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("turn one".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let step1_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    AgentEvent::StepUsage {
+                        prompt_tokens: 10_000,
+                        completion_tokens: 300,
+                        ..
+                    }
+                )
+            })
+            .expect("expected StepUsage for step 1");
+        let tool1_idx = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::ToolActivity { .. }))
+            .expect("expected ToolActivity after step 1");
+        assert!(
+            step1_idx < tool1_idx,
+            "StepUsage must fire before tool execution"
+        );
+        let turn_usage = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => Some((*prompt_tokens, *completion_tokens)),
+                _ => None,
+            })
+            .expect("expected TurnUsage");
+        // Latest step's completion tokens (50), NOT summed (300 + 50 = 350).
+        assert_eq!(turn_usage, (12_000, 50));
+
+        // Turn 2: step 1 succeeds, step 2 errors.
+        agent
+            .run_turn("turn two".into(), CancellationToken::new(), &tx)
+            .await;
+
+        drop(agent);
+        let (loaded, _w2) = store.open_session(&ws, &sid, "sys", false).unwrap();
+        // Reloaded context must reflect turn 2's completed step 1 (22_000 + 80), not stale turn 1.
+        assert_eq!(loaded.last_prompt_tokens, 22_000);
+        let saved = loaded.last_usage.expect("expected saved step usage");
+        assert_eq!(saved.prompt_tokens, 22_000);
+        assert_eq!(saved.completion_tokens, 80);
+        // Earlier assistant message footer from turn 1 must remain intact.
+        let turn1_footer = loaded.transcript.iter().find_map(|b| match b {
+            crate::session::TranscriptSnapshot::AssistantMarkdown { footer, .. } => footer.clone(),
+            _ => None,
+        });
+        assert!(turn1_footer.is_some());
+    }
+
+    #[tokio::test]
+    async fn explore_subagent_emits_own_usage_without_polluting_main_step_usage() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            // Main step 1: invoke explore
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_exp".into()),
+                    name: Some("explore".into()),
+                    arguments: Some(r#"{"mission":"check lib.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 40_000,
+                    completion_tokens: 40,
+                    total_tokens: 40_040,
+                })),
+            ],
+            // Subagent step 1: read_file
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("sub_1".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"lib.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 1_500,
+                    completion_tokens: 30,
+                    total_tokens: 1_530,
+                })),
+            ],
+            // Subagent step 2: report_findings
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("sub_2".into()),
+                    name: Some("report_findings".into()),
+                    arguments: Some(r#"{"findings":"lib.rs defines ok()"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 2_200,
+                    completion_tokens: 60,
+                    total_tokens: 2_260,
+                })),
+            ],
+            // Main step 2: final answer
+            vec![
+                Ok(StreamDelta::Content("All good.".into())),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 42_000,
+                    completion_tokens: 20,
+                    total_tokens: 42_020,
+                })),
+            ],
+        ]));
+
+        let bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let ro_bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash,
+                ro_bash: Some(ro_bash),
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(6),
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("check lib".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut main_prompts = Vec::new();
+        let mut explore_ctxs = Vec::new();
+        let mut explore_finished_ctx = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::StepUsage { prompt_tokens, .. } => main_prompts.push(prompt_tokens),
+                AgentEvent::ExploreUsage { context_tokens, .. } => explore_ctxs.push(context_tokens),
+                AgentEvent::ExploreFinished { context_tokens, .. } => {
+                    explore_finished_ctx = context_tokens;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(main_prompts, vec![40_000, 42_000]);
+        assert_eq!(explore_ctxs, vec![Some(1_530), Some(2_260)]);
+        assert_eq!(explore_finished_ctx, Some(2_260));
     }
 }
