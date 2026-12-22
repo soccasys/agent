@@ -13,6 +13,7 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Skills Support:** Discovers `<id>/SKILL.md` skills from `<workspace>/.agent/skills`, `~/.config/agent/skills`, and explicit `--skills-dir` / `skills.paths` directories, exposes them via both the `skill` tool and `/<skill-id>` slash commands, and bind-mounts companion files read-only at `/skills/<id>` inside the sandbox.
 - **Workspace File, Image & Search Tools:** Fast, workspace-jailed `read_file`, `edit_file` (with colored unified diff cards in the TUI), `write_file`, `.gitignore`-aware `glob`, `grep`, and vision-gated `read_image` (PNG/JPEG/WebP/GIF for workspace and `/skills/<id>` files).
 - **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (plus validated raster image fetching when vision is enabled, with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, read-only `bash`, `report_findings`) with live progress updates.
+- **Resumable Sessions & Crash Recovery:** Persists full-fidelity conversation history and TUI transcripts automatically (zero-dependency append-only JSONL + sidecar image blobs under `$XDG_STATE_HOME/agent/sessions`, invisible to the sandbox; opt out via `--no-save`). Explicitly resume after an interruption via `agent --resume [id]` or the in-TUI `/sessions` modal, repair mid-tool-batch crashes cleanly, and continue interrupted turns with `/continue`.
 - **Context Compaction, Image Retention & Loop Protection:** Automatic read-only tool output deduplication, rolling in-context image retention cap (`agent.max_images_in_context`) with image stripping on compaction, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
 
 ## Quick Start
@@ -54,6 +55,16 @@ cargo run -- \
   --skills-dir ~/.config/opencode/skills
 ```
 
+To resume the latest saved session for the current workspace (or inspect/delete saved sessions offline):
+
+```bash
+agent --resume                  # resume latest idle session in this workspace
+agent --resume <session-id>     # resume a specific session
+agent --list-sessions           # list workspace sessions offline
+agent --delete-session <id>     # delete an idle session offline
+agent --no-save                 # run an ephemeral session without writing to disk
+```
+
 ### Run Tests
 
 ```bash
@@ -93,6 +104,11 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--extra-env <KEY=VALUE>` | Extra environment variable injected into container (repeatable) |
 | `--skills-dir <PATH>` | Additional skills directory to scan for `<id>/SKILL.md` (repeatable; also `AGENT_SKILLS_DIRS` or TOML `skills.paths`) |
 | `--reasoning-expanded [true\|false]` | Start with reasoning blocks expanded (default: `false`) |
+| `--resume [SESSION_ID]`, `-r` | Resume a saved session for this workspace (omit ID to resume the latest idle session) |
+| `--no-save` | Disable automatic session persistence for this launch (ephemeral mode) |
+| `--sessions-dir <PATH>` | Override session storage root (`AGENT_SESSIONS_DIR`; default: `$XDG_STATE_HOME/agent/sessions`) |
+| `--list-sessions` | List saved sessions for the active workspace offline and exit |
+| `--delete-session <SESSION_ID>` | Delete an idle saved session for the active workspace offline and exit |
 
 ### Configuration File & Environment Variables
 
@@ -144,11 +160,17 @@ max_bytes = 262144
 [skills]
 paths = ["~/.config/opencode/skills"]
 
+[session]
+enabled = true                          # set false or pass --no-save for ephemeral sessions
+# dir = "~/.local/state/agent/sessions" # default: $XDG_STATE_HOME/agent/sessions
+max_sessions_per_workspace = 50         # auto-prune oldest idle sessions (0 = unlimited)
+max_age_days = 30                       # auto-prune idle sessions older than N days (0 = unlimited)
+
 [ui]
 reasoning_expanded = false
 ```
 
-Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_VISION`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, and `AGENT_SKILLS_DIRS` (colon-separated).
+Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_VISION`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, `AGENT_SKILLS_DIRS` (colon-separated), `AGENT_SESSION_SAVE`, and `AGENT_SESSIONS_DIR`.
 
 ### TUI Keybindings & Slash Commands
 
@@ -158,13 +180,13 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 - **Scroll:** `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down`, mouse wheel, `Ctrl+Home` / `Ctrl+End` (smart auto-follow pauses on scroll-up and resumes at bottom).
 - **Selection & Clipboard:** Click-and-drag (or double-click a word) in the transcript to highlight and automatically copy selected text; `Ctrl+Y` copies the active selection (or the latest assistant Markdown response when nothing is selected); `/copy` copies the latest response. Copies via both OSC 52 and local `wl-copy`/`xclip`/`xsel` when available.
 - **Question Prompts:** When the agent invokes the `question` tool, use `↑`/`↓` (or `j`/`k`) to navigate choices, `1`–`9` for quick jump/select, `Space` to toggle multi-select items, `Enter` to confirm or open `"Type your own answer"`, `Tab`/`Shift+Tab` to switch batched questions, `Esc` to dismiss, and `Ctrl+C` to cancel the turn.
-- **Slash Commands & Modals:** `/help` opens a scrollable floating help dialog (`Esc` to close), `/skills` opens an interactive floating skill picker (`↑`/`↓`, `Enter` to insert `/<id> `, `Esc` to close) without polluting the transcript; also `/<skill-id> [prompt]`, `/compact`, `/clear`, `/copy`, `/quit` (or `/exit`).
+- **Slash Commands & Modals:** `/help` opens a scrollable floating help dialog (`Esc` to close), `/skills` opens an interactive floating skill picker (`↑`/`↓`, `Enter` to insert `/<id> `, `Esc` to close), and `/sessions` (or `/resume`) opens an interactive floating session browser (`↑`/`↓`, `Enter` to switch into an idle session, `d`/`Delete` + confirm to delete, `Esc` to close) without polluting the transcript; also `/continue` (resume an interrupted turn directly), `/<skill-id> [prompt]`, `/compact`, `/clear` (starts a fresh session non-destructively), `/copy`, `/quit` (or `/exit`).
 
 ## Documentation
 
-- [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, core design principles, functional & non-functional requirements, and explicit v1 non-goals.
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, module responsibilities, async event flow, native Linux sandbox mechanics, streaming Markdown pipeline, and configuration/tool schemas.
-- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, ten non-negotiable Core Invariants, and manual QA checklist.
+- [`SPECIFICATION.md`](SPECIFICATION.md) — Product motivation, core design principles, functional & non-functional requirements, and explicit non-goals.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Layered architecture, module responsibilities, async event flow, native Linux sandbox mechanics, persistent session storage & crash repair, streaming Markdown pipeline, and configuration/tool schemas.
+- [`TESTING.md`](TESTING.md) — Verification strategy, testing pyramid, automated test suites, eleven non-negotiable Core Invariants, and manual QA checklist.
 
 ## Project Layout
 
@@ -189,6 +211,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── webfetch.rs              # Read-only HTTP/HTTPS fetcher (Markdown + vision-gated images) with SSRF guard, proxy, allowlist
 │   ├── markdown.rs              # pulldown-cmark + syntect renderer, table formatter, block cache
 │   ├── question.rs              # Interactive `question` tool schema, QuestionPrompter trait, answer formatting
+│   ├── session.rs               # Append-only JSONL + sidecar blob SessionStore, flock locking, crash repair, pruning
 │   ├── skills.rs                # Skill discovery (<id>/SKILL.md), catalog/content formatting, `skill` tool schema
 │   ├── theme.rs                 # Minimalist dark true-color palette shared by Markdown & TUI
 │   ├── sandbox/
@@ -202,6 +225,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 └── tests/
     ├── llm_sse_integration.rs   # Local mock HTTP/SSE server & model discovery integration tests
     ├── sandbox_isolation.rs     # Real Linux kernel namespace confinement & teardown tests
+    ├── session_persistence.rs   # Offline CLI (--list-sessions/--delete-session/--resume), lock & crash recovery tests
     ├── tui_headless.rs          # Headless ratatui TestBackend rendering & interaction tests
     └── live_vllm_smoke.rs       # Opt-in (#[ignore]) end-to-end live vLLM + sandbox smoke test
 ```

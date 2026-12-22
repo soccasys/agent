@@ -31,7 +31,7 @@ pub struct QuestionOption {
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
     pub header: String,
     pub question: String,

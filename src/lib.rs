@@ -8,6 +8,7 @@ pub mod llm;
 pub mod markdown;
 pub mod question;
 pub mod sandbox;
+pub mod session;
 pub mod skills;
 pub mod theme;
 pub mod tui;

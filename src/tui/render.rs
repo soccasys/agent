@@ -8,6 +8,7 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{pad_surface_line, wrap_plain_text};
+use crate::session::{SessionSummary, format_utc_compact};
 use crate::theme;
 use crate::tui::app::{ActiveModal, AgentUiStatus, AppState, QuestionPromptState};
 use crate::tui::layout::{
@@ -949,17 +950,17 @@ fn dim_backdrop_scrim(frame: &mut Frame<'_>, area: Rect) {
     }
 }
 
-/// Render the active floating modal dialog (`/help` or `/skills`) as a borderless charcoal
-/// surface card with a left `┃` accent bar centered over the dimmed frame scrim.
+/// Render the active floating modal dialog (`/help`, `/skills`, or `/sessions`) as a borderless
+/// charcoal surface card with a left `┃` accent bar centered over the dimmed frame scrim.
 fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     dim_backdrop_scrim(frame, area);
 
     let bg = theme::BG_SURFACE;
-    let is_help = matches!(state.active_modal, Some(ActiveModal::Help { .. }));
-    let accent = if is_help {
-        theme::ACCENT_BLUE
-    } else {
-        theme::ACCENT_CODE
+    let accent = match &state.active_modal {
+        Some(ActiveModal::Help { .. }) => theme::ACCENT_BLUE,
+        Some(ActiveModal::Skills { .. }) => theme::ACCENT_CODE,
+        Some(ActiveModal::Sessions { .. }) => theme::ACCENT_HEADING,
+        None => return,
     };
 
     // Responsive width: calm editorial cap of 76 cols, shrinking cleanly down to MIN_TERMINAL_WIDTH (40).
@@ -980,6 +981,15 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Some(ActiveModal::Skills { selected, .. }) => {
             build_skills_modal_lines(state, *selected, inner_w, bg)
         }
+        Some(ActiveModal::Sessions {
+            items, selected, ..
+        }) => build_sessions_modal_lines(
+            items,
+            state.current_session_id.as_deref(),
+            *selected,
+            inner_w,
+            bg,
+        ),
         None => return,
     };
 
@@ -1052,40 +1062,90 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             *scroll = (*scroll).min(max_scroll);
             *scroll
         }
+        Some(ActiveModal::Sessions {
+            items,
+            selected,
+            scroll,
+            follow_selected,
+            ..
+        }) => {
+            if !items.is_empty() {
+                *selected = (*selected).min(items.len() - 1);
+            } else {
+                *selected = 0;
+            }
+            if *follow_selected
+                && let Some((sel_start, sel_end)) = selected_range
+            {
+                if sel_start < *scroll {
+                    *scroll = sel_start;
+                } else if sel_end > *scroll + body_h {
+                    *scroll = sel_end.saturating_sub(body_h).min(sel_start);
+                }
+            }
+            *scroll = (*scroll).min(max_scroll);
+            *scroll
+        }
         None => 0,
     };
 
     // 1. Fixed Header row
-    let header_spans = if is_help {
-        let mut spans = vec![Span::styled(
-            "Help",
-            Style::default()
-                .fg(accent)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if inner_w >= 32 {
-            spans.push(Span::styled(
-                "  ·  Commands & shortcuts",
-                Style::default().fg(theme::FG_DIM).bg(bg),
-            ));
+    let header_spans = match &state.active_modal {
+        Some(ActiveModal::Help { .. }) => {
+            let mut spans = vec![Span::styled(
+                "Help",
+                Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if inner_w >= 32 {
+                spans.push(Span::styled(
+                    "  ·  Commands & shortcuts",
+                    Style::default().fg(theme::FG_DIM).bg(bg),
+                ));
+            }
+            spans
         }
-        spans
-    } else {
-        let mut spans = vec![Span::styled(
-            "Skills",
-            Style::default()
-                .fg(accent)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if !state.skills.is_empty() {
-            spans.push(Span::styled(
-                format!(" ({})", state.skills.len()),
-                Style::default().fg(theme::FG_MUTED).bg(bg),
-            ));
+        Some(ActiveModal::Skills { .. }) => {
+            let mut spans = vec![Span::styled(
+                "Skills",
+                Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !state.skills.is_empty() {
+                spans.push(Span::styled(
+                    format!(" ({})", state.skills.len()),
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                ));
+            }
+            spans
         }
-        spans
+        Some(ActiveModal::Sessions { items, .. }) => {
+            let mut spans = vec![Span::styled(
+                "Sessions",
+                Style::default()
+                    .fg(accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !items.is_empty() {
+                spans.push(Span::styled(
+                    format!(" ({})", items.len()),
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                ));
+            }
+            if inner_w >= 36 {
+                spans.push(Span::styled(
+                    "  ·  This workspace",
+                    Style::default().fg(theme::FG_DIM).bg(bg),
+                ));
+            }
+            spans
+        }
+        None => Vec::new(),
     };
     frame.render_widget(
         Paragraph::new(Line::from(header_spans)).style(Style::default().bg(bg)),
@@ -1133,31 +1193,60 @@ fn draw_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     // 3. Fixed Footer hint row
     let overflow = total_lines > body_h;
-    let footer_hint = if is_help {
-        if overflow {
-            if inner_w >= 36 {
-                "↑↓ scroll · PgUp/PgDn · Esc close"
+    let (footer_hint, footer_color) = match &state.active_modal {
+        Some(ActiveModal::Help { .. }) => {
+            let hint = if overflow {
+                if inner_w >= 36 {
+                    "↑↓ scroll · PgUp/PgDn · Esc close".to_string()
+                } else {
+                    "↑↓ scroll · Esc close".to_string()
+                }
             } else {
-                "↑↓ scroll · Esc close"
+                "Esc close".to_string()
+            };
+            (hint, theme::FG_DIM)
+        }
+        Some(ActiveModal::Skills { .. }) => {
+            let hint = if !state.skills.is_empty() {
+                if inner_w >= 36 {
+                    "↑↓ select · Enter insert · Esc close".to_string()
+                } else {
+                    "↑↓ · Enter insert · Esc close".to_string()
+                }
+            } else if overflow {
+                "↑↓ scroll · Esc close".to_string()
+            } else {
+                "Esc close".to_string()
+            };
+            (hint, theme::FG_DIM)
+        }
+        Some(ActiveModal::Sessions {
+            items,
+            confirm_delete,
+            ..
+        }) => {
+            if let Some(target_id) = confirm_delete {
+                (
+                    format!("Delete {target_id}? Enter/y confirm · Esc cancel"),
+                    theme::ACCENT_YELLOW,
+                )
+            } else if !items.is_empty() {
+                let hint = if inner_w >= 46 {
+                    "↑↓ select · Enter resume · d delete · Esc close".to_string()
+                } else {
+                    "↑↓ · Enter resume · d del · Esc".to_string()
+                };
+                (hint, theme::FG_DIM)
+            } else {
+                ("Esc close".to_string(), theme::FG_DIM)
             }
-        } else {
-            "Esc close"
         }
-    } else if !state.skills.is_empty() {
-        if inner_w >= 36 {
-            "↑↓ select · Enter insert · Esc close"
-        } else {
-            "↑↓ · Enter insert · Esc close"
-        }
-    } else if overflow {
-        "↑↓ scroll · Esc close"
-    } else {
-        "Esc close"
+        None => ("Esc close".to_string(), theme::FG_DIM),
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_display(footer_hint, inner_w),
-            Style::default().fg(theme::FG_DIM).bg(bg),
+            truncate_display(&footer_hint, inner_w),
+            Style::default().fg(footer_color).bg(bg),
         )),
         Rect {
             x: inner_x,
@@ -1249,9 +1338,11 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
         &[
             ("/help", "Open this help dialog"),
             ("/skills", "Browse and insert discovered skills"),
+            ("/sessions", "Browse, switch, or delete saved sessions"),
+            ("/continue", "Resume an interrupted turn directly"),
             ("/<skill-id> [prompt]", "Invoke a skill directly in your turn"),
             ("/compact", "Summarize and compact conversation history"),
-            ("/clear", "Clear conversation history and transcript"),
+            ("/clear", "Start a fresh session (keeps prior saved)"),
             ("/copy", "Copy latest assistant response to clipboard"),
             ("/quit  /exit", "Exit agent"),
         ],
@@ -1269,10 +1360,8 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
             ("Enter", "Submit prompt or slash command"),
             ("Shift+Enter / Ctrl+J", "Insert newline (Alt+Enter also works)"),
             ("Esc", "Close dialog, cancel turn, or clear input"),
-            ("Ctrl+C", "Cancel active turn (or quit when idle)"),
-            ("Ctrl+D", "Quit when idle and composer is empty"),
-            ("Ctrl+T", "Toggle reasoning blocks"),
-            ("Ctrl+O", "Toggle tool output previews"),
+            ("Ctrl+C / Ctrl+D", "Cancel active turn (or quit when idle)"),
+            ("Ctrl+T / Ctrl+O", "Toggle reasoning / tool output previews"),
             ("Ctrl+Y", "Copy selection or latest response"),
             ("PgUp / PgDn / ↑ ↓", "Scroll transcript (Ctrl+Home/End jump)"),
         ],
@@ -1447,6 +1536,168 @@ fn build_skills_modal_lines(
         for wline in desc_wrapped {
             lines.push(pad_surface_line(
                 vec![Span::styled(wline.to_string(), desc_style)],
+                inner_w,
+                row_bg,
+            ));
+        }
+
+        let row_end = lines.len();
+        if is_sel {
+            selected_range = Some((row_start, row_end));
+        }
+    }
+
+    (lines, selected_range)
+}
+
+fn build_sessions_modal_lines(
+    items: &[SessionSummary],
+    current_session_id: Option<&str>,
+    selected: usize,
+    inner_w: usize,
+    bg: Color,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let mut lines = Vec::new();
+    let pad_style = Style::default().bg(bg);
+
+    if items.is_empty() {
+        for wline in wrap_plain_text(
+            "No saved sessions yet for this workspace.",
+            inner_w,
+            "",
+            pad_style,
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ) {
+            lines.push(pad_surface_line(
+                vec![Span::styled(
+                    wline.to_string(),
+                    Style::default()
+                        .fg(theme::FG_PRIMARY)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                inner_w,
+                bg,
+            ));
+        }
+        lines.push(pad_surface_line(vec![], inner_w, bg));
+        for wline in wrap_plain_text(
+            "Sessions are created automatically on your first submitted prompt and can be resumed via /sessions or `agent --resume`.",
+            inner_w,
+            "",
+            pad_style,
+            Style::default().fg(theme::FG_MUTED).bg(bg),
+        ) {
+            lines.push(pad_surface_line(
+                vec![Span::styled(
+                    wline.to_string(),
+                    Style::default().fg(theme::FG_MUTED).bg(bg),
+                )],
+                inner_w,
+                bg,
+            ));
+        }
+        return (lines, None);
+    }
+
+    let highlight_bg = Color::Rgb(34, 38, 52);
+    let clamped_selected = selected.min(items.len() - 1);
+    let mut selected_range = None;
+
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            lines.push(pad_surface_line(vec![], inner_w, bg));
+        }
+        let row_start = lines.len();
+        let is_sel = idx == clamped_selected;
+        let is_current = current_session_id == Some(item.id.as_str());
+        let row_bg = if is_sel { highlight_bg } else { bg };
+        let pointer = if is_sel { "▸ " } else { "  " };
+
+        let mut header_spans = vec![
+            Span::styled(
+                pointer,
+                Style::default()
+                    .fg(if is_sel {
+                        theme::ACCENT_HEADING
+                    } else {
+                        theme::FG_DIM
+                    })
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_display(&item.id, inner_w.saturating_sub(2)),
+                Style::default()
+                    .fg(if is_current {
+                        theme::ACCENT_CODE
+                    } else if is_sel {
+                        theme::FG_BRIGHT
+                    } else {
+                        theme::ACCENT_BLUE
+                    })
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+
+        let mut used_w = 2 + UnicodeWidthStr::width(item.id.as_str());
+        let badge: Option<(&str, Color)> = if is_current {
+            Some((" (current)", theme::ACCENT_CODE))
+        } else if item.active {
+            Some((" (active)", theme::ACCENT_YELLOW))
+        } else if item.interrupted {
+            Some((" (interrupted)", theme::ACCENT_YELLOW))
+        } else {
+            None
+        };
+        if let Some((label, color)) = badge
+            && used_w + UnicodeWidthStr::width(label) <= inner_w
+        {
+            header_spans.push(Span::styled(
+                label,
+                Style::default().fg(color).bg(row_bg),
+            ));
+            used_w += UnicodeWidthStr::width(label);
+        }
+
+        let turns_label = if item.turn_count == 1 {
+            "1 turn".to_string()
+        } else {
+            format!("{} turns", item.turn_count)
+        };
+        let meta = format!("{} · {turns_label}", format_utc_compact(item.updated_at));
+        let meta_w = UnicodeWidthStr::width(meta.as_str());
+        if used_w + 2 + meta_w <= inner_w {
+            let spacer = inner_w - used_w - meta_w;
+            header_spans.push(Span::styled(" ".repeat(spacer), Style::default().bg(row_bg)));
+            header_spans.push(Span::styled(
+                meta,
+                Style::default().fg(theme::FG_DIM).bg(row_bg),
+            ));
+        }
+        lines.push(pad_surface_line(header_spans, inner_w, row_bg));
+
+        let title_style = Style::default()
+            .fg(if is_sel {
+                theme::FG_PRIMARY
+            } else {
+                theme::FG_MUTED
+            })
+            .bg(row_bg);
+        let wrapped = wrap_plain_text(
+            &item.title,
+            inner_w,
+            "  ",
+            Style::default().bg(row_bg),
+            title_style,
+        );
+        for wline in wrapped {
+            lines.push(pad_surface_line(
+                vec![Span::styled(wline.to_string(), title_style)],
                 inner_w,
                 row_bg,
             ));

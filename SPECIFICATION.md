@@ -1,6 +1,6 @@
 # Specification (What & Why)
 
-> **Status:** v0.2.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
+> **Status:** v0.3.0 contract — implemented in Rust and verified against the suites in [`TESTING.md`](TESTING.md).
 
 ## 1. Problem Statement & Motivation
 
@@ -18,7 +18,7 @@ Running a local coding or shell-capable LLM agent against a self-hosted vLLM ser
 2. **Safe Autonomy Over Prompt Fatigue:** Instead of interrupting the user to approve every command, the sandbox enforces tight filesystem, network, time, and output boundaries so the agent can iterate freely while the user retains instant abort control.
 3. **Calm, High-Fidelity Streaming TUI:** The terminal interface must stay responsive and flicker-free under rapid token streams and long-running commands, visually separating reasoning traces, Markdown answers, and tool executions.
 4. **Local-First, OpenAI-Compatible Simplicity:** Optimize ergonomics for a local vLLM server (including automatic model discovery and thinking-token support) while staying compatible with standard OpenAI Chat Completions streaming APIs.
-5. **Strict Scope Discipline:** Keep v1 intentionally focused—ephemeral in-memory sessions, a lean auditable set of built-in workspace/sandbox/UX tools (zero MCP or LSP bloat), and transparent layered configuration—so every boundary is straightforward to audit and verify.
+5. **Strict Scope Discipline:** Keep `agent` intentionally focused—lean, crash-resilient local sessions (zero external database daemons, opt-out via `--no-save`), a compact auditable set of built-in workspace/sandbox/UX tools (zero MCP or LSP bloat), and transparent layered configuration—so every boundary is straightforward to audit and verify.
 
 ## 3. Functional Requirements
 
@@ -51,7 +51,13 @@ stateDiagram-v2
     Error --> Idle : inline error shown
 ```
 
-- **FR-5 (Ephemeral In-Memory Session):** Conversation history (system prompt, user turns, assistant reasoning, assistant content, tool calls, and tool outputs) is maintained exclusively in memory for the lifetime of the running TUI process and discarded upon exit.
+- **FR-5 (Persistent, Crash-Resilient Sessions & Explicit Resume):** Conversation history and full TUI transcript state are persisted automatically by default (with `--no-save` / `AGENT_SESSION_SAVE=false` / `[session] enabled = false` opt-out for ephemeral sessions) outside the workspace so session files never pollute version control or become accessible inside the Linux sandbox.
+  - *The "Why":* Long autonomous coding sessions are vulnerable to SSH disconnects, terminal closes, OOMs, or server restarts; losing 15 iterations of progress and visual diffs forces expensive rework, while silent auto-resume risks acting on stale context when starting a new task.
+  - *The "What":*
+    - **Lazy Creation & Retention:** A new session directory is created only on the first submitted prompt (never writing empty sessions). Oldest idle sessions are pruned lazily on startup against configurable per-workspace count (`max_sessions_per_workspace`, default `50`) and age (`max_age_days`, default `30`) caps.
+    - **Explicit Resume & Full Fidelity:** Plain `agent` always starts a fresh session. Users explicitly resume via CLI (`agent --resume` / `-r` for the latest idle session in the active workspace, or `agent --resume <id>`) or interactively via the `/sessions` modal, restoring both LLM history and complete visual transcript fidelity (reasoning traces, unified diff cards, bash outputs, explore cards, Q&A summaries, skill badges, notices, and telemetry). Exiting a persisted session prints a one-line `Resume with: agent --resume <id>` hint after terminal restoration.
+    - **Crash Recovery & `/continue`:** Progress is checkpointed incrementally (on prompt submission, before a tool batch, after every individual tool completion, after final replies, and on compaction). Reloading a session interrupted mid-write or mid-tool-batch repairs incomplete batches with synthetic interrupted tool results so history stays structurally valid, displays an inline resume notice, remains `Idle`, and lets the user explicitly resume the agentic loop via `/continue` (or send a new steering prompt).
+    - **Isolation, Locking & Drift Guardrails:** Session files use private (`0700`/`0600`) permissions and exclusive advisory locks so two processes cannot write to the same session simultaneously. Cross-workspace `--resume <id>` fails fast. Resuming with a different model, updated skills, or `--vision=false` refreshes the system prompt, strips persisted images when vision is disabled, and surfaces inline drift notices. Offline `--list-sessions` and `--delete-session <id>` flags manage workspace sessions without requiring a running LLM server.
 - **FR-6 (Streaming Chat Completions):** Assistant responses must stream incrementally over the OpenAI-compatible Chat Completions streaming API, simultaneously decoding:
   - Standard assistant `content` deltas.
   - Reasoning/thinking deltas, supporting both structured reasoning fields (`reasoning_content` / `reasoning`) and inline `<think>...</think>` tag fallback when a server does not split reasoning fields.
@@ -60,7 +66,7 @@ stateDiagram-v2
   - *The "Why":* Confirmation dialogs interrupt flow and train users to mash "approve". Because v1 restricts writes strictly to the project directory and blocks network by default, immediate sandboxed execution provides fast iteration without exposing the rest of the machine.
   - *The "What":* Tool execution begins immediately, displays live progress in the transcript, and loops back to the LLM until the model produces a final non-tool response or a guardrail triggers.
 - **FR-8 (Max Agentic Turn Guardrail):** Each user prompt must enforce a configurable maximum number of consecutive tool-calling iterations (default: 20). If exceeded, the loop stops cleanly, informs the user inline, and returns to `Idle` so the user can inspect progress or send a follow-up prompt.
-- **FR-9 (Instant Cancellation):** Pressing `Esc` or `Ctrl+C` during `StreamingLLM` or `ExecutingTool` must immediately abort the active HTTP stream or terminate the entire sandboxed process tree, record the turn as cancelled in the transcript, preserve consistent prior conversation history, and return to `Idle` without closing the TUI.
+- **FR-9 (Instant Cancellation):** Pressing `Esc` or `Ctrl+C` during `StreamingLLM` or `ExecutingTool` must immediately abort the active HTTP stream or terminate the entire sandboxed process tree, record the turn as cancelled in the transcript, commit any already-completed tools in a multi-tool batch alongside synthetic cancelled tool results so disk state, TUI transcript, and conversation history remain consistent and structurally valid, and return to `Idle` without closing the TUI.
 - **FR-10 (Graceful Error Recovery):** Connection refusals, timeouts, non-2xx HTTP responses, mid-stream disconnects, or malformed tool-call JSON must be surfaced clearly inline in the transcript without crashing the TUI or losing prior conversation history.
 
 ### 3.3 Native Sandboxed `bash` Tool
@@ -110,9 +116,11 @@ stateDiagram-v2
 - **FR-24 (Slash Commands):** The input composer must recognize built-in slash commands:
   - `/help`: Open a scrollable floating modal dialog displaying categorized slash commands, keyboard shortcuts, and mouse/selection controls over a dimmed backdrop scrim without appending to the session transcript (`Esc` closes the modal).
   - `/skills`: Open a scrollable floating skill-picker modal listing discovered skills (`/<id>`, name, description) over a dimmed backdrop scrim (`↑`/`↓` navigates, `Enter` inserts `/<id> ` into the composer and closes, `Esc` closes; displays discovery paths read-only when no skills are configured) without appending to the session transcript.
+  - `/sessions` (or `/resume`): When `Idle` and persistence is enabled, open a scrollable floating session browser listing saved sessions for the active workspace (ID, timestamp, turn count, `(current)` / `(active)` / `(interrupted)` badges, prompt snippet) over a dimmed backdrop scrim (`↑`/`↓` navigates, `Enter` switches to an idle session, `d`/`Delete` with confirmation deletes an idle session, `Esc` closes).
+  - `/continue`: When `Idle`, resume an interrupted or mid-batch-cancelled turn directly from the pending `User` or `Tool` message in conversation history without injecting a duplicate user message.
   - `/<skill-id> [prompt]`: Inject the matching skill directly into the turn alongside an optional prompt.
-  - `/compact`: Manually summarize and compact in-memory conversation history.
-  - `/clear`: Reset in-memory conversation history and clear the transcript viewport.
+  - `/compact`: Manually summarize and compact conversation history (preserving scrollable pre-compaction transcript blocks).
+  - `/clear`: Reset in-memory conversation history, clear the transcript viewport, and start a fresh session ID non-destructively (leaving the previous session saved on disk).
   - `/copy`: Copy the latest assistant response to the system clipboard.
   - `/quit` (or `/exit`): Terminate any active work cleanly and exit the TUI.
 - **FR-25 (Interactive `question` Tool):** In interactive TUI sessions, the agent exposes a built-in `question` tool allowing the model to ask one or more structured clarifying questions (`header`, `question`, `options: [{ label, description }]`, optional `multiple: bool`).
@@ -133,7 +141,7 @@ stateDiagram-v2
 
 - **Layout Stability:** Panels (transcript viewport, input composer, status bar) must adapt cleanly to terminal resize events (`SIGWINCH`) without overlapping text, clipped borders, or panic on small terminal dimensions (graceful minimum-size fallback message).
 - **Clear Visual Hierarchy:** User prompts, assistant reasoning, assistant Markdown answers, `bash` tool cards, and error/cancellation banners must be visually distinguishable using consistent styling that remains readable on both dark and light ANSI-capable terminals.
-- **Terminal Hygiene:** Raw mode, alternate screen, bracketed paste, and mouse capture must always be cleanly restored on normal exit, signal termination (`SIGINT`/`SIGTERM`), or unexpected panic so the user's shell is never left corrupted.
+- **Terminal Hygiene:** Raw mode, alternate screen, bracketed paste, and mouse capture must always be cleanly restored on normal exit, signal termination (`SIGINT`/`SIGTERM`/`SIGHUP`), or unexpected panic so the user's shell is never left corrupted.
 
 ## 4. Non-Functional Requirements
 
@@ -144,12 +152,12 @@ stateDiagram-v2
 - **NFR-5 (Security & Privacy Boundary):** `agent` must never send telemetry. Inside the default offline sandbox, `bash` commands must have no network access, must be unable to modify any host file outside `/work` and ephemeral `/tmp`, and must not see unmounted host paths such as `$HOME`. Pure-Rust file/search tools must reject path traversal and symlink escapes outside the canonicalized workspace (or read-only `/skills/<id>` roots). Host-side `webfetch` requests are strictly read-only, block loopback/private/link-local IPs across all redirect hops by default (SSRF guard), support domain allowlisting and external proxies, and can be disabled entirely via `webfetch.enabled = false`.
 - **NFR-6 (Deterministic Automated Testability):** Core agent state transitions, OpenAI SSE/reasoning/tool-call stream decoding, Markdown-to-styled-lines conversion, configuration precedence, and Linux sandbox isolation must all be testable headlessly without requiring an interactive terminal or a live remote vLLM server.
 
-## 5. Explicit Non-Goals (v1)
+## 5. Explicit Non-Goals
 
-The following capabilities are **deliberately out of scope** for v1 to keep the implementation lean, auditable, and focused:
+The following capabilities are **deliberately out of scope** to keep the implementation lean, auditable, and focused:
 
-- **Persistent Sessions & History Storage:** No SQLite/JSONL history database, session picker, or cross-launch resume.
-- **External Tool Protocols (MCP) & LSP Integration:** No Model Context Protocol (MCP) server orchestration or language server (`rust-analyzer`/`gopls`) lifecycle management in v1.
+- **External Database Daemons & Cloud Session Sync:** Sessions use local, zero-dependency append-only files per workspace; remote sync, multi-machine replication, and external database servers are out of scope.
+- **External Tool Protocols (MCP) & LSP Integration:** No Model Context Protocol (MCP) server orchestration or language server (`rust-analyzer`/`gopls`) lifecycle management.
 - **Per-Command Confirmation Prompts:** No interactive Allow/Deny modal or command allowlist engine; safety relies on the native container boundary and instant user abort.
 - **Multi-Agent Orchestration & Planning:** No background agent schedulers, task trackers, or multi-persona workflows.
 - **External Container Backends:** No Docker, Podman, or `bubblewrap` wrapper backends.

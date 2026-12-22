@@ -4,11 +4,14 @@ use anyhow::Context;
 use clap::Parser;
 
 use agent::agent::AgentOptions;
-use agent::config::{AppConfig, CliArgs};
+use agent::config::{AppConfig, CliArgs, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
 use agent::llm::{OpenAiClient, resolve_model_info};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
+use agent::session::{
+    JsonlSessionStore, NoopSessionStore, SessionStore, format_utc_compact,
+};
 use agent::skills::SkillRegistry;
 use agent::tui::{TuiLaunchConfig, run_tui};
 use agent::webfetch::{HostWebFetcher, WebFetcher};
@@ -23,6 +26,59 @@ fn main() -> anyhow::Result<()> {
     let cli = CliArgs::parse();
     let mut cfg = AppConfig::load(&cli).context("failed to load configuration")?;
 
+    // Handle offline session management flags immediately without contacting vLLM or entering TUI.
+    if let Some(del_id) = cli.delete_session.as_deref() {
+        let store = JsonlSessionStore::new(&cfg.session);
+        let id = del_id.trim();
+        store
+            .delete_session(&cfg.workspace, id)
+            .with_context(|| format!("failed to delete session '{id}'"))?;
+        println!("Deleted session {id}");
+        return Ok(());
+    }
+    if cli.list_sessions {
+        let store = JsonlSessionStore::new(&cfg.session);
+        let sessions = store
+            .list_sessions(&cfg.workspace)
+            .context("failed to list saved sessions")?;
+        if sessions.is_empty() {
+            println!("No saved sessions for {}.", cfg.workspace.display());
+            return Ok(());
+        }
+        println!("Saved sessions for {}:", cfg.workspace.display());
+        for s in sessions {
+            let status = if s.active {
+                " [active]"
+            } else if s.interrupted {
+                " [interrupted]"
+            } else {
+                ""
+            };
+            let turns = if s.turn_count == 1 {
+                "1 turn".to_string()
+            } else {
+                format!("{} turns", s.turn_count)
+            };
+            println!(
+                "  {}  {}  {:>8}{}  {}",
+                s.id,
+                format_utc_compact(s.updated_at),
+                turns,
+                status,
+                s.title
+            );
+        }
+        return Ok(());
+    }
+
+    let session_store: Arc<dyn SessionStore> = if cfg.session.enabled {
+        let store = JsonlSessionStore::new(&cfg.session);
+        let _ = store.prune_sessions(&cfg.workspace);
+        Arc::new(store)
+    } else {
+        Arc::new(NoopSessionStore)
+    };
+
     let skills = Arc::new(SkillRegistry::discover(
         &cfg.workspace,
         cfg.skills.user_dir.as_deref(),
@@ -35,7 +91,7 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("failed to initialize tokio runtime")?;
 
-    rt.block_on(async move {
+    let exit_summary = rt.block_on(async move {
         let llm_client = Arc::new(
             OpenAiClient::new(cfg.llm.base_url.clone(), cfg.llm.api_key.clone())
                 .context("failed to initialize LLM HTTP client")?,
@@ -97,6 +153,31 @@ fn main() -> anyhow::Result<()> {
             max_images_in_context: cfg.agent.max_images_in_context,
         };
 
+        // Resolve and lock any requested `--resume` session before entering the alternate screen.
+        let resumed_session = match &cfg.resume {
+            None => None,
+            Some(ResumeTarget::Latest) => Some(
+                session_store
+                    .open_latest_session(
+                        &cfg.workspace,
+                        &agent_opts.system_prompt,
+                        vision_enabled,
+                    )
+                    .context("failed to resume latest session")?,
+            ),
+            Some(ResumeTarget::Id(id)) => Some(
+                session_store
+                    .open_session(
+                        &cfg.workspace,
+                        id,
+                        &agent_opts.system_prompt,
+                        vision_enabled,
+                    )
+                    .with_context(|| format!("failed to resume session '{id}'"))?,
+            ),
+        };
+
+        let workspace_display = cfg.workspace.display().to_string();
         run_tui(TuiLaunchConfig {
             llm: llm_client,
             bash,
@@ -106,9 +187,17 @@ fn main() -> anyhow::Result<()> {
             skills,
             agent_opts,
             base_url: cfg.llm.base_url,
-            workspace_display: cfg.workspace.display().to_string(),
+            workspace: cfg.workspace,
+            workspace_display,
             reasoning_expanded: cfg.ui.reasoning_expanded,
+            session_store,
+            resumed_session,
         })
         .await
-    })
+    })?;
+
+    if let Some(id) = exit_summary.saved_session_id {
+        eprintln!("Resume with: agent --resume {id}");
+    }
+    Ok(())
 }

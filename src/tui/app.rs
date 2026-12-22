@@ -8,12 +8,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, PromptSubmission};
 use crate::markdown::{
     BlockRenderCache, pad_surface_line, render_markdown_with_rail, wrap_plain_text_padded,
 };
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
+use crate::session::{LoadedSession, SessionNoticeKind, SessionSummary, TranscriptSnapshot};
 use crate::skills::{SkillRegistry, format_skill_content};
 use crate::theme;
 use crate::tui::layout::{
@@ -66,10 +67,14 @@ pub enum NoticeKind {
 pub enum AppAction {
     None,
     SubmitPrompt(String),
+    ContinueTurn,
     SubmitQuestion(QuestionResponse),
     Compact,
     CancelTurn,
     ClearHistory,
+    OpenSessionsModal,
+    SwitchSession(String),
+    DeleteSession(String),
     CopyClipboard(String),
     Quit,
 }
@@ -1350,6 +1355,14 @@ pub enum ActiveModal {
         scroll: usize,
         follow_selected: bool,
     },
+    /// Interactive saved-session browser/switcher (`/sessions`).
+    Sessions {
+        items: Vec<SessionSummary>,
+        selected: usize,
+        scroll: usize,
+        follow_selected: bool,
+        confirm_delete: Option<String>,
+    },
 }
 
 pub struct AppState {
@@ -1358,6 +1371,9 @@ pub struct AppState {
     pub allow_network: bool,
     pub vision_enabled: bool,
     pub workspace_display: String,
+    pub current_session_id: Option<String>,
+    pub session_persistence_enabled: bool,
+    last_prompt_submission: Option<PromptSubmission>,
     pub status: AgentUiStatus,
     idle_title_marker: IdleTitleMarker,
     pending_turn_outcome: PendingTurnOutcome,
@@ -1416,6 +1432,9 @@ impl AppState {
             allow_network,
             vision_enabled: false,
             workspace_display,
+            current_session_id: None,
+            session_persistence_enabled: false,
+            last_prompt_submission: None,
             status: AgentUiStatus::Idle,
             idle_title_marker: IdleTitleMarker::None,
             pending_turn_outcome: PendingTurnOutcome::Completed,
@@ -1449,6 +1468,218 @@ impl AppState {
 
     pub fn is_busy(&self) -> bool {
         self.status != AgentUiStatus::Idle
+    }
+
+    /// Take the structured submission (display text + expanded LLM prompt + optional skill badge)
+    /// captured during the most recent `AppAction::SubmitPrompt`.
+    pub fn take_prompt_submission(&mut self) -> Option<PromptSubmission> {
+        self.last_prompt_submission.take()
+    }
+
+    pub fn open_sessions_modal(&mut self, items: Vec<SessionSummary>) {
+        self.selection = None;
+        self.last_modal_total_lines = 0;
+        let follow = !items.is_empty();
+        self.active_modal = Some(ActiveModal::Sessions {
+            items,
+            selected: 0,
+            scroll: 0,
+            follow_selected: follow,
+            confirm_delete: None,
+        });
+        self.dirty = true;
+    }
+
+    pub fn refresh_sessions_modal(&mut self, items: Vec<SessionSummary>) {
+        if let Some(ActiveModal::Sessions {
+            items: existing,
+            selected,
+            follow_selected,
+            confirm_delete,
+            ..
+        }) = &mut self.active_modal
+        {
+            *existing = items;
+            if existing.is_empty() {
+                *selected = 0;
+                *follow_selected = false;
+            } else {
+                *selected = (*selected).min(existing.len() - 1);
+                *follow_selected = true;
+            }
+            *confirm_delete = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Reconstruct full-fidelity visual transcript blocks, telemetry, and resume notices from a
+    /// loaded persisted session.
+    pub fn restore_session(&mut self, loaded: &LoadedSession) {
+        self.blocks.clear();
+        self.selection = None;
+        self.active_question = None;
+        self.active_modal = None;
+        self.status = AgentUiStatus::Idle;
+        self.idle_title_marker = IdleTitleMarker::None;
+        self.pending_turn_outcome = PendingTurnOutcome::Completed;
+        self.current_session_id = Some(loaded.id.clone());
+        self.scroll_offset = 0;
+        self.follow_bottom = true;
+
+        let reasoning_collapsed = !self.reasoning_expanded_default;
+        let tool_collapsed = !self.tool_output_expanded_default;
+
+        for snap in &loaded.transcript {
+            let block = match snap {
+                TranscriptSnapshot::User { text } => TranscriptBlock::User {
+                    text: text.clone(),
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::Reasoning { text, elapsed_ms } => TranscriptBlock::Reasoning {
+                    text: text.clone(),
+                    started_at: Instant::now(),
+                    elapsed: Some(Duration::from_millis(*elapsed_ms)),
+                    collapsed: reasoning_collapsed,
+                    active: false,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::AssistantMarkdown { text, footer } => {
+                    TranscriptBlock::AssistantMarkdown {
+                        text: text.clone(),
+                        streaming: false,
+                        footer: footer.clone(),
+                        version: 1,
+                        cache: BlockRenderCache::default(),
+                    }
+                }
+                TranscriptSnapshot::ToolCall {
+                    call_id,
+                    command,
+                    status,
+                    exit_code,
+                    duration_ms,
+                    output,
+                    truncated,
+                } => TranscriptBlock::ToolCall {
+                    call_id: call_id.clone(),
+                    command: command.clone(),
+                    status: Some(status.clone()),
+                    exit_code: *exit_code,
+                    duration: Some(Duration::from_millis(*duration_ms)),
+                    output: output.clone(),
+                    truncated: *truncated,
+                    collapsed: tool_collapsed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::QuestionSummary { answers, dismissed } => {
+                    TranscriptBlock::QuestionSummary {
+                        answers: answers.clone(),
+                        dismissed: *dismissed,
+                        version: 1,
+                        cache: BlockRenderCache::default(),
+                    }
+                }
+                TranscriptSnapshot::SkillLoaded { id, name } => TranscriptBlock::SkillLoaded {
+                    id: id.clone(),
+                    name: name.clone(),
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::ToolActivity {
+                    tool_name,
+                    summary,
+                    diff_preview,
+                    is_error,
+                } => TranscriptBlock::ToolActivity {
+                    tool_name: tool_name.clone(),
+                    summary: summary.clone(),
+                    diff_preview: diff_preview.clone(),
+                    is_error: *is_error,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::ExploreCard {
+                    call_id,
+                    mission,
+                    steps,
+                    duration_ms,
+                    is_error,
+                    preview,
+                } => TranscriptBlock::ExploreCard {
+                    call_id: call_id.clone(),
+                    mission: mission.clone(),
+                    live_status: None,
+                    steps: Some(*steps),
+                    duration: Some(Duration::from_millis(*duration_ms)),
+                    is_error: *is_error,
+                    preview: preview.clone(),
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+                TranscriptSnapshot::Notice { kind, text } => TranscriptBlock::Notice {
+                    kind: match kind {
+                        SessionNoticeKind::Info => NoticeKind::Info,
+                        SessionNoticeKind::Warning => NoticeKind::Warning,
+                        SessionNoticeKind::Error => NoticeKind::Error,
+                    },
+                    text: text.clone(),
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
+            };
+            self.blocks.push(block);
+        }
+
+        self.telemetry = loaded.last_usage.as_ref().map(|u| TurnTelemetry {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            elapsed: Duration::from_millis(u.elapsed_ms),
+            tokens_per_sec: u.tokens_per_sec,
+        });
+
+        for warn in &loaded.warnings {
+            self.push_notice(NoticeKind::Warning, warn.clone());
+        }
+        if !loaded.saved_model.is_empty() && loaded.saved_model != self.model {
+            self.push_notice(
+                NoticeKind::Info,
+                format!(
+                    "Model changed on resume: {} -> {}.",
+                    loaded.saved_model, self.model
+                ),
+            );
+        }
+        if loaded.stripped_images > 0 {
+            self.push_notice(
+                NoticeKind::Warning,
+                format!(
+                    "Omitted {} persisted image(s) because vision is disabled.",
+                    loaded.stripped_images
+                ),
+            );
+        }
+
+        let summary_notice = if loaded.interrupted || loaded.can_continue {
+            let repair_note = if loaded.repaired_tool_calls > 0 {
+                format!(
+                    " (repaired {} incomplete tool call(s))",
+                    loaded.repaired_tool_calls
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "Resumed interrupted session {}{repair_note}. Run /continue to resume the agent loop, or send a new prompt.",
+                loaded.id
+            )
+        } else {
+            format!("Resumed session {}.", loaded.id)
+        };
+        self.push_notice(NoticeKind::Info, summary_notice);
+        self.dirty = true;
     }
 
     pub fn terminal_title_state(&self) -> TerminalTitleState {
@@ -1652,8 +1883,7 @@ impl AppState {
 
         // Route all other keyboard input into the active modal dialog when open.
         if self.active_modal.is_some() {
-            self.handle_modal_key(key);
-            return AppAction::None;
+            return self.handle_modal_key(key);
         }
 
         // Route keyboard input into the interactive question prompt when active.
@@ -1836,9 +2066,9 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent) {
+    fn handle_modal_key(&mut self, key: KeyEvent) -> AppAction {
         let Some(modal) = &mut self.active_modal else {
-            return;
+            return AppAction::None;
         };
         let max_scroll = if self.last_modal_total_lines > 0 {
             self.last_modal_total_lines
@@ -1848,6 +2078,29 @@ impl AppState {
         };
         let page_step = self.last_modal_viewport_height.saturating_sub(2).max(3);
         let skill_count = self.skills.len();
+
+        // Intercept delete confirmation inside the Sessions modal before normal navigation.
+        if let ActiveModal::Sessions { confirm_delete, .. } = modal
+            && let Some(target_id) = confirm_delete.clone()
+        {
+            match (key.code, key.modifiers) {
+                (KeyCode::Enter, _)
+                | (KeyCode::Char('y'), KeyModifiers::NONE)
+                | (KeyCode::Char('Y'), KeyModifiers::SHIFT) => {
+                    *confirm_delete = None;
+                    self.dirty = true;
+                    return AppAction::DeleteSession(target_id);
+                }
+                (KeyCode::Esc, _)
+                | (KeyCode::Char('n'), KeyModifiers::NONE)
+                | (KeyCode::Char('N'), KeyModifiers::SHIFT) => {
+                    *confirm_delete = None;
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                _ => return AppAction::None,
+            }
+        }
 
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
@@ -1865,6 +2118,22 @@ impl AppState {
                     follow_selected,
                 } => {
                     if skill_count > 0 && *selected > 0 {
+                        *selected -= 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(1);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    if !items.is_empty() && *selected > 0 {
                         *selected -= 1;
                         *follow_selected = true;
                     } else {
@@ -1893,6 +2162,22 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    if !items.is_empty() && *selected + 1 < items.len() {
+                        *selected += 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + 1).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
             },
             (KeyCode::PageUp, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -1905,6 +2190,23 @@ impl AppState {
                     follow_selected,
                 } => {
                     if skill_count > 0 {
+                        let item_step = (self.last_modal_viewport_height / 3).max(1);
+                        *selected = selected.saturating_sub(item_step);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = scroll.saturating_sub(page_step);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    if !items.is_empty() {
                         let item_step = (self.last_modal_viewport_height / 3).max(1);
                         *selected = selected.saturating_sub(item_step);
                         *follow_selected = true;
@@ -1935,6 +2237,23 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    if !items.is_empty() {
+                        let item_step = (self.last_modal_viewport_height / 3).max(1);
+                        *selected = (*selected + item_step).min(items.len() - 1);
+                        *follow_selected = true;
+                    } else {
+                        *scroll = (*scroll + page_step).min(max_scroll);
+                        *follow_selected = false;
+                    }
+                    self.dirty = true;
+                }
             },
             (KeyCode::Home, _) => match modal {
                 ActiveModal::Help { scroll } => {
@@ -1949,6 +2268,18 @@ impl AppState {
                     *selected = 0;
                     *scroll = 0;
                     *follow_selected = skill_count > 0;
+                    self.dirty = true;
+                }
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    *selected = 0;
+                    *scroll = 0;
+                    *follow_selected = !items.is_empty();
                     self.dirty = true;
                 }
             },
@@ -1971,21 +2302,77 @@ impl AppState {
                     }
                     self.dirty = true;
                 }
-            },
-            (KeyCode::Enter, _) => {
-                if let ActiveModal::Skills { selected, .. } = modal
-                    && let Some(skill) = self.skills.iter().nth(*selected)
-                {
-                    let prefill = format!("/{} ", skill.id);
-                    self.composer.clear();
-                    self.composer.insert_str(&prefill);
-                    self.selection = None;
-                    self.active_modal = None;
+                ActiveModal::Sessions {
+                    items,
+                    selected,
+                    scroll,
+                    follow_selected,
+                    ..
+                } => {
+                    if !items.is_empty() {
+                        *selected = items.len() - 1;
+                        *follow_selected = true;
+                    } else {
+                        *scroll = max_scroll;
+                        *follow_selected = false;
+                    }
                     self.dirty = true;
                 }
+            },
+            (KeyCode::Char('d'), KeyModifiers::NONE) | (KeyCode::Delete, _) => {
+                if let ActiveModal::Sessions {
+                    items,
+                    selected,
+                    confirm_delete,
+                    ..
+                } = modal
+                    && let Some(item) = items.get(*selected)
+                {
+                    let is_current = self.current_session_id.as_deref() == Some(item.id.as_str());
+                    if is_current {
+                        self.set_toast("Cannot delete the current session (run /clear first)");
+                    } else if item.active {
+                        self.set_toast("Cannot delete a session open in another process");
+                    } else {
+                        *confirm_delete = Some(item.id.clone());
+                        self.dirty = true;
+                    }
+                }
             }
+            (KeyCode::Enter, _) => match modal {
+                ActiveModal::Skills { selected, .. } => {
+                    if let Some(skill) = self.skills.iter().nth(*selected) {
+                        let prefill = format!("/{} ", skill.id);
+                        self.composer.clear();
+                        self.composer.insert_str(&prefill);
+                        self.selection = None;
+                        self.active_modal = None;
+                        self.dirty = true;
+                    }
+                }
+                ActiveModal::Sessions {
+                    items, selected, ..
+                } => {
+                    if let Some(item) = items.get(*selected).cloned() {
+                        let is_current =
+                            self.current_session_id.as_deref() == Some(item.id.as_str());
+                        if is_current {
+                            self.active_modal = None;
+                            self.set_toast("Already in this session");
+                        } else if item.active {
+                            self.set_toast("Session is active in another process");
+                        } else {
+                            self.active_modal = None;
+                            self.dirty = true;
+                            return AppAction::SwitchSession(item.id);
+                        }
+                    }
+                }
+                ActiveModal::Help { .. } => {}
+            },
             _ => {}
         }
+        AppAction::None
     }
 
     fn scroll_modal(&mut self, delta: isize) {
@@ -2007,6 +2394,11 @@ impl AppState {
                 }
             }
             ActiveModal::Skills {
+                scroll,
+                follow_selected,
+                ..
+            }
+            | ActiveModal::Sessions {
                 scroll,
                 follow_selected,
                 ..
@@ -2307,6 +2699,29 @@ impl AppState {
                     self.dirty = true;
                     return AppAction::None;
                 }
+                "/sessions" | "/resume" => {
+                    if self.is_busy() {
+                        self.set_toast("Cancel active turn first (Esc) before /sessions");
+                        return AppAction::None;
+                    }
+                    if !self.session_persistence_enabled {
+                        self.composer.clear();
+                        self.set_toast("Session persistence is disabled (--no-save)");
+                        return AppAction::None;
+                    }
+                    self.composer.clear();
+                    return AppAction::OpenSessionsModal;
+                }
+                "/continue" => {
+                    if self.is_busy() {
+                        self.set_toast("Agent is busy — press Esc or Ctrl+C to cancel first");
+                        return AppAction::None;
+                    }
+                    self.composer.clear();
+                    self.follow_bottom = true;
+                    self.dirty = true;
+                    return AppAction::ContinueTurn;
+                }
                 "/clear" => {
                     if self.is_busy() {
                         self.set_toast("Cancel active turn first (Esc) before /clear");
@@ -2319,7 +2734,11 @@ impl AppState {
                     self.idle_title_marker = IdleTitleMarker::None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
-                    self.set_toast("Conversation cleared");
+                    self.set_toast(if self.session_persistence_enabled {
+                        "Conversation cleared (started new session)"
+                    } else {
+                        "Conversation cleared"
+                    });
                     return AppAction::ClearHistory;
                 }
                 "/copy" => {
@@ -2335,14 +2754,14 @@ impl AppState {
                         }
                         let cmd_owned = other.to_string();
                         let full = self.composer.take();
-                        let rest = full
-                            .trim()
+                        let display_text = full.trim().to_string();
+                        let rest = display_text
                             .strip_prefix(&cmd_owned)
                             .unwrap_or("")
                             .trim()
                             .to_string();
                         self.blocks.push(TranscriptBlock::User {
-                            text: full.trim().to_string(),
+                            text: display_text.clone(),
                             version: 1,
                             cache: BlockRenderCache::default(),
                         });
@@ -2360,6 +2779,11 @@ impl AppState {
                         } else {
                             format!("{injected}\n\n{rest}")
                         };
+                        self.last_prompt_submission = Some(PromptSubmission {
+                            display_text,
+                            llm_prompt: llm_prompt.clone(),
+                            preloaded_skill: Some((skill.id.clone(), skill.name.clone())),
+                        });
                         return AppAction::SubmitPrompt(llm_prompt);
                     }
                     self.set_toast(format!("Unknown command: {cmd} (try /help or /skills)"));
@@ -2382,6 +2806,7 @@ impl AppState {
         });
         self.follow_bottom = true;
         self.dirty = true;
+        self.last_prompt_submission = Some(PromptSubmission::plain(trimmed.clone()));
         AppAction::SubmitPrompt(trimmed)
     }
 
@@ -2690,6 +3115,17 @@ impl AppState {
                     PendingTurnOutcome::Error => IdleTitleMarker::Error,
                 };
                 self.pending_turn_outcome = PendingTurnOutcome::Completed;
+            }
+            AgentEvent::SessionRestored(loaded) => {
+                let id = loaded.id.clone();
+                self.restore_session(&loaded);
+                self.set_toast(format!("Resumed session {id}"));
+            }
+            AgentEvent::SessionChanged { session_id } => {
+                self.current_session_id = session_id;
+            }
+            AgentEvent::SessionWarning(msg) => {
+                self.push_notice(NoticeKind::Warning, msg);
             }
         }
     }

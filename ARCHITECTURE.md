@@ -1,33 +1,37 @@
 # Architecture (How)
 
-> **Status:** Implemented v0.2.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
+> **Status:** Implemented v0.3.0 architecture matching [`SPECIFICATION.md`](SPECIFICATION.md).
 
 ## Document Overview
 
 - **1. High-Level Layered Architecture:** Primary boundaries, dependency direction, and module responsibilities.
 - **2. Core Standards, Conventions & Units:** Approved single-purpose crates, canonical units, Unicode width rules, and error/terminal conventions.
-- **3. Async Runtime & Event Flow:** Concurrency topology separating TUI rendering, LLM streaming, interactive `question` suspension, and tool execution.
-- **4. LLM Transport, Compaction & Loop Protection:** Model/context-length discovery, SSE/reasoning/tool-call decoding, deduplication, auto/manual compaction, and repetition guards.
+- **3. Async Runtime & Event Flow:** Concurrency topology separating TUI rendering, LLM streaming, interactive `question` suspension, session switching, and tool execution.
+- **4. LLM Transport, Compaction & Loop Protection:** Model/context-length discovery, SSE/reasoning/tool-call decoding, deduplication, auto/manual compaction, repetition guards, and unified mid-batch cancellation.
 - **5. Native Linux Sandbox (`bash` Tool & RO Explore Mode):** Pre-Tokio self-re-exec worker, namespace setup, `pivot_root` layout, `read_only_work`, `ro_bind_targets` (`/skills/<id>`), and atomic cleanup.
 - **6. Workspace File/Search Tools, `webfetch`, `explore` Subagent & Skills:** Path-jailing against symlink escapes, multi-hop redirect SSRF protection, read-only subagent lifecycle, and skill discovery.
-- **7. Streaming Markdown & TUI Rendering Pipeline:** `pulldown-cmark` + `syntect` block-cached rendering, diff/explore/question panels, minimalist theme, mouse text selection, and dual clipboard output.
-- **8. Configuration & Tool Schemas:** Precedence order, TOML schema, environment variables, and `bash` tool JSON contract.
+- **7. Persistent & Resumable Sessions (`src/session.rs`):** Single-writer append-only JSONL + sidecar image blobs, `flock` concurrency locking, `meta.json` O(1) indexing, crash/interruption repair, and retention pruning.
+- **8. Streaming Markdown & TUI Rendering Pipeline:** `pulldown-cmark` + `syntect` block-cached rendering, diff/explore/question panels, `/help`/`/skills`/`/sessions` floating modals, minimalist theme, mouse text selection, and dual clipboard output.
+- **9. Configuration & Tool Schemas:** Precedence order, TOML schema, environment variables, and built-in tool contract.
 
 ---
 
 ## 1. High-Level Layered Architecture
 
-The architecture enforces a strict separation between **pure domain/presentation logic** and **I/O / OS side effects**. The `agent` orchestration loop and TUI state transitions depend on abstract traits (`LlmClient`, `ToolExecutor`, `WebFetcher`, `QuestionPrompter`) rather than concrete sockets, Linux syscalls, or terminal devices—making every subsystem deterministically testable without a live TTY or vLLM server.
+The architecture enforces a strict separation between **pure domain/presentation logic** and **I/O / OS side effects**. The `agent` orchestration loop and TUI state transitions depend on abstract traits (`LlmClient`, `ToolExecutor`, `WebFetcher`, `QuestionPrompter`, `SessionStore`, `SessionWriter`) rather than concrete sockets, Linux syscalls, filesystem session logs, or terminal devices—making every subsystem deterministically testable without a live TTY or vLLM server.
 
 ```mermaid
 flowchart TD
-    Main["src/main.rs<br/>Bootstrap & Worker Dispatch"] --> Config["src/config.rs<br/>CLI > Env > TOML > Defaults"]
+    Main["src/main.rs<br/>Bootstrap, Offline CLI & Worker Dispatch"] --> Config["src/config.rs<br/>CLI > Env > TOML > Defaults"]
     Main -->|"__sandbox_worker<br/>(pre-Tokio, single-threaded)"| Worker["src/sandbox/worker.rs<br/>nix namespaces + pivot_root"]
+    Main -->|"--list-sessions / --delete-session / --resume"| Session["src/session.rs<br/>SessionStore: JSONL + Blobs + flock"]
     Main -->|"normal launch"| TUI["src/tui/<br/>ratatui + crossterm + selection"]
 
     TUI --> Markdown["src/markdown.rs & src/theme.rs<br/>pulldown-cmark + syntect + cache"]
     TUI <-->|"mpsc cmds/events + oneshot question"| Agent["src/agent.rs & src/compaction.rs<br/>Turn Loop, Compaction, Loop Guards"]
+    TUI -.->|"list / delete (/sessions)"| Session
 
+    Agent -->|"SessionStore / SessionWriter<br/>(single writer)"| Session
     Agent -->|"LlmClient"| LLM["src/llm.rs<br/>OpenAI SSE + ModelInfo + Multimodal"]
     Agent -->|"ToolExecutor (RW / RO)"| SandboxHost["src/sandbox/mod.rs<br/>Bounded Runner + Limits"]
     Agent --> FsTools["src/fs_tools.rs, src/images.rs & src/skills.rs<br/>Jailed FS/Images/Search + Skills"]
@@ -44,10 +48,11 @@ flowchart TD
 
 | Module Path | Responsibility | Forbidden Dependencies |
 | :--- | :--- | :--- |
-| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; otherwise load config, discover skills, resolve model/context length, wire `AgentToolbox`, and launch TUI. | Must not initialize threads or Tokio before worker dispatch. |
-| `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults; expand `~/`; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
+| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; handle offline `--list-sessions` / `--delete-session` flags; prune stale idle sessions; load config, discover skills, resolve model/context length & `--resume` session before alternate screen; wire `AgentToolbox`, launch TUI, and print post-exit resume hint. | Must not initialize threads or Tokio before worker dispatch. |
+| `src/config.rs` | Merge CLI flags, env vars, optional TOML file, and defaults (including `[session]` and `--resume`/`--no-save` validation); expand `~/`; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
 | `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` (`ModelInfo` including `max_model_len` and `supports_vision`) and streaming `POST /v1/chat/completions` (`MessageContent::Text` / multipart `ContentPart::ImageUrl`), `SseFramer`, 3-state `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
-| `src/agent.rs` | Conversation history, turn state machine, unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, and atomic cancellation-safe history commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/agent.rs` | Conversation history, turn state machine (`run_submission`, `continue_turn`, `switch_session`), unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, single-writer per-tool session checkpointing, and unified mid-batch cancellation commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/session.rs` | `SessionStore` & `SessionWriter` traits, `NoopSessionStore`, and `JsonlSessionStore`: lazy per-session directory creation (`0700`/`0600`), exclusive non-blocking `flock`, append-only `events.jsonl` (`SESSION_SCHEMA_VERSION = 1`), atomic `meta.json` sidecar, SHA-256 content-addressed image `blobs/`, crash/interruption reload repair, compaction replay, vision-gated blob hydration/stripping, and retention pruning. | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
 | `src/compaction.rs` | Pure read-only tool output deduplication, rolling image retention pruning (`prune_images_in_history`), compaction image stripping (`strip_images_for_compaction`), streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
 | `src/fs_tools.rs` | Workspace-jailed `read_file` & `read_image` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no syscalls. |
 | `src/images.rs` | Magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), decompression-bomb pixel guard, pure-Rust auto-resizing & re-encoding (`image`) with zero-decode fast path, bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No filesystem/network I/O, no TUI, no syscalls. |
@@ -57,7 +62,7 @@ flowchart TD
 | `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
 | `src/markdown.rs` & `src/theme.rs` | Shared minimalist dark true-color palette (`theme.rs`) and pure Markdown-to-`ratatui::Line` conversion (`pulldown-cmark` + `syntect`) with incomplete-fence stabilization, minimalist tables, and `BlockRenderCache`. | No async runtime, no I/O, no terminal control. |
-| `src/tui/` (`mod.rs`, `app.rs`, `layout.rs`, `render.rs`) | `AppState`, `ActiveModal`, `QuestionPromptState`, CSS-inspired box-model tokens & responsive grid (`layout.rs`), virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question panels, floating `/help` & `/skills` modal dialogs, slash commands, terminal RAII restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
+| `src/tui/` (`mod.rs`, `app.rs`, `layout.rs`, `render.rs`) | `AppState`, `ActiveModal` (`Help`, `Skills`, `Sessions`), `QuestionPromptState`, CSS-inspired box-model tokens & responsive grid (`layout.rs`), virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question panels, full-fidelity `restore_session` replay, slash commands (`/sessions`, `/continue`, `/clear`, etc.), `SIGTERM`/`SIGHUP` + RAII terminal restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
 
 ---
 
@@ -113,11 +118,11 @@ sequenceDiagram
 
 ### Channel & Cancellation Contract
 
-- **`UiCommand` (TUI -> Agent, bounded `mpsc`):** `SubmitPrompt(String)`, `Compact`, `ClearHistory`, `Shutdown`.
+- **`UiCommand` (TUI -> Agent, bounded `mpsc`):** `SubmitPrompt(PromptSubmission)` (carrying user-visible `display_text`, expanded `llm_prompt`, and optional `preloaded_skill`), `ContinueTurn`, `Compact`, `ClearHistory`, `SwitchSession(String)`, `Shutdown`.
 - **`PendingQuestion` (Agent -> TUI, bounded `mpsc` + `oneshot`):** Sent by `TuiQuestionPrompter::ask(...)`; suspends the agent loop until the TUI sends back `QuestionResponse` (`Answered`, `Dismissed`, or `Cancelled`) or the turn's `CancellationToken` fires.
-- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `AssistantStepStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted`, `ToolFinished`, `ToolActivity { call_id, tool_name, summary, diff_preview, is_error }`, `ExploreStarted`, `ExploreProgress`, `ExploreFinished`, `QuestionAnswered`, `SkillLoaded`, `ContextCompacted`, `LoopGuardWarning(String)`, `TurnUsage`, `MaxTurnsReached(usize)`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`.
+- **`AgentEvent` (Agent -> TUI, bounded `mpsc`):** `TurnStarted`, `AssistantStepStarted`, `ReasoningDelta(String)`, `ContentDelta(String)`, `ToolStarted`, `ToolFinished`, `WebFetchStarted`, `ToolActivity { call_id, tool_name, summary, diff_preview, is_error }`, `ExploreStarted`, `ExploreProgress`, `ExploreFinished`, `QuestionAnswered`, `SkillLoaded`, `ContextCompacted`, `LoopGuardWarning(String)`, `TurnUsage`, `MaxTurnsReached(usize)`, `TurnCancelled`, `TurnError(String)`, `TurnFinished`, `SessionRestored(Box<LoadedSession>)`, `SessionChanged { session_id }`, `SessionWarning(String)`.
 - **Render Coalescing:** Incoming delta bursts drain eagerly and flip `state.dirty = true`; a 33 ms frame timer triggers redraws while user keyboard/paste/mouse/resize events redraw immediately.
-- **Immediate Cancellation:** The active turn's `CancellationToken` lives in an `Arc<Mutex<Option<CancellationToken>>>` shared between the TUI loop and the agent worker. Pressing `Esc` or `Ctrl+C` while busy cancels that token directly—without waiting behind queued `UiCommand` messages—immediately aborting `reqwest` streams, `webfetch`, `explore` subagents, `question` waits, and sandbox PID-1 trees.
+- **Immediate Cancellation & Signal Hygiene:** The active turn's `CancellationToken` lives in an `Arc<Mutex<Option<CancellationToken>>>` shared between the TUI loop and the agent worker. Pressing `Esc` or `Ctrl+C` while busy cancels that token directly—without waiting behind queued `UiCommand` messages—immediately aborting `reqwest` streams, `webfetch`, `explore` subagents, `question` waits, and sandbox PID-1 trees. Both `SIGTERM` and `SIGHUP` (e.g. SSH disconnect / closed terminal) trigger graceful cancellation, worker shutdown, and RAII terminal restoration.
 
 ---
 
@@ -152,9 +157,9 @@ Both `Agent` and `ExploreRunner` enforce five layered stability mechanisms:
 4. **Streaming Repetition Detection:** `detect_streaming_repetition` inspects at most the trailing 1,600 bytes on a valid char boundary for consecutive repeating patterns (length 16–40 repeated ≥ 6×, or length 41–200 repeated ≥ 4×), ignoring benign whitespace/table-divider characters (`-`, `=`, `─`, `|`). On trigger, aborts the stream and injects a corrective user warning.
 5. **Consecutive Tool-Loop Detection (`ToolLoopDetector`):** Tracks canonical `(tool_name, args)` signatures per iteration; 3 identical consecutive batches intercept execution and inject a corrective warning without committing broken `tool_calls`.
 
-### 4.4 History Consistency Under Cancellation
+### 4.4 History Consistency Under Cancellation & Interruption
 
-Before executing tool calls, the assistant message (`tool_calls`), its `role: "tool"` results, and any synthetic `role: "user"` image attachment message are staged locally and committed atomically to `self.messages` only after every tool in that batch finishes. If cancelled mid-stream or mid-tool-call, uncommitted `tool_calls` are rolled back so `is_history_structurally_valid` always holds (zero dangling assistant `tool_calls` lacking matching `role: "tool"` messages).
+Before executing a tool-call batch, `Agent` persists the `AssistantToolBatch` intent to the active `SessionWriter` and then executes each tool in order, flushing its individual `Tool*Finished` record immediately upon completion. If the user cancels mid-batch (`Esc` / `Ctrl+C`), any already-completed tools in that batch are retained and every aborted or remaining `tool_call_id` receives a synthetic `role: "tool"` result (`CANCELLED_TOOL_MESSAGE`)—committed identically to both `self.messages` and `events.jsonl`. If cancelled mid-stream before any tool batch starts, half-streamed assistant prose is never committed to `self.messages`. Consequently, `is_history_structurally_valid` holds unconditionally across live cancellation, compaction, errors, and post-crash reload (zero dangling `tool_calls` and zero disk/TUI/LLM split-brain).
 
 ---
 
@@ -230,9 +235,53 @@ flowchart TD
 
 ---
 
-## 7. Streaming Markdown & TUI Rendering Pipeline
+## 7. Persistent & Resumable Sessions (`src/session.rs`)
 
-### 7.1 Incremental Markdown, Theme & Block Cache
+Session persistence is implemented in pure Rust with zero additional crates (using existing `serde_json`, `base64`, `libc::flock`, and internal zero-dependency FIPS 180-4 SHA-256 and UTC date formatting). It enforces **single-writer durability**, **sandbox invisibility**, **full TUI fidelity**, and **deterministic crash repair**.
+
+### 7.1 On-Disk Layout, Permissions & Locking
+
+Sessions live outside the project workspace at `$XDG_STATE_HOME/agent/sessions` (falling back to `~/.local/state/agent/sessions`, overridable via `--sessions-dir`, `AGENT_SESSIONS_DIR`, or `[session] dir`), partitioned by a deterministic 16-hex-char SHA-256 prefix of the canonicalized workspace path:
+
+```mermaid
+flowchart LR
+    Agent["Agent Task<br/>(Single Writer)"] -->|"flush per step"| Events["events.jsonl (0600)<br/>append-only SessionRecord"]
+    Agent -->|"atomic temp+rename"| Meta["meta.json (0600)<br/>O(1) picker index"]
+    Agent -->|"externalize data: URI"| Blobs["blobs/&lt;sha256&gt; (0600)<br/>sidecar image bytes"]
+    Agent -.->|"flock LOCK_EX|LOCK_NB"| Lock[".lock (0600)<br/>kernel-released on crash"]
+    Events -->|"load_and_repair_session"| Loader["LoadedSession<br/>(repaired messages + TranscriptSnapshot)"]
+    Blobs -->|"hydrate (vision) / strip (no-vision)"| Loader
+    Loader -->|"restore_session"| TUI["AppState::blocks<br/>(1:1 full TUI fidelity)"]
+```
+
+- **Directory & File Permissions:** Session directories are created lazily on the **first submitted prompt** with `0700` permissions; all files (`events.jsonl`, `meta.json`, `.lock`, `blobs/<sha256>`) are created with `0600` permissions. Because the Linux sandbox only mounts `/work`, `/tmp`, read-only system paths, and `/skills/<id>`, session files are completely inaccessible from inside `bash` invocations.
+- **Session IDs & Path Safety:** IDs follow `YYYYMMDD-HHMMSS-<6hex>` (lexicographically sortable UTC timestamp + 3 random bytes from `/dev/urandom`). `validate_session_id` strictly restricts IDs to `[A-Za-z0-9_-]` (≤ 128 chars), rejecting path traversal on `--resume` or `--delete-session`.
+- **Advisory Exclusive Locking (`flock`):** Opening or initializing a session acquires `flock(LOCK_EX | LOCK_NB)` on `.lock`. Because `flock` is bound to the open file description, the Linux kernel releases it automatically even on `SIGKILL`. Concurrent `--resume <id>`, `/sessions` switching, `--delete-session`, and retention pruning all probe `.lock` non-blockingly and never touch an active session.
+- **$O(1)$ Session Listing (`meta.json`):** `meta.json` tracks `{ schema_version, id, workspace, model, created_at, updated_at, turn_count, title, in_progress }` via atomic temp-file + `rename`, updated on `UserPrompt`, `TurnEnded`, and `Compacted`. Listing sessions reads `meta.json` in $O(1)$ per session (falling back to scanning `events.jsonl` only if `meta.json` is missing/corrupt) and derives `interrupted = !active && meta.in_progress`.
+
+### 7.2 Schema, Single-Writer Checkpointing & Crash Repair
+
+- **Single-Writer Boundary:** Only the `Agent` worker task writes `SessionRecord` lines (`SESSION_SCHEMA_VERSION = 1`). `UiCommand::SubmitPrompt(PromptSubmission)` carries user-visible `display_text`, expanded `llm_prompt`, and optional `preloaded_skill`, so every visual block (`User`, `Reasoning` + elapsed, `AssistantMarkdown` + telemetry footer, `ToolCall`, `ToolActivity` + diff, `ExploreCard`, `QuestionSummary`, `SkillLoaded`, `Notice`) is captured without leaking `ratatui` types into `src/session.rs` or `src/agent.rs`.
+- **Per-Tool Checkpoint Cadence:**
+  1. `Header` written lazily alongside the first `UserPrompt`.
+  2. `UserPrompt` flushed before calling the LLM.
+  3. `AssistantReasoning` flushed when reasoning completes; `AssistantToolBatch` flushed **before** running any tool in the batch.
+  4. Each individual tool flushes its typed result record (`ToolBashFinished`, `ToolActivityFinished`, `ToolExploreFinished`, `ToolQuestionFinished`, `ToolSkillFinished`, or `ToolResultSynthetic`) immediately upon completion; `ToolBatchImages` externalizes base64 `data:` URIs to `blobs/<sha256>` and writes `blob://<sha256>;mime=<mime>` references.
+  5. `AssistantFinal`, `TurnUsage`, `Compacted`, `LoopGuardWarning`, `Notice`, and `TurnEnded` flush on completion/compaction/error.
+- **Deterministic Reload & Repair (`load_and_repair_session`):**
+  - Verifies `Header.schema_version == 1` and canonicalized `Header.workspace == current_workspace` (failing fast with `SessionError::WorkspaceMismatch` otherwise).
+  - Discards a truncated/corrupt **final** JSONL line (emitting a warning and setting `interrupted = true`), while rejecting mid-file corruption.
+  - Repairs any unfinished `AssistantToolBatch` by committing completed tool results and synthesizing `ChatMessage::tool_result(id, INTERRUPTED_TOOL_MESSAGE)` + interrupted TUI cards for missing `tool_call_id`s—guaranteeing `is_history_structurally_valid` holds unconditionally.
+  - Replays `Compacted` records by keeping all earlier `TranscriptSnapshot` entries visible/scrollable in the TUI while replacing `Agent::messages` with the compacted handoff and refreshing `messages[0]` from the current `effective_system_prompt`.
+  - Hydrates `blob://` image references back to `data:` URIs when `vision_enabled = true` (gracefully substituting text placeholders if a blob is missing), or strips all image payloads cleanly when `vision_enabled = false`.
+  - Computes `can_continue = messages.len() > 1 && matches!(messages.last().role, User | Tool)`, enabling `/continue` to resume directly from the pending turn without injecting a duplicate `Role::User` message.
+- **Lazy Retention Pruning:** On normal startup when `session.enabled = true`, `JsonlSessionStore::prune_sessions` removes oldest idle sessions exceeding `session.max_sessions_per_workspace` (default `50`, `0` = unlimited) or older than `session.max_age_days` (default `30`, `0` = unlimited), always skipping currently locked sessions.
+
+---
+
+## 8. Streaming Markdown & TUI Rendering Pipeline
+
+### 8.1 Incremental Markdown, Theme & Block Cache
 
 The transcript is an ordered `Vec<TranscriptBlock>` (`User`, `Reasoning`, `AssistantMarkdown`, `ToolCall`, `ToolActivity`, `ExploreCard`, `QuestionSummary`, `SkillLoaded`, `Notice`), each owning a `BlockRenderCache` keyed by `(width, collapsed/streaming, version)`:
 
@@ -249,7 +298,7 @@ flowchart LR
 - **Complexity Bounds:** Completed blocks hit cache in $O(1)$ per frame; only the active streaming block re-renders at <= 33 ms cadence; `draw_transcript` renders $O(H)$ visible lines.
 - **Minimalist Theme (`src/theme.rs`):** Calm obsidian canvas (`BG_CANVAS`), borderless elevated charcoal surfaces (`BG_SURFACE`) with vertical left accent bars (`┃`/`▎`) for user prompts, `bash` cards (inline right-aligned timing/status when it fits + tail output with `(N earlier lines)`), colored unified diff cards (`DIFF_ADD_*`/`DIFF_DEL_*`), `explore` cards, fenced code blocks (no right-side border for clean mouse copy), composer box, and violet-accented interactive `question` panel; violet headings, borderless mint-green inline code, warm amber bold emphasis, minimalist `─┼─` tables, and per-turn assistant footer telemetry.
 
-### 7.2 CSS-Inspired Layout & Box Model (`src/tui/layout.rs`)
+### 8.2 CSS-Inspired Layout & Box Model (`src/tui/layout.rs`)
 
 All TUI margins, paddings, gutters, and block gaps live in `src/tui/layout.rs` as a single source of truth shared by both `render.rs` (drawing) and `app.rs` (block rendering and mouse hit-testing):
 
@@ -261,24 +310,24 @@ All TUI margins, paddings, gutters, and block gaps live in `src/tui/layout.rs` a
   - `GAP_SECTION` (`2` rows): major turn boundary before any `TranscriptBlock::User`.
 - **Bottom Chrome Stack (`FrameLayout`):** 1-row top frame margin, virtualized transcript viewport (`Min(3)` — displaying an optically centered, compact `BG_SURFACE` empty-state card with non-redundant session facts `endpoint`, `context`, and `skills` when `blocks` is empty at startup or after `/clear`, disappearing on first prompt), 1-row gap, bottom panel—either the input-only symmetric composer card (`input_rows.clamp(1, 6) + 2`) with its 1-row `agent · model · offline/net · vision` caption immediately below on `BG_CANVAS` aligned to the text rail, OR the interactive `QuestionPromptState` panel (capped at 65% height)—followed by a 1-row breathing gap (collapsing to `0` below `13` terminal rows so the transcript never starves near `40×10`), and the 1-row full-bleed `BG_STATUS` bar.
 
-### 7.3 Interactive Panels, Modal Dialogs, Scroll, Selection & Clipboard
+### 8.3 Interactive Panels, Modal Dialogs, Scroll, Selection & Clipboard
 
-- **Floating Modal Dialogs (`ActiveModal`):** `/help` (structured categorized reference) and `/skills` (interactive skill picker that pre-fills `/<id> ` into the composer on `Enter`, or displays discovery paths read-only when empty) render as centered, borderless `BG_SURFACE` cards with a left `┃` accent bar (`ACCENT_BLUE` / `ACCENT_CODE`) over a full-frame dimmed scrim without adding entries to `blocks` (keeping the session transcript and empty-state card clean). While open, modals suppress the underlying hardware cursor, trap typing/paste/clicks, scroll cleanly via `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/mouse wheel down to `40×10`, close strictly on `Esc` (without canceling an active turn or underlying `question` prompt), and allow global `Ctrl+C` cancel/quit.
+- **Floating Modal Dialogs (`ActiveModal`):** `/help` (structured categorized reference), `/skills` (interactive skill picker that pre-fills `/<id> ` into the composer on `Enter`, or displays discovery paths read-only when empty), and `/sessions` / `/resume` (interactive workspace session browser showing ID, UTC timestamp, turn count, `(current)` / `(active)` / `(interrupted)` badges, and title, supporting `Enter` to switch into an idle session and `d`/`Delete` + inline `Enter`/`y` confirmation to delete an idle session) render as centered, borderless `BG_SURFACE` cards with a left `┃` accent bar (`ACCENT_BLUE` / `ACCENT_CODE` / `ACCENT_HEADING`) over a full-frame dimmed scrim without adding entries to `blocks` (keeping the session transcript and empty-state card clean). While open, modals suppress the underlying hardware cursor, trap typing/paste/clicks, scroll cleanly via `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End`/mouse wheel down to `40×10`, close strictly on `Esc` (cancelling an active delete confirmation first, and never canceling an active turn or underlying `question` prompt), and allow global `Ctrl+C` cancel/quit.
 - **Smart Auto-Follow & Resize Guard:** Auto-follow pauses on upward scroll and resumes at bottom (`Ctrl+End`); viewports smaller than `40×10` render a centered resize notice without panicking.
 - **Mouse Selection & Dual Clipboard (`FR-23`):** Left click-drag (with edge auto-scroll) and double-click word selection map screen cells to `TranscriptPos { line, col }` using the same `block_gap_lines` scale as `draw_transcript`, highlight cells directly in `frame.buffer_mut()`, skip the shared 2-column left rail/border gutter on multi-line continuation lines, trim trailing padding spaces, and auto-copy on release (`Ctrl+Y` copies active selection or latest response; `Esc`/typing clears). Clipboard writes emit **OSC 52** (`\x1b]52;c;<base64>\x07`) and additionally pipe asynchronously (with null stdout/stderr) into `wl-copy`, `xclip -selection clipboard`, or `xsel --clipboard --input` on local desktop sessions.
 
 ---
 
-## 8. Configuration & Tool Schemas
+## 9. Configuration & Tool Schemas
 
-### 8.1 Precedence Order
+### 9.1 Precedence Order
 
-1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`)
 2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
 3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
 
-### 8.2 TOML Configuration Schema (`src/config.rs`, `deny_unknown_fields`)
+### 9.2 TOML Configuration Schema (`src/config.rs`, `deny_unknown_fields`)
 
 ```toml
 [llm]
@@ -322,11 +371,17 @@ max_bytes = 262144                      # 256 KiB response body cap
 [skills]
 paths = []                              # Optional extra skill dirs (e.g. ["~/.config/opencode/skills"])
 
+[session]
+enabled = true                          # Default: true (set false or pass --no-save for ephemeral mode)
+# dir = "~/.local/state/agent/sessions" # Optional override (default: $XDG_STATE_HOME/agent/sessions)
+max_sessions_per_workspace = 50         # Max idle sessions retained per workspace (0 = unlimited)
+max_age_days = 30                       # Max age in days for idle sessions (0 = unlimited)
+
 [ui]
 reasoning_expanded = false              # Initial expand/collapse state for reasoning blocks
 ```
 
-### 8.3 Environment Variables
+### 9.3 Environment Variables
 
 | Variable | Maps To | Notes |
 | :--- | :--- | :--- |
@@ -339,8 +394,10 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_MAX_TURNS` | `agent.max_turns` | Positive integer |
 | `AGENT_WEBFETCH_PROXY` | `webfetch.proxy` | External HTTP/HTTPS proxy URL |
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
+| `AGENT_SESSION_SAVE` | `session.enabled` | `true`/`1` or `false`/`0` (`--no-save` / `--resume` override) |
+| `AGENT_SESSIONS_DIR` | `session.dir` | Session storage root override (`~/` supported) |
 
-### 8.4 Built-In Tool Surface (Sent to vLLM)
+### 9.4 Built-In Tool Surface (Sent to vLLM)
 
 | Tool | Module | Mutates Workspace? | Notes |
 | :--- | :--- | :--- | :--- |

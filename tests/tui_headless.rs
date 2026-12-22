@@ -9,6 +9,9 @@ use ratatui::style::Modifier;
 use agent::agent::AgentEvent;
 use agent::question::{QuestionAnswer, QuestionItem, QuestionOption, QuestionResponse};
 use agent::sandbox::ToolRunStatus;
+use agent::session::{
+    LoadedSession, SavedTurnUsage, SessionNoticeKind, SessionSummary, TranscriptSnapshot,
+};
 use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
 use agent::tui::app::{ActiveModal, AppAction, AppState, TerminalTitleState};
@@ -1273,4 +1276,209 @@ fn terminal_title_handles_root_empty_control_chars_and_long_dir_names() {
     assert!(title.starts_with("agent · "));
     assert!(title.ends_with('…'));
     assert!(title.chars().count() < 55);
+}
+
+#[test]
+fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelity() {
+    let mut state = AppState::new(
+        "qwen-new".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    // When session persistence is disabled (--no-save), /sessions emits a toast instead of opening.
+    state.handle_paste("/sessions");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_none());
+
+    // Enable persistence and invoke /sessions -> returns OpenSessionsModal.
+    state.session_persistence_enabled = true;
+    state.current_session_id = Some("20261222-100000-aaaaaa".into());
+    state.handle_paste("/sessions");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::OpenSessionsModal
+    );
+
+    let items = vec![
+        SessionSummary {
+            id: "20261222-100000-aaaaaa".into(),
+            workspace: std::path::PathBuf::from("/work"),
+            model: "qwen-new".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+            turn_count: 2,
+            title: "Current active session".into(),
+            interrupted: false,
+            active: true,
+        },
+        SessionSummary {
+            id: "20261222-090000-bbbbbb".into(),
+            workspace: std::path::PathBuf::from("/work"),
+            model: "qwen-old".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_050,
+            turn_count: 3,
+            title: "Other terminal session".into(),
+            interrupted: false,
+            active: true,
+        },
+        SessionSummary {
+            id: "20261222-080000-cccccc".into(),
+            workspace: std::path::PathBuf::from("/work"),
+            model: "qwen-old".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_010,
+            turn_count: 1,
+            title: "Interrupted refactor work".into(),
+            interrupted: true,
+            active: false,
+        },
+    ];
+    state.open_sessions_modal(items);
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Sessions (3)"));
+    assert!(screen.contains("(current)"));
+    assert!(screen.contains("(active)"));
+    assert!(screen.contains("(interrupted)"));
+    assert!(screen.contains("Interrupted refactor work"));
+
+    // Renders safely at minimum 40x10 terminal size too.
+    let mut tiny = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    tiny.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Move down to active-elsewhere session -> Enter refused, d refused.
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_some());
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('d'), KeyModifiers::NONE)),
+        AppAction::None
+    );
+
+    // Move down to idle interrupted session -> d opens confirmation, Esc cancels confirm only.
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('d'), KeyModifiers::NONE)),
+        AppAction::None
+    );
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let confirm_screen = buffer_text(&terminal);
+    assert!(confirm_screen.contains("Delete 20261222-080000-cccccc?"));
+
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(state.active_modal.is_some());
+
+    // Confirm delete with d -> y emits DeleteSession.
+    state.handle_key_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('y'), KeyModifiers::NONE)),
+        AppAction::DeleteSession("20261222-080000-cccccc".into())
+    );
+
+    // Pressing Enter on the idle session switches into it and closes the modal.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SwitchSession("20261222-080000-cccccc".into())
+    );
+    assert!(state.active_modal.is_none());
+
+    // Restore full-fidelity session and verify all block kinds + drift/interrupted notices render.
+    let loaded = LoadedSession {
+        id: "20261222-080000-cccccc".into(),
+        workspace: std::path::PathBuf::from("/work"),
+        saved_model: "qwen-old".into(),
+        created_at: 1_700_000_000,
+        messages: vec![],
+        last_prompt_tokens: 1200,
+        last_usage: Some(SavedTurnUsage {
+            prompt_tokens: 1200,
+            completion_tokens: 150,
+            elapsed_ms: 2100,
+            tokens_per_sec: Some(71.4),
+            model: "qwen-old".into(),
+        }),
+        transcript: vec![
+            TranscriptSnapshot::User {
+                text: "/debug fix auth".into(),
+            },
+            TranscriptSnapshot::SkillLoaded {
+                id: "debug".into(),
+                name: "Debug".into(),
+            },
+            TranscriptSnapshot::Reasoning {
+                text: "Checking auth.rs".into(),
+                elapsed_ms: 500,
+            },
+            TranscriptSnapshot::ToolActivity {
+                tool_name: "edit_file".into(),
+                summary: "edit src/auth.rs (+1 -1)".into(),
+                diff_preview: Some("@@ -1 +1 @@\n-old\n+new".into()),
+                is_error: false,
+            },
+            TranscriptSnapshot::ToolCall {
+                call_id: "c2".into(),
+                command: "cargo test".into(),
+                status: ToolRunStatus::Cancelled,
+                exit_code: None,
+                duration_ms: 0,
+                output: "Interrupted before completion.".into(),
+                truncated: false,
+            },
+            TranscriptSnapshot::Notice {
+                kind: SessionNoticeKind::Info,
+                text: "Prior notice".into(),
+            },
+        ],
+        interrupted: true,
+        can_continue: true,
+        repaired_tool_calls: 1,
+        stripped_images: 2,
+        warnings: vec!["Ignored an incomplete trailing record from an interrupted write.".into()],
+    };
+    state.restore_session(&loaded);
+    assert_eq!(
+        state.current_session_id.as_deref(),
+        Some("20261222-080000-cccccc")
+    );
+
+    let mut tall = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    tall.draw(|f| render::draw(f, &mut state)).unwrap();
+    let restored_screen = buffer_text(&tall);
+    let normalized = restored_screen
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(normalized.contains("skill debug"));
+    assert!(normalized.contains("src/auth.rs"));
+    assert!(normalized.contains("cargo test"));
+    assert!(normalized.contains("Model changed on resume: qwen-old -> qwen-new"));
+    assert!(normalized.contains("Omitted 2 persisted image(s)"));
+    assert!(
+        normalized.contains("/continue to resume")
+            && normalized.contains("repaired 1 incomplete tool call"),
+        "normalized screen: {normalized}"
+    );
+
+    // /continue dispatches AppAction::ContinueTurn.
+    state.handle_paste("/continue");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::ContinueTurn
+    );
 }

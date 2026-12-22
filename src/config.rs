@@ -9,6 +9,10 @@ use crate::images::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_INPUT_BYTES,
     DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageLimits, MIN_IMAGE_DIMENSION,
 };
+use crate::session::{
+    DEFAULT_MAX_SESSION_AGE_DAYS, DEFAULT_MAX_SESSIONS_PER_WORKSPACE, SessionConfig,
+    validate_session_id,
+};
 use crate::webfetch::{
     DEFAULT_WEBFETCH_MAX_BYTES, DEFAULT_WEBFETCH_TIMEOUT_SECS, WebFetchSettings,
 };
@@ -139,6 +143,26 @@ pub struct CliArgs {
     /// Start with reasoning blocks expanded
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub reasoning_expanded: Option<bool>,
+
+    /// Resume a saved session for this workspace (omit ID to resume the latest idle session)
+    #[arg(long, short = 'r', num_args = 0..=1, default_missing_value = "", value_name = "SESSION_ID")]
+    pub resume: Option<String>,
+
+    /// Disable automatic session persistence for this launch (ephemeral mode)
+    #[arg(long)]
+    pub no_save: bool,
+
+    /// Override root directory for persisted sessions (default: $XDG_STATE_HOME/agent/sessions)
+    #[arg(long = "sessions-dir")]
+    pub sessions_dir: Option<PathBuf>,
+
+    /// List saved sessions for the active workspace and exit
+    #[arg(long)]
+    pub list_sessions: bool,
+
+    /// Delete an idle saved session by ID for the active workspace and exit
+    #[arg(long, value_name = "SESSION_ID")]
+    pub delete_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -155,7 +179,18 @@ struct FileConfig {
     #[serde(default)]
     skills: FileSkillsConfig,
     #[serde(default)]
+    session: FileSessionConfig,
+    #[serde(default)]
     ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSessionConfig {
+    enabled: Option<bool>,
+    dir: Option<String>,
+    max_sessions_per_workspace: Option<usize>,
+    max_age_days: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -225,6 +260,12 @@ struct FileUiConfig {
     reasoning_expanded: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTarget {
+    Latest,
+    Id(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub llm: LlmConfig,
@@ -232,6 +273,8 @@ pub struct AppConfig {
     pub sandbox: SandboxSettings,
     pub webfetch: WebFetchSettings,
     pub skills: SkillsConfig,
+    pub session: SessionConfig,
+    pub resume: Option<ResumeTarget>,
     pub ui: UiConfig,
     pub workspace: PathBuf,
 }
@@ -619,6 +662,58 @@ impl AppConfig {
             skill_extra_dirs.push(expand_tilde(p, home));
         }
 
+        let env_session_save = parse_env_bool(env, "AGENT_SESSION_SAVE")?;
+        let resume = match &cli.resume {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => Some(ResumeTarget::Latest),
+            Some(raw) => {
+                let id = raw.trim();
+                validate_session_id(id)
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?;
+                Some(ResumeTarget::Id(id.to_string()))
+            }
+        };
+        if let Some(del_id) = &cli.delete_session {
+            validate_session_id(del_id.trim())
+                .map_err(|e| ConfigError::Validation(e.to_string()))?;
+        }
+        if cli.no_save && resume.is_some() {
+            return Err(ConfigError::Validation(
+                "--resume cannot be combined with --no-save".to_string(),
+            ));
+        }
+
+        let session_enabled = if cli.no_save {
+            false
+        } else if resume.is_some() {
+            true
+        } else {
+            env_session_save.or(file.session.enabled).unwrap_or(true)
+        };
+
+        let session_dir = cli
+            .sessions_dir
+            .as_ref()
+            .map(|p| expand_tilde(p, home))
+            .or_else(|| {
+                non_empty_env(env, "AGENT_SESSIONS_DIR")
+                    .map(|p| expand_tilde(Path::new(&p), home))
+            })
+            .or_else(|| {
+                non_empty_opt(&file.session.dir).map(|p| expand_tilde(Path::new(&p), home))
+            })
+            .unwrap_or_else(|| resolve_default_sessions_dir(env, home));
+
+        let max_sessions_per_workspace = file
+            .session
+            .max_sessions_per_workspace
+            .unwrap_or(DEFAULT_MAX_SESSIONS_PER_WORKSPACE);
+        let max_age_days = match file.session.max_age_days {
+            Some(0) => None,
+            Some(days) => Some(days),
+            None => Some(DEFAULT_MAX_SESSION_AGE_DAYS),
+        };
+
         Ok(Self {
             llm: LlmConfig {
                 base_url,
@@ -663,6 +758,13 @@ impl AppConfig {
                 user_dir: user_skills_dir,
                 extra_dirs: skill_extra_dirs,
             },
+            session: SessionConfig {
+                enabled: session_enabled,
+                dir: session_dir,
+                max_sessions_per_workspace,
+                max_age_days,
+            },
+            resume,
             ui: UiConfig { reasoning_expanded },
             workspace,
         })
@@ -705,6 +807,19 @@ where
         return Some(PathBuf::from(xdg).join("agent").join("skills"));
     }
     home.map(|h| h.join(".config").join("agent").join("skills"))
+}
+
+fn resolve_default_sessions_dir<F>(env: &F, home: Option<&Path>) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = non_empty_env(env, "XDG_STATE_HOME") {
+        return PathBuf::from(xdg).join("agent").join("sessions");
+    }
+    if let Some(h) = home {
+        return h.join(".local").join("state").join("agent").join("sessions");
+    }
+    std::env::temp_dir().join("agent-sessions")
 }
 
 fn resolve_config_path<F>(cli: &CliArgs, env: &F, home: Option<&Path>) -> Option<(PathBuf, bool)>
@@ -965,5 +1080,98 @@ max_images_in_context = 6
             ..Default::default()
         };
         assert!(AppConfig::load_with_env(&cli_bad_dim, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn session_config_precedence_defaults_and_validation() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[session]
+enabled = false
+dir = "~/custom-sessions"
+max_sessions_per_workspace = 25
+max_age_days = 0
+"#,
+        )
+        .unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("HOME", "/home/tester".to_string());
+        env_map.insert("XDG_STATE_HOME", "/var/state".to_string());
+
+        // Default (no file): enabled=true, XDG_STATE_HOME/agent/sessions, 50, Some(30)
+        let cli_default = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_def =
+            AppConfig::load_with_env(&cli_default, dir.path(), |k| env_map.get(k).cloned())
+                .unwrap();
+        assert!(cfg_def.session.enabled);
+        assert_eq!(cfg_def.session.dir, PathBuf::from("/var/state/agent/sessions"));
+        assert_eq!(cfg_def.session.max_sessions_per_workspace, 50);
+        assert_eq!(cfg_def.session.max_age_days, Some(30));
+        assert_eq!(cfg_def.resume, None);
+
+        // TOML overrides defaults; env overrides TOML
+        env_map.insert("AGENT_SESSION_SAVE", "true".to_string());
+        let cli_toml = CliArgs {
+            config: Some(cfg_file.clone()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_toml =
+            AppConfig::load_with_env(&cli_toml, dir.path(), |k| env_map.get(k).cloned()).unwrap();
+        assert!(cfg_toml.session.enabled);
+        assert_eq!(
+            cfg_toml.session.dir,
+            PathBuf::from("/home/tester/custom-sessions")
+        );
+        assert_eq!(cfg_toml.session.max_sessions_per_workspace, 25);
+        assert_eq!(cfg_toml.session.max_age_days, None);
+
+        // --no-save overrides env
+        let cli_nosave = CliArgs {
+            config: Some(cfg_file.clone()),
+            no_save: true,
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_nosave =
+            AppConfig::load_with_env(&cli_nosave, dir.path(), |k| env_map.get(k).cloned())
+                .unwrap();
+        assert!(!cfg_nosave.session.enabled);
+
+        // --resume with --no-save is rejected
+        let cli_conflict = CliArgs {
+            resume: Some(String::new()),
+            no_save: true,
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_conflict, dir.path(), |_| None).is_err());
+
+        // --resume with invalid session ID (path traversal) is rejected
+        let cli_traversal = CliArgs {
+            resume: Some("../escape".to_string()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_traversal, dir.path(), |_| None).is_err());
+
+        // --resume without value resolves to ResumeTarget::Latest
+        let cli_latest = CliArgs {
+            config: Some(cfg_file),
+            resume: Some(String::new()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_latest =
+            AppConfig::load_with_env(&cli_latest, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_latest.resume, Some(ResumeTarget::Latest));
+        assert!(cfg_latest.session.enabled);
     }
 }

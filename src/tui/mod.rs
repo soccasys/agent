@@ -3,6 +3,7 @@ pub mod layout;
 pub mod render;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,11 +25,14 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentEvent, AgentOptions, AgentToolbox, UiCommand};
+use crate::agent::{
+    Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand,
+};
 use crate::fs_tools::WorkspaceFsTools;
 use crate::llm::LlmClient;
 use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
+use crate::session::{LoadedSession, SessionStore, SessionWriter};
 use crate::skills::SkillRegistry;
 use crate::tui::app::{AppAction, AppState};
 use crate::webfetch::WebFetcher;
@@ -213,11 +217,20 @@ pub struct TuiLaunchConfig {
     pub skills: Arc<SkillRegistry>,
     pub agent_opts: AgentOptions,
     pub base_url: String,
+    pub workspace: PathBuf,
     pub workspace_display: String,
     pub reasoning_expanded: bool,
+    pub session_store: Arc<dyn SessionStore>,
+    pub resumed_session: Option<(LoadedSession, Box<dyn SessionWriter>)>,
 }
 
-pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
+#[derive(Debug, Clone, Default)]
+pub struct TuiExitSummary {
+    /// Non-`None` when the active session durably persisted at least one turn before exit.
+    pub saved_session_id: Option<String>,
+}
+
+pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> {
     install_panic_hook();
     let mut guard = TerminalGuard::enter()?;
 
@@ -231,6 +244,34 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
     );
     state.max_context_tokens = launch.agent_opts.max_context_tokens;
     state.vision_enabled = launch.agent_opts.vision_enabled;
+    state.session_persistence_enabled = launch.session_store.enabled();
+
+    let session_store_ui = Arc::clone(&launch.session_store);
+    let workspace_ui = launch.workspace.clone();
+
+    let mut resumed_for_agent: Option<(LoadedSession, Box<dyn SessionWriter>)> = None;
+    let mut fresh_writer_for_agent: Option<Box<dyn SessionWriter>> = None;
+
+    if let Some((loaded, writer)) = launch.resumed_session {
+        state.restore_session(&loaded);
+        resumed_for_agent = Some((loaded, writer));
+    } else {
+        match launch
+            .session_store
+            .create_session(&launch.workspace, &launch.agent_opts.model)
+        {
+            Ok(writer) => {
+                state.current_session_id = writer.session_id().map(String::from);
+                fresh_writer_for_agent = Some(writer);
+            }
+            Err(err) => {
+                state.push_notice(
+                    crate::tui::app::NoticeKind::Warning,
+                    format!("Session persistence unavailable (continuing in memory): {err}"),
+                );
+            }
+        }
+    }
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
@@ -240,6 +281,8 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
     // Shared active turn cancellation slot so Esc / Ctrl+C cancels immediately without queuing.
     let cancel_slot = Arc::new(std::sync::Mutex::new(Option::<CancellationToken>::None));
     let worker_cancel_slot = Arc::clone(&cancel_slot);
+    let session_store_agent = Arc::clone(&launch.session_store);
+    let workspace_agent = launch.workspace;
 
     let agent_handle = tokio::spawn(async move {
         let mut agent = Agent::with_toolbox(
@@ -254,12 +297,24 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
             },
             launch.agent_opts,
         );
+        if let Some((loaded, writer)) = resumed_for_agent {
+            agent.restore_session(&loaded, session_store_agent, workspace_agent, writer);
+        } else if let Some(writer) = fresh_writer_for_agent {
+            agent.attach_session(session_store_agent, workspace_agent, writer);
+        }
+
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                UiCommand::SubmitPrompt(prompt) => {
+                UiCommand::SubmitPrompt(submission) => {
                     let token = CancellationToken::new();
                     *worker_cancel_slot.lock().unwrap() = Some(token.clone());
-                    agent.run_turn(prompt, token, &ev_tx).await;
+                    agent.run_submission(submission, token, &ev_tx).await;
+                    *worker_cancel_slot.lock().unwrap() = None;
+                }
+                UiCommand::ContinueTurn => {
+                    let token = CancellationToken::new();
+                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                    agent.continue_turn(token, &ev_tx).await;
                     *worker_cancel_slot.lock().unwrap() = None;
                 }
                 UiCommand::Compact => {
@@ -270,10 +325,19 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
                 }
                 UiCommand::ClearHistory => {
                     agent.clear_history();
+                    let _ = ev_tx
+                        .send(AgentEvent::SessionChanged {
+                            session_id: agent.session_id().map(String::from),
+                        })
+                        .await;
+                }
+                UiCommand::SwitchSession(id) => {
+                    agent.switch_session(&id, &ev_tx).await;
                 }
                 UiCommand::Shutdown => break,
             }
         }
+        agent.persisted_session_id()
     });
 
     let mut pending_question_responder: Option<oneshot::Sender<QuestionResponse>> = None;
@@ -290,11 +354,27 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
     loop {
         tokio::select! {
             _ = async {
                 match &mut sigterm {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(resp_tx) = pending_question_responder.take() {
+                    let _ = resp_tx.send(QuestionResponse::Cancelled);
+                }
+                if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                    tok.cancel();
+                }
+                let _ = cmd_tx.send(UiCommand::Shutdown).await;
+                break;
+            }
+            _ = async {
+                match &mut sighup {
                     Some(s) => { s.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
@@ -334,7 +414,13 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
                         match state.handle_key_event(key) {
                             AppAction::None => {}
                             AppAction::SubmitPrompt(prompt) => {
-                                let _ = cmd_tx.send(UiCommand::SubmitPrompt(prompt)).await;
+                                let submission = state
+                                    .take_prompt_submission()
+                                    .unwrap_or_else(|| PromptSubmission::plain(prompt));
+                                let _ = cmd_tx.send(UiCommand::SubmitPrompt(submission)).await;
+                            }
+                            AppAction::ContinueTurn => {
+                                let _ = cmd_tx.send(UiCommand::ContinueTurn).await;
                             }
                             AppAction::SubmitQuestion(resp) => {
                                 if let Some(resp_tx) = pending_question_responder.take() {
@@ -354,6 +440,32 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
                             }
                             AppAction::ClearHistory => {
                                 let _ = cmd_tx.send(UiCommand::ClearHistory).await;
+                            }
+                            AppAction::OpenSessionsModal => {
+                                match session_store_ui.list_sessions(&workspace_ui) {
+                                    Ok(items) => state.open_sessions_modal(items),
+                                    Err(err) => {
+                                        state.set_toast(format!("Failed to list sessions: {err}"));
+                                    }
+                                }
+                            }
+                            AppAction::SwitchSession(id) => {
+                                let _ = cmd_tx.send(UiCommand::SwitchSession(id)).await;
+                            }
+                            AppAction::DeleteSession(id) => {
+                                match session_store_ui.delete_session(&workspace_ui, &id) {
+                                    Ok(()) => {
+                                        state.set_toast(format!("Deleted session {id}"));
+                                        if let Ok(items) =
+                                            session_store_ui.list_sessions(&workspace_ui)
+                                        {
+                                            state.refresh_sessions_modal(items);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        state.set_toast(format!("Delete failed: {err}"));
+                                    }
+                                }
                             }
                             AppAction::CopyClipboard(text) => {
                                 let _ = write_osc52_clipboard(&text);
@@ -409,8 +521,11 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<()> {
     }
 
     drop(guard);
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_handle).await;
-    Ok(())
+    let saved_session_id = match tokio::time::timeout(Duration::from_secs(2), agent_handle).await {
+        Ok(Ok(id)) => id,
+        _ => None,
+    };
+    Ok(TuiExitSummary { saved_session_id })
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,16 +31,43 @@ use crate::question::{
     question_tool_definition, validate_question_args,
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
+use crate::session::{
+    CANCELLED_TOOL_MESSAGE, LoadedSession, NoopSessionStore, SessionNoticeKind, SessionRecord,
+    SessionStore, SessionWriter, TurnOutcome, unix_now_secs,
+};
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
 use crate::webfetch::{
     WebFetchArgs, WebFetcher, sanitize_url_for_display, webfetch_tool_definition_with_vision,
 };
 
+/// Prompt submission carrying both the user-visible display text (e.g. `/debug fix bug`)
+/// and the expanded LLM prompt (e.g. `<skill_content>...`), so persisted transcripts restore
+/// with full TUI fidelity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSubmission {
+    pub display_text: String,
+    pub llm_prompt: String,
+    pub preloaded_skill: Option<(String, String)>,
+}
+
+impl PromptSubmission {
+    pub fn plain(text: impl Into<String>) -> Self {
+        let s = text.into();
+        Self {
+            display_text: s.clone(),
+            llm_prompt: s,
+            preloaded_skill: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UiCommand {
-    SubmitPrompt(String),
+    SubmitPrompt(PromptSubmission),
+    ContinueTurn,
     Compact,
     ClearHistory,
+    SwitchSession(String),
     Shutdown,
 }
 
@@ -114,6 +142,14 @@ pub enum AgentEvent {
     TurnCancelled,
     TurnError(String),
     TurnFinished,
+    /// Emitted after `/sessions` switches into a persisted session (replaces TUI transcript).
+    SessionRestored(Box<LoadedSession>),
+    /// Emitted after `/clear` starts a new lazy session ID.
+    SessionChanged {
+        session_id: Option<String>,
+    },
+    /// Non-fatal session persistence or switch error surfaced as a notice/toast.
+    SessionWarning(String),
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +212,10 @@ pub struct Agent {
     messages: Vec<ChatMessage>,
     last_prompt_tokens: u64,
     loop_detector: ToolLoopDetector,
+    session_store: Arc<dyn SessionStore>,
+    session_writer: Box<dyn SessionWriter>,
+    workspace: PathBuf,
+    session_write_warned: bool,
 }
 
 impl Agent {
@@ -283,6 +323,10 @@ impl Agent {
         }
 
         let messages = vec![ChatMessage::system(effective_system_prompt.clone())];
+        let noop_store: Arc<dyn SessionStore> = Arc::new(NoopSessionStore);
+        let session_writer = noop_store
+            .create_session(std::path::Path::new("."), &options.model)
+            .expect("NoopSessionStore::create_session cannot fail");
         Self {
             llm,
             toolbox,
@@ -292,11 +336,120 @@ impl Agent {
             messages,
             last_prompt_tokens: 0,
             loop_detector: ToolLoopDetector::new(3),
+            session_store: noop_store,
+            session_writer,
+            workspace: PathBuf::new(),
+            session_write_warned: false,
         }
     }
 
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
+    }
+
+    pub fn effective_system_prompt(&self) -> &str {
+        &self.effective_system_prompt
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_writer.session_id()
+    }
+
+    /// Returns the active session ID if and only if at least one user turn was durably persisted.
+    pub fn persisted_session_id(&self) -> Option<String> {
+        if self.session_writer.has_persisted_turns() {
+            self.session_writer.session_id().map(String::from)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `/continue` can resume the agentic loop directly from a pending `User` or `Tool` message.
+    pub fn can_continue(&self) -> bool {
+        self.messages.len() > 1
+            && matches!(
+                self.messages.last().map(|m| &m.role),
+                Some(Role::User | Role::Tool)
+            )
+    }
+
+    /// Attach a durable session store and fresh lazy writer for this agent.
+    pub fn attach_session(
+        &mut self,
+        store: Arc<dyn SessionStore>,
+        workspace: PathBuf,
+        writer: Box<dyn SessionWriter>,
+    ) {
+        self.session_store = store;
+        self.workspace = workspace;
+        self.session_writer = writer;
+        self.session_write_warned = false;
+    }
+
+    /// Restore conversation history and token tracking from a loaded persisted session.
+    pub fn restore_session(
+        &mut self,
+        loaded: &LoadedSession,
+        store: Arc<dyn SessionStore>,
+        workspace: PathBuf,
+        writer: Box<dyn SessionWriter>,
+    ) {
+        self.messages = loaded.messages.clone();
+        if self.messages.is_empty() {
+            self.messages
+                .push(ChatMessage::system(self.effective_system_prompt.clone()));
+        } else {
+            self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
+        }
+        self.last_prompt_tokens = loaded.last_prompt_tokens;
+        self.loop_detector.reset();
+        self.session_store = store;
+        self.workspace = workspace;
+        self.session_writer = writer;
+        self.session_write_warned = false;
+    }
+
+    /// Switch into another saved idle session for the active workspace (triggered by `/sessions`).
+    pub async fn switch_session(&mut self, session_id: &str, events: &mpsc::Sender<AgentEvent>) {
+        if !self.session_store.enabled() {
+            let _ = events
+                .send(AgentEvent::SessionWarning(
+                    "Session persistence is disabled (--no-save).".into(),
+                ))
+                .await;
+            return;
+        }
+        match self.session_store.open_session(
+            &self.workspace,
+            session_id,
+            &self.effective_system_prompt,
+            self.options.vision_enabled,
+        ) {
+            Ok((loaded, new_writer)) => {
+                self.messages = loaded.messages.clone();
+                if self.messages.is_empty() {
+                    self.messages
+                        .push(ChatMessage::system(self.effective_system_prompt.clone()));
+                } else {
+                    self.messages[0] = ChatMessage::system(self.effective_system_prompt.clone());
+                }
+                self.last_prompt_tokens = loaded.last_prompt_tokens;
+                self.loop_detector.reset();
+                // Replacing `session_writer` drops the old writer and releases its advisory lock.
+                self.session_writer = new_writer;
+                self.session_write_warned = false;
+                let _ = events
+                    .send(AgentEvent::SessionRestored(Box::new(loaded)))
+                    .await;
+            }
+            Err(err) => {
+                let _ = events
+                    .send(AgentEvent::SessionWarning(format!(
+                        "Failed to open session '{session_id}': {err}"
+                    )))
+                    .await;
+            }
+        }
     }
 
     pub fn clear_history(&mut self) {
@@ -305,6 +458,27 @@ impl Agent {
             .push(ChatMessage::system(self.effective_system_prompt.clone()));
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
+        // Start a fresh lazy session ID non-destructively, releasing the old session's lock.
+        if let Ok(new_writer) = self
+            .session_store
+            .create_session(&self.workspace, &self.options.model)
+        {
+            self.session_writer = new_writer;
+            self.session_write_warned = false;
+        }
+    }
+
+    fn persist_record(&mut self, record: &SessionRecord, events: Option<&mpsc::Sender<AgentEvent>>) {
+        if let Err(err) = self.session_writer.append(record)
+            && !self.session_write_warned
+        {
+            self.session_write_warned = true;
+            if let Some(tx) = events {
+                let _ = tx.try_send(AgentEvent::SessionWarning(format!(
+                    "Session persistence error (continuing in memory): {err}"
+                )));
+            }
+        }
     }
 
     /// Manually compact conversation history (invoked by `/compact` in the TUI).
@@ -386,6 +560,17 @@ impl Agent {
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
 
+        self.persist_record(
+            &SessionRecord::Compacted {
+                compacted_messages: self.messages.clone(),
+                before_messages: before,
+                summary_chars,
+                automatic,
+                timestamp: unix_now_secs(),
+            },
+            Some(events),
+        );
+
         let _ = events
             .send(AgentEvent::ContextCompacted {
                 before_messages: before,
@@ -396,15 +581,75 @@ impl Agent {
         Ok(())
     }
 
-    /// Execute one full user prompt (potentially spanning multiple autonomous tool calls).
+    /// Execute one full plain-text user prompt (potentially spanning multiple autonomous tool calls).
     pub async fn run_turn(
         &mut self,
         user_prompt: String,
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) {
+        self.run_submission(PromptSubmission::plain(user_prompt), cancel, events)
+            .await;
+    }
+
+    /// Execute a structured prompt submission (supporting display text vs. expanded skill payload).
+    pub async fn run_submission(
+        &mut self,
+        submission: PromptSubmission,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        self.run_turn_inner(Some(submission), cancel, events).await;
+    }
+
+    /// Resume an interrupted turn directly from the pending `User` or `Tool` message in history
+    /// without injecting a redundant user message (invoked by `/continue`).
+    pub async fn continue_turn(
+        &mut self,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if !self.can_continue() {
+            let _ = events
+                .send(AgentEvent::LoopGuardWarning(
+                    "Nothing interrupted to continue (send a new prompt instead).".into(),
+                ))
+                .await;
+            let _ = events.send(AgentEvent::TurnFinished).await;
+            return;
+        }
+        self.run_turn_inner(None, cancel, events).await;
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        submission: Option<PromptSubmission>,
+        cancel: CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
         let _ = events.send(AgentEvent::TurnStarted).await;
-        self.messages.push(ChatMessage::user(user_prompt.clone()));
+        let active_goal = match submission {
+            Some(sub) => {
+                let goal = sub.display_text.clone();
+                self.persist_record(
+                    &SessionRecord::UserPrompt {
+                        display_text: sub.display_text,
+                        llm_prompt: sub.llm_prompt.clone(),
+                        preloaded_skill: sub.preloaded_skill,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
+                self.messages.push(ChatMessage::user(sub.llm_prompt));
+                Some(goal)
+            }
+            None => self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .and_then(|m| m.content_text().map(String::from)),
+        };
         self.loop_detector.reset();
 
         let turn_started = Instant::now();
@@ -414,6 +659,20 @@ impl Agent {
 
         for iteration in 0..self.options.max_turns {
             if cancel.is_cancelled() {
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: "Turn cancelled by user.".into(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::Cancelled,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
                 let _ = events.send(AgentEvent::TurnCancelled).await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
@@ -426,19 +685,39 @@ impl Agent {
             // 2. Auto-compact context if usage crossed configured threshold.
             if self.should_auto_compact()
                 && let Err(err) = self
-                    .compact_history(cancel.clone(), events, true, Some(&user_prompt))
+                    .compact_history(cancel.clone(), events, true, active_goal.as_deref())
                     .await
             {
                 if matches!(err, LlmError::Cancelled) {
+                    self.persist_record(
+                        &SessionRecord::Notice {
+                            kind: SessionNoticeKind::Warning,
+                            text: "Turn cancelled by user.".into(),
+                        },
+                        Some(events),
+                    );
+                    self.persist_record(
+                        &SessionRecord::TurnEnded {
+                            outcome: TurnOutcome::Cancelled,
+                            timestamp: unix_now_secs(),
+                        },
+                        Some(events),
+                    );
                     let _ = events.send(AgentEvent::TurnCancelled).await;
                     let _ = events.send(AgentEvent::TurnFinished).await;
                     return;
                 }
-                let _ = events
-                    .send(AgentEvent::LoopGuardWarning(format!(
-                        "Auto-compaction failed ({err}); continuing with existing context."
-                    )))
-                    .await;
+                let warn = format!(
+                    "Auto-compaction failed ({err}); continuing with existing context."
+                );
+                self.persist_record(
+                    &SessionRecord::LoopGuardWarning {
+                        message: warn.clone(),
+                        injected_user_message: None,
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::LoopGuardWarning(warn)).await;
             }
 
             let _ = events.send(AgentEvent::AssistantStepStarted).await;
@@ -456,18 +735,49 @@ impl Agent {
             let mut stream = match self.llm.chat_stream(req, cancel.clone()).await {
                 Ok(s) => s,
                 Err(LlmError::Cancelled) => {
+                    self.persist_record(
+                        &SessionRecord::Notice {
+                            kind: SessionNoticeKind::Warning,
+                            text: "Turn cancelled by user.".into(),
+                        },
+                        Some(events),
+                    );
+                    self.persist_record(
+                        &SessionRecord::TurnEnded {
+                            outcome: TurnOutcome::Cancelled,
+                            timestamp: unix_now_secs(),
+                        },
+                        Some(events),
+                    );
                     let _ = events.send(AgentEvent::TurnCancelled).await;
                     let _ = events.send(AgentEvent::TurnFinished).await;
                     return;
                 }
                 Err(err) => {
-                    let _ = events.send(AgentEvent::TurnError(err.to_string())).await;
+                    let msg = err.to_string();
+                    self.persist_record(
+                        &SessionRecord::Notice {
+                            kind: SessionNoticeKind::Error,
+                            text: msg.clone(),
+                        },
+                        Some(events),
+                    );
+                    self.persist_record(
+                        &SessionRecord::TurnEnded {
+                            outcome: TurnOutcome::Error,
+                            timestamp: unix_now_secs(),
+                        },
+                        Some(events),
+                    );
+                    let _ = events.send(AgentEvent::TurnError(msg)).await;
                     let _ = events.send(AgentEvent::TurnFinished).await;
                     return;
                 }
             };
 
             let mut reasoning = String::new();
+            let mut reasoning_started: Option<Instant> = None;
+            let mut reasoning_elapsed: Option<Duration> = None;
             let mut content = String::new();
             let mut tool_asm = ToolCallAssembler::default();
             let mut step_usage: Option<Usage> = None;
@@ -478,6 +788,7 @@ impl Agent {
                 match item {
                     Ok(StreamDelta::Reasoning(chunk)) => {
                         first_token_at.get_or_insert_with(Instant::now);
+                        reasoning_started.get_or_insert_with(Instant::now);
                         reasoning.push_str(&chunk);
                         let _ = events.send(AgentEvent::ReasoningDelta(chunk)).await;
                         if detect_streaming_repetition(&reasoning) {
@@ -487,6 +798,9 @@ impl Agent {
                     }
                     Ok(StreamDelta::Content(chunk)) => {
                         first_token_at.get_or_insert_with(Instant::now);
+                        if let Some(started) = reasoning_started {
+                            reasoning_elapsed.get_or_insert_with(|| started.elapsed());
+                        }
                         content.push_str(&chunk);
                         let _ = events.send(AgentEvent::ContentDelta(chunk)).await;
                         if detect_streaming_repetition(&content) {
@@ -501,6 +815,9 @@ impl Agent {
                         arguments,
                     }) => {
                         first_token_at.get_or_insert_with(Instant::now);
+                        if let Some(started) = reasoning_started {
+                            reasoning_elapsed.get_or_insert_with(|| started.elapsed());
+                        }
                         tool_asm.push(index, id, name, arguments);
                     }
                     Ok(StreamDelta::Usage(u)) => {
@@ -526,27 +843,79 @@ impl Agent {
                 total_completion_tokens += u.completion_tokens;
             }
 
+            if !reasoning.is_empty() {
+                let elapsed_ms = reasoning_elapsed
+                    .unwrap_or_else(|| {
+                        reasoning_started
+                            .map(|s| s.elapsed())
+                            .unwrap_or(Duration::ZERO)
+                    })
+                    .as_millis() as u64;
+                self.persist_record(
+                    &SessionRecord::AssistantReasoning {
+                        text: reasoning,
+                        elapsed_ms,
+                    },
+                    Some(events),
+                );
+            }
+
             if repetition_detected {
-                let _ = events
-                    .send(AgentEvent::LoopGuardWarning(
-                        "Streaming repetition detected; interrupting and prompting model to recover."
-                            .into(),
-                    ))
-                    .await;
-                self.messages.push(ChatMessage::user(
+                let ui_warn =
+                    "Streaming repetition detected; interrupting and prompting model to recover."
+                        .to_string();
+                let llm_warn = ChatMessage::user(
                     "SYSTEM WARNING: Your previous stream entered a repetition loop and was aborted. \
                      Step back, avoid repeating yourself, and try a concise, different approach.",
-                ));
+                );
+                self.persist_record(
+                    &SessionRecord::LoopGuardWarning {
+                        message: ui_warn.clone(),
+                        injected_user_message: Some(llm_warn.clone()),
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::LoopGuardWarning(ui_warn)).await;
+                self.messages.push(llm_warn);
                 continue;
             }
 
             if let Some(err) = stream_err {
                 match err {
                     LlmError::Cancelled => {
+                        self.persist_record(
+                            &SessionRecord::Notice {
+                                kind: SessionNoticeKind::Warning,
+                                text: "Turn cancelled by user.".into(),
+                            },
+                            Some(events),
+                        );
+                        self.persist_record(
+                            &SessionRecord::TurnEnded {
+                                outcome: TurnOutcome::Cancelled,
+                                timestamp: unix_now_secs(),
+                            },
+                            Some(events),
+                        );
                         let _ = events.send(AgentEvent::TurnCancelled).await;
                     }
                     other => {
-                        let _ = events.send(AgentEvent::TurnError(other.to_string())).await;
+                        let msg = other.to_string();
+                        self.persist_record(
+                            &SessionRecord::Notice {
+                                kind: SessionNoticeKind::Error,
+                                text: msg.clone(),
+                            },
+                            Some(events),
+                        );
+                        self.persist_record(
+                            &SessionRecord::TurnEnded {
+                                outcome: TurnOutcome::Error,
+                                timestamp: unix_now_secs(),
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::TurnError(msg)).await;
                     }
                 }
                 let _ = events.send(AgentEvent::TurnFinished).await;
@@ -554,6 +923,20 @@ impl Agent {
             }
 
             if cancel.is_cancelled() {
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: "Turn cancelled by user.".into(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::Cancelled,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
                 let _ = events.send(AgentEvent::TurnCancelled).await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
@@ -562,12 +945,32 @@ impl Agent {
             let tool_calls = tool_asm.finish();
             if tool_calls.is_empty() {
                 self.messages
-                    .push(ChatMessage::assistant(Some(content), None));
+                    .push(ChatMessage::assistant(Some(content.clone()), None));
+                self.persist_record(&SessionRecord::AssistantFinal { content }, Some(events));
+                let elapsed = turn_started.elapsed();
+                let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
+                self.persist_record(
+                    &SessionRecord::TurnUsage {
+                        prompt_tokens: total_prompt_tokens,
+                        completion_tokens: total_completion_tokens,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        tokens_per_sec: tps,
+                        model: self.options.model.clone(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::Completed,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
                 emit_usage(
                     events,
                     total_prompt_tokens,
                     total_completion_tokens,
-                    turn_started.elapsed(),
+                    elapsed,
                     total_stream_time,
                 )
                 .await;
@@ -577,61 +980,162 @@ impl Agent {
 
             // Detect 3 consecutive identical tool-call batches and break the loop cleanly.
             if self.loop_detector.observe(&tool_calls) {
-                let _ = events
-                    .send(AgentEvent::LoopGuardWarning(
-                        "Repeated identical tool call detected (3x); nudging model to change approach."
-                            .into(),
-                    ))
-                    .await;
-                self.messages.push(ChatMessage::user(
+                let ui_warn =
+                    "Repeated identical tool call detected (3x); nudging model to change approach."
+                        .to_string();
+                let llm_warn = ChatMessage::user(
                     "SYSTEM WARNING: You requested the exact same tool call(s) 3 times in a row. \
                      This is a loop. Analyze the previous output and try a different approach or summarize what is blocking you.",
-                ));
+                );
+                self.persist_record(
+                    &SessionRecord::LoopGuardWarning {
+                        message: ui_warn.clone(),
+                        injected_user_message: Some(llm_warn.clone()),
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::LoopGuardWarning(ui_warn)).await;
+                self.messages.push(llm_warn);
                 continue;
             }
 
-            let assistant_msg = ChatMessage::assistant(
-                if content.is_empty() {
-                    None
-                } else {
-                    Some(content)
+            let opt_content = if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            };
+            let assistant_msg =
+                ChatMessage::assistant(opt_content.clone(), Some(tool_calls.clone()));
+
+            // Per-tool checkpointing: persist the assistant tool-call intent before executing tools
+            // so a crash mid-batch repairs cleanly without losing completed earlier tool effects.
+            self.persist_record(
+                &SessionRecord::AssistantToolBatch {
+                    content: opt_content,
+                    tool_calls: tool_calls.clone(),
                 },
-                Some(tool_calls.clone()),
+                Some(events),
             );
 
             let mut staged_results = Vec::with_capacity(tool_calls.len());
             let mut staged_images: Vec<ImageAttachment> = Vec::new();
-            for tc in tool_calls {
-                if cancel.is_cancelled() {
-                    let _ = events.send(AgentEvent::TurnCancelled).await;
-                    let _ = events.send(AgentEvent::TurnFinished).await;
-                    return;
+            let mut batch_cancelled = false;
+
+            for tc in &tool_calls {
+                if batch_cancelled || cancel.is_cancelled() {
+                    batch_cancelled = true;
+                    let msg = ChatMessage::tool_result(tc.id.clone(), CANCELLED_TOOL_MESSAGE);
+                    self.persist_record(
+                        &SessionRecord::ToolResultSynthetic {
+                            call_id: tc.id.clone(),
+                            tool_name: tc.function.name.clone(),
+                            reason: "cancelled by user".into(),
+                            llm_message: msg.clone(),
+                        },
+                        Some(events),
+                    );
+                    staged_results.push(msg);
+                    continue;
                 }
 
-                match self.execute_single_tool(&tc, cancel.clone(), events).await {
-                    ToolStepOutcome::Completed { message, image } => {
+                match self.execute_single_tool(tc, cancel.clone(), events).await {
+                    ToolStepOutcome::Completed {
+                        message,
+                        image,
+                        record,
+                    } => {
+                        self.persist_record(&record, Some(events));
                         staged_results.push(message);
                         if let Some(att) = image {
                             staged_images.push(*att);
                         }
                     }
-                    ToolStepOutcome::Cancelled => {
-                        let _ = events.send(AgentEvent::TurnCancelled).await;
-                        let _ = events.send(AgentEvent::TurnFinished).await;
-                        return;
+                    ToolStepOutcome::Cancelled { partial_record } => {
+                        batch_cancelled = true;
+                        let msg = ChatMessage::tool_result(tc.id.clone(), CANCELLED_TOOL_MESSAGE);
+                        if let Some(rec) = partial_record {
+                            self.persist_record(&rec, Some(events));
+                        } else {
+                            self.persist_record(
+                                &SessionRecord::ToolResultSynthetic {
+                                    call_id: tc.id.clone(),
+                                    tool_name: tc.function.name.clone(),
+                                    reason: "cancelled by user".into(),
+                                    llm_message: msg.clone(),
+                                },
+                                Some(events),
+                            );
+                        }
+                        staged_results.push(msg);
                     }
                 }
             }
 
-            // Atomic commit preserves Core Invariant #6 under cancellation.
+            // Commit the complete batch (preserving Core Invariant #6 under both normal completion
+            // and mid-batch Esc/Ctrl+C cancellation so memory, disk, and TUI stay 100% in sync).
             self.messages.push(assistant_msg);
             self.messages.extend(staged_results);
             if !staged_images.is_empty() {
-                self.messages
-                    .push(ChatMessage::user_with_images(&staged_images));
+                let img_msg = ChatMessage::user_with_images(&staged_images);
+                self.persist_record(
+                    &SessionRecord::ToolBatchImages {
+                        message: img_msg.clone(),
+                    },
+                    Some(events),
+                );
+                self.messages.push(img_msg);
+            }
+
+            if batch_cancelled {
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: "Turn cancelled by user.".into(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::Cancelled,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::TurnCancelled).await;
+                let _ = events.send(AgentEvent::TurnFinished).await;
+                return;
             }
 
             if iteration + 1 >= self.options.max_turns {
+                let elapsed = turn_started.elapsed();
+                let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: format!(
+                            "Reached max agentic tool turns ({}). Inspect progress or send a follow-up prompt.",
+                            self.options.max_turns
+                        ),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnUsage {
+                        prompt_tokens: total_prompt_tokens,
+                        completion_tokens: total_completion_tokens,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        tokens_per_sec: tps,
+                        model: self.options.model.clone(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::MaxTurns,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
                 let _ = events
                     .send(AgentEvent::MaxTurnsReached(self.options.max_turns))
                     .await;
@@ -639,7 +1143,7 @@ impl Agent {
                     events,
                     total_prompt_tokens,
                     total_completion_tokens,
-                    turn_started.elapsed(),
+                    elapsed,
                     total_stream_time,
                 )
                 .await;
@@ -679,16 +1183,25 @@ impl Agent {
                     "Error: unknown tool '{other}'. Available tools: {}.",
                     names.join(", ")
                 );
+                let summary = format!("unknown tool '{other}'");
                 let _ = events
                     .send(AgentEvent::ToolActivity {
                         call_id: tc.id.clone(),
                         tool_name: other.to_string(),
-                        summary: format!("unknown tool '{other}'"),
+                        summary: summary.clone(),
                         diff_preview: None,
                         is_error: true,
                     })
                     .await;
-                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg))
+                ToolStepOutcome::activity(
+                    tc.id.clone(),
+                    other.to_string(),
+                    summary,
+                    None,
+                    true,
+                    ChatMessage::tool_result(tc.id.clone(), msg),
+                    None,
+                )
             }
         }
     }
@@ -699,18 +1212,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: read_file is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: read_file is disabled.".into(),
+            );
         };
         let args: ReadFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for read_file: {e}"),
-                ));
+                );
             }
         };
         let out = fs_tools.read_file(args);
@@ -718,12 +1233,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "read_file".into(),
-                summary: out.summary,
+                summary: out.summary.clone(),
                 diff_preview: None,
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "read_file".into(),
+            out.summary,
+            None,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
     }
 
     async fn execute_fs_read_image(
@@ -733,30 +1256,41 @@ impl Agent {
     ) -> ToolStepOutcome {
         if !self.options.vision_enabled {
             let msg = "Error: read_image is unavailable because vision is disabled for this model (launch with --vision if your model supports image inputs).".to_string();
+            let summary = "read_image (vision disabled)".to_string();
             let _ = events
                 .send(AgentEvent::ToolActivity {
                     call_id: tc.id.clone(),
                     tool_name: "read_image".into(),
-                    summary: "read_image (vision disabled)".into(),
+                    summary: summary.clone(),
                     diff_preview: None,
                     is_error: true,
                 })
                 .await;
-            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::activity(
+                tc.id.clone(),
+                "read_image".into(),
+                summary,
+                None,
+                true,
+                ChatMessage::tool_result(tc.id.clone(), msg),
+                None,
+            );
         }
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: read_image is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: read_image is disabled.".into(),
+            );
         };
         let args: ReadImageArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for read_image: {e}"),
-                ));
+                );
             }
         };
         let fs_tools = Arc::clone(fs_tools);
@@ -775,15 +1309,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "read_image".into(),
-                summary: out.summary,
+                summary: out.summary.clone(),
                 diff_preview: None,
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed {
-            message: ChatMessage::tool_result(tc.id.clone(), out.llm_output),
-            image: out.attachment.map(Box::new),
-        }
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "read_image".into(),
+            out.summary,
+            None,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            out.attachment.map(Box::new),
+        )
     }
 
     async fn execute_fs_edit(
@@ -792,18 +1331,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: edit_file is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: edit_file is disabled.".into(),
+            );
         };
         let args: EditFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for edit_file: {e}"),
-                ));
+                );
             }
         };
         let out = fs_tools.edit_file(args);
@@ -811,12 +1352,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "edit_file".into(),
-                summary: out.summary,
-                diff_preview: out.diff_preview,
+                summary: out.summary.clone(),
+                diff_preview: out.diff_preview.clone(),
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "edit_file".into(),
+            out.summary,
+            out.diff_preview,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
     }
 
     async fn execute_fs_write(
@@ -825,18 +1374,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: write_file is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: write_file is disabled.".into(),
+            );
         };
         let args: WriteFileArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for write_file: {e}"),
-                ));
+                );
             }
         };
         let out = fs_tools.write_file(args);
@@ -844,12 +1395,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "write_file".into(),
-                summary: out.summary,
-                diff_preview: out.diff_preview,
+                summary: out.summary.clone(),
+                diff_preview: out.diff_preview.clone(),
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "write_file".into(),
+            out.summary,
+            out.diff_preview,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
     }
 
     async fn execute_fs_glob(
@@ -858,18 +1417,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: glob is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: glob is disabled.".into(),
+            );
         };
         let args: GlobArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for glob: {e}"),
-                ));
+                );
             }
         };
         let out = fs_tools.glob(args);
@@ -877,12 +1438,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "glob".into(),
-                summary: out.summary,
+                summary: out.summary.clone(),
                 diff_preview: None,
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "glob".into(),
+            out.summary,
+            None,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
     }
 
     async fn execute_fs_grep(
@@ -891,18 +1460,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fs_tools) = &self.toolbox.fs_tools else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: grep is disabled.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: grep is disabled.".into(),
+            );
         };
         let args: GrepArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for grep: {e}"),
-                ));
+                );
             }
         };
         let out = fs_tools.grep(args);
@@ -910,12 +1481,20 @@ impl Agent {
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "grep".into(),
-                summary: out.summary,
+                summary: out.summary.clone(),
                 diff_preview: None,
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), out.llm_output))
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "grep".into(),
+            out.summary,
+            None,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
     }
 
     async fn execute_webfetch(
@@ -925,18 +1504,20 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(fetcher) = &self.toolbox.webfetch else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: webfetch is disabled in configuration.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: webfetch is disabled in configuration.".into(),
+            );
         };
         let args: WebFetchArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for webfetch: {e}"),
-                ));
+                );
             }
         };
         let display_url = sanitize_url_for_display(&args.url);
@@ -948,25 +1529,32 @@ impl Agent {
             .await;
         let out = fetcher.fetch(args, cancel.clone()).await;
         if cancel.is_cancelled() {
-            return ToolStepOutcome::Cancelled;
+            return ToolStepOutcome::Cancelled {
+                partial_record: None,
+            };
         }
         let _ = events
             .send(AgentEvent::ToolActivity {
                 call_id: tc.id.clone(),
                 tool_name: "webfetch".into(),
-                summary: out.summary,
+                summary: out.summary.clone(),
                 diff_preview: None,
                 is_error: out.is_error,
             })
             .await;
-        ToolStepOutcome::Completed {
-            message: ChatMessage::tool_result(tc.id.clone(), out.llm_output),
-            image: if self.options.vision_enabled {
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "webfetch".into(),
+            out.summary,
+            None,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            if self.options.vision_enabled {
                 out.attachment.map(Box::new)
             } else {
                 None
             },
-        }
+        )
     }
 
     async fn execute_explore(
@@ -977,25 +1565,28 @@ impl Agent {
     ) -> ToolStepOutcome {
         let (Some(fs_tools), Some(ro_bash)) = (&self.toolbox.fs_tools, &self.toolbox.ro_bash)
         else {
-            return ToolStepOutcome::text(ChatMessage::tool_result(
-                tc.id.clone(),
-                "Error: explore subagent is not configured.",
-            ));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "disabled",
+                "Error: explore subagent is not configured.".into(),
+            );
         };
         let args: ExploreArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(a) => a,
             Err(e) => {
-                return ToolStepOutcome::text(ChatMessage::tool_result(
-                    tc.id.clone(),
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
                     format!("Error: invalid JSON for explore: {e}"),
-                ));
+                );
             }
         };
 
+        let mission = args.mission.clone();
         let _ = events
             .send(AgentEvent::ExploreStarted {
                 call_id: tc.id.clone(),
-                mission: args.mission.clone(),
+                mission: mission.clone(),
             })
             .await;
 
@@ -1029,7 +1620,18 @@ impl Agent {
             .await;
 
         if outcome.cancelled {
-            return ToolStepOutcome::Cancelled;
+            let llm_message = ChatMessage::tool_result(tc.id.clone(), CANCELLED_TOOL_MESSAGE);
+            return ToolStepOutcome::Cancelled {
+                partial_record: Some(SessionRecord::ToolExploreFinished {
+                    call_id: tc.id.clone(),
+                    mission,
+                    steps: outcome.steps_taken,
+                    duration_ms: outcome.duration.as_millis() as u64,
+                    is_error: true,
+                    preview: "Cancelled by user.".to_string(),
+                    llm_message,
+                }),
+            };
         }
 
         let preview: String = outcome.findings.lines().take(6).collect::<Vec<_>>().join("\n");
@@ -1039,11 +1641,24 @@ impl Agent {
                 steps: outcome.steps_taken,
                 duration: outcome.duration,
                 is_error: outcome.is_error,
-                preview,
+                preview: preview.clone(),
             })
             .await;
 
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), outcome.findings))
+        let llm_message = ChatMessage::tool_result(tc.id.clone(), outcome.findings);
+        ToolStepOutcome::Completed {
+            record: SessionRecord::ToolExploreFinished {
+                call_id: tc.id.clone(),
+                mission,
+                steps: outcome.steps_taken,
+                duration_ms: outcome.duration.as_millis() as u64,
+                is_error: outcome.is_error,
+                preview,
+                llm_message: llm_message.clone(),
+            },
+            message: llm_message,
+            image: None,
+        }
     }
 
     async fn execute_question_tool(
@@ -1053,24 +1668,33 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
         let Some(prompter) = &self.toolbox.prompter else {
-            let msg = "Error: 'question' tool is not available in non-interactive mode.".to_string();
-            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "unavailable",
+                "Error: 'question' tool is not available in non-interactive mode.".into(),
+            );
         };
 
         let parsed: QuestionArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(args) => args,
             Err(err) => {
-                let msg = format!(
-                    "Error: invalid JSON arguments for 'question' tool: {err}. Raw arguments: {}",
-                    tc.function.arguments
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
+                    format!(
+                        "Error: invalid JSON arguments for 'question' tool: {err}. Raw arguments: {}",
+                        tc.function.arguments
+                    ),
                 );
-                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
             }
         };
 
         if let Err(err) = validate_question_args(&parsed) {
-            let msg = format!("Error: invalid 'question' tool parameters: {err}");
-            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "invalid parameters",
+                format!("Error: invalid 'question' tool parameters: {err}"),
+            );
         }
 
         let response = prompter
@@ -1086,7 +1710,17 @@ impl Agent {
                     })
                     .await;
                 let formatted = format_answers_for_llm(&response);
-                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), formatted))
+                let llm_message = ChatMessage::tool_result(tc.id.clone(), formatted);
+                ToolStepOutcome::Completed {
+                    record: SessionRecord::ToolQuestionFinished {
+                        call_id: tc.id.clone(),
+                        answers: answers.clone(),
+                        dismissed: false,
+                        llm_message: llm_message.clone(),
+                    },
+                    message: llm_message,
+                    image: None,
+                }
             }
             QuestionResponse::Dismissed => {
                 let _ = events
@@ -1096,9 +1730,21 @@ impl Agent {
                     })
                     .await;
                 let formatted = format_answers_for_llm(&response);
-                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), formatted))
+                let llm_message = ChatMessage::tool_result(tc.id.clone(), formatted);
+                ToolStepOutcome::Completed {
+                    record: SessionRecord::ToolQuestionFinished {
+                        call_id: tc.id.clone(),
+                        answers: Vec::new(),
+                        dismissed: true,
+                        llm_message: llm_message.clone(),
+                    },
+                    message: llm_message,
+                    image: None,
+                }
             }
-            QuestionResponse::Cancelled => ToolStepOutcome::Cancelled,
+            QuestionResponse::Cancelled => ToolStepOutcome::Cancelled {
+                partial_record: None,
+            },
         }
     }
 
@@ -1110,25 +1756,31 @@ impl Agent {
         let parsed: SkillToolArgs = match serde_json::from_str(&tc.function.arguments) {
             Ok(args) => args,
             Err(err) => {
-                let msg = format!(
-                    "Error: invalid JSON arguments for 'skill' tool: {err}. Expected {{\"id\": \"<skill-id>\"}}."
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
+                    format!(
+                        "Error: invalid JSON arguments for 'skill' tool: {err}. Expected {{\"id\": \"<skill-id>\"}}."
+                    ),
                 );
-                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
             }
         };
 
         let Some(skill) = self.toolbox.skills.get(&parsed.id) else {
             let valid: Vec<&str> = self.toolbox.skills.iter().map(|s| s.id.as_str()).collect();
-            let msg = format!(
-                "Error: unknown skill '{}'. Available skills: {}",
-                parsed.id,
-                if valid.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    valid.join(", ")
-                }
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "unknown skill",
+                format!(
+                    "Error: unknown skill '{}'. Available skills: {}",
+                    parsed.id,
+                    if valid.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        valid.join(", ")
+                    }
+                ),
             );
-            return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
         };
 
         let _ = events
@@ -1139,7 +1791,17 @@ impl Agent {
             .await;
 
         let payload = format_skill_content(skill);
-        ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), payload))
+        let llm_message = ChatMessage::tool_result(tc.id.clone(), payload);
+        ToolStepOutcome::Completed {
+            record: SessionRecord::ToolSkillFinished {
+                call_id: tc.id.clone(),
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                llm_message: llm_message.clone(),
+            },
+            message: llm_message,
+            image: None,
+        }
     }
 
     async fn execute_bash_tool(
@@ -1172,7 +1834,21 @@ impl Agent {
                         truncated: false,
                     })
                     .await;
-                return ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg));
+                let llm_message = ChatMessage::tool_result(tc.id.clone(), msg.clone());
+                return ToolStepOutcome::Completed {
+                    record: SessionRecord::ToolBashFinished {
+                        call_id: tc.id.clone(),
+                        command: "<invalid arguments>".to_string(),
+                        status: ToolRunStatus::ExitCode(1),
+                        exit_code: Some(1),
+                        duration_ms: 0,
+                        output_preview: msg,
+                        truncated: false,
+                        llm_message: llm_message.clone(),
+                    },
+                    message: llm_message,
+                    image: None,
+                };
             }
         };
 
@@ -1189,21 +1865,45 @@ impl Agent {
                 let _ = events
                     .send(AgentEvent::ToolFinished {
                         call_id: tc.id.clone(),
-                        command: out.command,
-                        status: out.status,
+                        command: out.command.clone(),
+                        status: out.status.clone(),
                         exit_code: out.exit_code,
                         duration: out.duration,
-                        output_preview: out.display_output,
+                        output_preview: out.display_output.clone(),
                         truncated: out.truncated,
                     })
                     .await;
                 if was_cancelled {
-                    ToolStepOutcome::Cancelled
+                    let llm_message =
+                        ChatMessage::tool_result(tc.id.clone(), CANCELLED_TOOL_MESSAGE);
+                    ToolStepOutcome::Cancelled {
+                        partial_record: Some(SessionRecord::ToolBashFinished {
+                            call_id: tc.id.clone(),
+                            command: out.command,
+                            status: out.status,
+                            exit_code: out.exit_code,
+                            duration_ms: out.duration.as_millis() as u64,
+                            output_preview: out.display_output,
+                            truncated: out.truncated,
+                            llm_message,
+                        }),
+                    }
                 } else {
-                    ToolStepOutcome::text(ChatMessage::tool_result(
-                        tc.id.clone(),
-                        out.llm_output,
-                    ))
+                    let llm_message = ChatMessage::tool_result(tc.id.clone(), out.llm_output);
+                    ToolStepOutcome::Completed {
+                        record: SessionRecord::ToolBashFinished {
+                            call_id: tc.id.clone(),
+                            command: out.command,
+                            status: out.status,
+                            exit_code: out.exit_code,
+                            duration_ms: out.duration.as_millis() as u64,
+                            output_preview: out.display_output,
+                            truncated: out.truncated,
+                            llm_message: llm_message.clone(),
+                        },
+                        message: llm_message,
+                        image: None,
+                    }
                 }
             }
             Err(err) => {
@@ -1211,7 +1911,7 @@ impl Agent {
                 let _ = events
                     .send(AgentEvent::ToolFinished {
                         call_id: tc.id.clone(),
-                        command: parsed.command,
+                        command: parsed.command.clone(),
                         status: ToolRunStatus::ExitCode(126),
                         exit_code: Some(126),
                         duration: Duration::ZERO,
@@ -1219,7 +1919,21 @@ impl Agent {
                         truncated: false,
                     })
                     .await;
-                ToolStepOutcome::text(ChatMessage::tool_result(tc.id.clone(), msg))
+                let llm_message = ChatMessage::tool_result(tc.id.clone(), msg.clone());
+                ToolStepOutcome::Completed {
+                    record: SessionRecord::ToolBashFinished {
+                        call_id: tc.id.clone(),
+                        command: parsed.command,
+                        status: ToolRunStatus::ExitCode(126),
+                        exit_code: Some(126),
+                        duration_ms: 0,
+                        output_preview: msg,
+                        truncated: false,
+                        llm_message: llm_message.clone(),
+                    },
+                    message: llm_message,
+                    image: None,
+                }
             }
         }
     }
@@ -1229,16 +1943,57 @@ enum ToolStepOutcome {
     Completed {
         message: ChatMessage,
         image: Option<Box<ImageAttachment>>,
+        record: SessionRecord,
     },
-    Cancelled,
+    Cancelled {
+        partial_record: Option<SessionRecord>,
+    },
 }
 
 impl ToolStepOutcome {
-    fn text(message: ChatMessage) -> Self {
+    fn activity(
+        call_id: String,
+        tool_name: String,
+        summary: String,
+        diff_preview: Option<String>,
+        is_error: bool,
+        message: ChatMessage,
+        image: Option<Box<ImageAttachment>>,
+    ) -> Self {
         Self::Completed {
+            record: SessionRecord::ToolActivityFinished {
+                call_id,
+                tool_name,
+                summary,
+                diff_preview,
+                is_error,
+                llm_message: message.clone(),
+            },
+            message,
+            image,
+        }
+    }
+
+    fn synthetic_error(tc: &ToolCall, reason: &str, error_text: String) -> Self {
+        let message = ChatMessage::tool_result(tc.id.clone(), error_text);
+        Self::Completed {
+            record: SessionRecord::ToolResultSynthetic {
+                call_id: tc.id.clone(),
+                tool_name: tc.function.name.clone(),
+                reason: reason.to_string(),
+                llm_message: message.clone(),
+            },
             message,
             image: None,
         }
+    }
+}
+
+fn compute_tokens_per_sec(completion_tokens: u64, stream_time: Duration) -> Option<f64> {
+    if completion_tokens > 0 && stream_time.as_secs_f64() > 0.001 {
+        Some(completion_tokens as f64 / stream_time.as_secs_f64())
+    } else {
+        None
     }
 }
 
@@ -1249,11 +2004,7 @@ async fn emit_usage(
     elapsed: Duration,
     stream_time: Duration,
 ) {
-    let tokens_per_sec = if completion_tokens > 0 && stream_time.as_secs_f64() > 0.001 {
-        Some(completion_tokens as f64 / stream_time.as_secs_f64())
-    } else {
-        None
-    };
+    let tokens_per_sec = compute_tokens_per_sec(completion_tokens, stream_time);
     let _ = events
         .send(AgentEvent::TurnUsage {
             prompt_tokens,
@@ -1443,7 +2194,13 @@ mod tests {
             .await;
 
         assert!(is_history_structurally_valid(agent.messages()));
-        assert_eq!(agent.messages().len(), 2);
+        // Unified cancellation commits [system, user, assistant(tool_call), tool(CANCELLED_TOOL_MESSAGE)]
+        // so memory, TUI, and persisted JSONL stay 100% in sync.
+        assert_eq!(agent.messages().len(), 4);
+        assert_eq!(
+            agent.messages()[3].content_text(),
+            Some(CANCELLED_TOOL_MESSAGE)
+        );
         let mut saw_cancelled = false;
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, AgentEvent::TurnCancelled) {
@@ -2074,5 +2831,111 @@ mod tests {
                 .iter()
                 .any(|m| m.role == Role::User && m.content.as_ref().is_some_and(crate::llm::MessageContent::has_images))
         );
+    }
+
+    #[tokio::test]
+    async fn mid_batch_cancellation_commits_completed_tools_and_matches_persisted_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("hello.txt"), "old value\n").unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(crate::session::JsonlSessionStore::with_root(
+            dir.path().join("sessions"),
+            50,
+            Some(30),
+        ));
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.clone(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+        // Batch: tool 0 edits hello.txt (succeeds), tool 1 runs bash (cancelled).
+        let llm = Arc::new(RecordingLlm::new(vec![
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c_edit".into()),
+                    name: Some("edit_file".into()),
+                    arguments: Some(
+                        r#"{"path":"hello.txt","old_string":"old value","new_string":"new value"}"#
+                            .into(),
+                    ),
+                }),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 1,
+                    id: Some("c_bash".into()),
+                    name: Some("bash".into()),
+                    arguments: Some(r#"{"command":"sleep 60"}"#.into()),
+                }),
+            ],
+            vec![Ok(StreamDelta::Content("Resumed and finished cleanly.".into()))],
+        ]));
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: true,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools.clone()),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(5),
+        );
+        let writer = store.create_session(&ws, "test-model").unwrap();
+        let session_id = writer.session_id().unwrap().to_string();
+        agent.attach_session(Arc::clone(&store), ws.clone(), writer);
+
+        let (tx, _rx) = mpsc::channel(64);
+        agent
+            .run_turn("update hello.txt and run tests".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        assert_eq!(agent.messages().len(), 5);
+        assert!(agent.messages()[3].content_text().unwrap().contains("hello.txt"));
+        assert_eq!(agent.messages()[4].content_text(), Some(CANCELLED_TOOL_MESSAGE));
+        assert!(agent.can_continue());
+        let in_memory_messages = agent.messages().to_vec();
+        drop(agent);
+
+        // Reload from disk and verify memory == persisted JSONL, then continue via /continue!
+        let (loaded, resumed_writer) = store
+            .open_session(&ws, &session_id, "sys", false)
+            .unwrap();
+        assert_eq!(loaded.messages, in_memory_messages);
+        assert!(loaded.can_continue);
+
+        let mut resumed_agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(5),
+        );
+        resumed_agent.restore_session(&loaded, Arc::clone(&store), ws.clone(), resumed_writer);
+        resumed_agent
+            .continue_turn(CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(resumed_agent.messages()));
+        assert_eq!(
+            resumed_agent.messages().last().unwrap().content_text(),
+            Some("Resumed and finished cleanly.")
+        );
+        // Verify /continue did NOT inject a duplicate User message after Role::Tool!
+        let reqs = llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].messages.last().unwrap().role, Role::Tool);
     }
 }
