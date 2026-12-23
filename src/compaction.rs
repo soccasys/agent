@@ -198,6 +198,85 @@ fn collapse_text_only_parts(msg: &mut ChatMessage) {
     }
 }
 
+/// Append the compaction instruction to `messages` without creating two consecutive `Role::User`
+/// messages (which can confuse strict alternation chat templates when compaction runs at step 0
+/// of a new user turn or after an image-attachment user message).
+pub fn append_compaction_instruction(messages: &mut Vec<ChatMessage>, instruction: &str) {
+    if let Some(last) = messages.last_mut()
+        && last.role == Role::User
+    {
+        match &mut last.content {
+            Some(MessageContent::Text(existing)) => {
+                if existing.trim().is_empty() {
+                    *existing = instruction.to_string();
+                } else {
+                    existing.push_str("\n\n---\n\n");
+                    existing.push_str(instruction);
+                }
+                return;
+            }
+            None => {
+                last.content = Some(MessageContent::Text(instruction.to_string()));
+                return;
+            }
+            Some(MessageContent::Parts(parts)) => {
+                parts.push(ContentPart::Text {
+                    text: format!("\n\n---\n\n{instruction}"),
+                });
+                return;
+            }
+        }
+    }
+    messages.push(ChatMessage::user(instruction));
+}
+
+/// Format an actionable diagnostic when a compaction stream ends with empty visible content.
+pub fn diagnose_empty_compaction_summary(
+    finish_reason: Option<&str>,
+    reasoning_chars: usize,
+    tool_call_count: usize,
+    completion_tokens: Option<u64>,
+) -> String {
+    let cause = if tool_call_count > 0 {
+        let plural = if tool_call_count == 1 { "" } else { "s" };
+        Some(format!(
+            "attempted {tool_call_count} tool call{plural} despite tool-free request"
+        ))
+    } else if finish_reason == Some("length") && reasoning_chars > 0 {
+        Some("hit max_tokens limit during reasoning before emitting summary".to_string())
+    } else if finish_reason == Some("length") {
+        Some("hit max_tokens limit before emitting summary".to_string())
+    } else if reasoning_chars > 0 {
+        Some("emitted reasoning only without a visible summary".to_string())
+    } else {
+        None
+    };
+
+    let mut meta = Vec::new();
+    if let Some(reason) = finish_reason.filter(|r| !r.is_empty()) {
+        meta.push(format!("finish_reason={reason}"));
+    }
+    if reasoning_chars > 0 {
+        meta.push(format!("reasoning_chars={reasoning_chars}"));
+    }
+    if let Some(tok) = completion_tokens.filter(|&n| n > 0) {
+        meta.push(format!("completion_tokens={tok}"));
+    }
+
+    match (cause, meta.is_empty()) {
+        (Some(c), false) => format!(
+            "model returned an empty compaction summary ({c}; {})",
+            meta.join(", ")
+        ),
+        (Some(c), true) => format!("model returned an empty compaction summary ({c})"),
+        (None, false) => format!(
+            "model returned an empty compaction summary ({})",
+            meta.join(", ")
+        ),
+        (None, true) => "model returned an empty compaction summary".to_string(),
+    }
+}
+
 /// Build a fresh, structurally valid message history after context compaction.
 pub fn build_compacted_history(
     system_prompt: &str,
@@ -461,5 +540,48 @@ mod tests {
         assert!(det.observe(&calls));
         // Resets after tripping
         assert!(!det.observe(&calls));
+    }
+
+    #[test]
+    fn append_compaction_instruction_avoids_consecutive_user_messages() {
+        let mut after_user = vec![ChatMessage::system("sys"), ChatMessage::user("fix bug")];
+        append_compaction_instruction(&mut after_user, COMPACTION_SYSTEM_INSTRUCTION);
+        assert_eq!(after_user.len(), 2);
+        let merged = after_user[1].content_text().unwrap();
+        assert!(merged.contains("fix bug"));
+        assert!(merged.contains(COMPACTION_SYSTEM_INSTRUCTION));
+
+        let mut after_tool = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("check"),
+            ChatMessage::assistant(None, Some(vec![make_tc("c1", "read_file", "{}")])),
+            ChatMessage::tool_result("c1", "ok"),
+        ];
+        append_compaction_instruction(&mut after_tool, COMPACTION_SYSTEM_INSTRUCTION);
+        assert_eq!(after_tool.len(), 5);
+        assert_eq!(after_tool[4].role, Role::User);
+        assert_eq!(
+            after_tool[4].content_text(),
+            Some(COMPACTION_SYSTEM_INSTRUCTION)
+        );
+    }
+
+    #[test]
+    fn diagnose_empty_compaction_summary_explains_reasoning_truncation_and_tool_attempts() {
+        let trunc = diagnose_empty_compaction_summary(Some("length"), 6120, 0, Some(2048));
+        assert!(trunc.contains("hit max_tokens limit during reasoning"));
+        assert!(trunc.contains("finish_reason=length"));
+        assert!(trunc.contains("reasoning_chars=6120"));
+        assert!(trunc.contains("completion_tokens=2048"));
+
+        let tools = diagnose_empty_compaction_summary(Some("tool_calls"), 0, 2, Some(80));
+        assert!(tools.contains("attempted 2 tool calls despite tool-free request"));
+        assert!(tools.contains("finish_reason=tool_calls"));
+
+        let reasoning_only = diagnose_empty_compaction_summary(Some("stop"), 420, 0, None);
+        assert!(reasoning_only.contains("emitted reasoning only"));
+
+        let bare = diagnose_empty_compaction_summary(None, 0, 0, None);
+        assert_eq!(bare, "model returned an empty compaction summary");
     }
 }

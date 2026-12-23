@@ -27,6 +27,8 @@ pub enum LlmError {
     ApiStatus { status: u16, body: String },
     #[error("failed to decode LLM response JSON: {0}")]
     Decode(String),
+    #[error("{0}")]
+    CompactionFailed(String),
     #[error("no models found at {url}; specify one explicitly with --model")]
     NoModels { url: String },
     #[error("multiple models available ({models}); specify one explicitly with --model <id>")]
@@ -1144,6 +1146,13 @@ impl ToolCallAssembler {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn current_name(&self, index: usize) -> Option<&str> {
+        self.entries
+            .get(&index)
+            .map(|e| e.name.as_str())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn finish(self) -> Vec<ToolCall> {

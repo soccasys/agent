@@ -7,9 +7,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
-    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
-    deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
-    strip_images_for_compaction, strip_images_with_placeholder,
+    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, append_compaction_instruction,
+    build_compacted_history, deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+    diagnose_empty_compaction_summary, prune_images_in_history, strip_images_for_compaction,
+    strip_images_with_placeholder,
 };
 use crate::config::{DEFAULT_COMPACT_THRESHOLD_RATIO, ResumeTarget};
 use crate::explore::{
@@ -85,6 +86,10 @@ pub enum AgentEvent {
     AssistantStepStarted,
     ReasoningDelta(String),
     ContentDelta(String),
+    /// Emitted when the model starts streaming a tool call (or switches to a new tool call in a batch).
+    ToolCallPreparing {
+        tool_name: Option<String>,
+    },
     ToolStarted {
         call_id: String,
         command: String,
@@ -140,6 +145,9 @@ pub enum AgentEvent {
     SkillLoaded {
         id: String,
         name: String,
+    },
+    CompactionStarted {
+        automatic: bool,
     },
     ContextCompacted {
         before_messages: usize,
@@ -704,6 +712,10 @@ impl Agent {
         automatic: bool,
         active_goal: Option<&str>,
     ) -> Result<(), LlmError> {
+        let _ = events
+            .send(AgentEvent::CompactionStarted { automatic })
+            .await;
+
         let before = self.messages.len();
         let mut req_msgs = self.messages.clone();
         strip_images_for_compaction(&mut req_msgs);
@@ -715,27 +727,68 @@ impl Agent {
                 self.pending_shell_context.join("\n\n")
             )
         };
-        req_msgs.push(ChatMessage::user(compact_instruction));
+        append_compaction_instruction(&mut req_msgs, &compact_instruction);
 
         let req = ChatRequest {
             model: self.options.model.clone(),
             messages: req_msgs,
-            tools: Vec::new(), // Strictly tool-free deterministic summarization
-            temperature: Some(0.0),
-            max_tokens: Some(2048),
+            tools: Vec::new(), // Strictly tool-free summarization
+            temperature: self.options.temperature,
+            max_tokens: self.options.max_tokens,
         };
 
         let mut stream = self.llm.chat_stream(req, cancel).await?;
         let mut summary = String::new();
+        let mut reasoning = String::new();
+        let mut tool_asm = ToolCallAssembler::default();
+        let mut finish_reason: Option<String> = None;
+        let mut completion_tokens: Option<u64> = None;
         while let Some(item) = stream.next().await {
-            if let StreamDelta::Content(c) = item? {
-                summary.push_str(&c);
+            match item? {
+                StreamDelta::Content(c) => {
+                    summary.push_str(&c);
+                    if detect_streaming_repetition(&summary) {
+                        return Err(LlmError::CompactionFailed(
+                            "compaction stream entered a repetition loop before completing summary"
+                                .into(),
+                        ));
+                    }
+                }
+                StreamDelta::Reasoning(r) => {
+                    reasoning.push_str(&r);
+                    if detect_streaming_repetition(&reasoning) {
+                        return Err(LlmError::CompactionFailed(
+                            "compaction stream entered a reasoning repetition loop before emitting summary"
+                                .into(),
+                        ));
+                    }
+                }
+                StreamDelta::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    tool_asm.push(index, id, name, arguments);
+                }
+                StreamDelta::FinishReason(reason) => {
+                    finish_reason = Some(reason);
+                }
+                StreamDelta::Usage(u) => {
+                    completion_tokens = Some(u.completion_tokens);
+                }
             }
         }
 
         if summary.trim().is_empty() {
-            return Err(LlmError::Decode(
-                "model returned an empty compaction summary".into(),
+            let tool_call_count = tool_asm.finish().len();
+            return Err(LlmError::CompactionFailed(
+                diagnose_empty_compaction_summary(
+                    finish_reason.as_deref(),
+                    reasoning.chars().count(),
+                    tool_call_count,
+                    completion_tokens,
+                ),
             ));
         }
 
@@ -929,6 +982,7 @@ impl Agent {
         let mut step_usage_persisted = true;
         let mut total_completion_tokens: u64 = 0;
         let mut total_stream_time = Duration::ZERO;
+        let mut auto_compact_failed_this_turn = false;
 
         for iteration in 0..self.options.max_turns {
             if cancel.is_cancelled() {
@@ -956,7 +1010,7 @@ impl Agent {
             prune_images_in_history(&mut self.messages, self.options.max_images_in_context);
 
             // 2. Auto-compact context if usage crossed configured threshold.
-            if self.should_auto_compact() {
+            if !auto_compact_failed_this_turn && self.should_auto_compact() {
                 match self
                     .compact_history(cancel.clone(), events, true, active_goal.as_deref())
                     .await
@@ -987,6 +1041,7 @@ impl Agent {
                             let _ = events.send(AgentEvent::TurnFinished).await;
                             return;
                         }
+                        auto_compact_failed_this_turn = true;
                         let warn = format!(
                             "Auto-compaction failed ({err}); continuing with existing context."
                         );
@@ -1062,6 +1117,7 @@ impl Agent {
             let mut reasoning_elapsed: Option<Duration> = None;
             let mut content = String::new();
             let mut tool_asm = ToolCallAssembler::default();
+            let mut last_announced_tool_prep: Option<(usize, Option<String>)> = None;
             let mut step_usage: Option<Usage> = None;
             let mut stream_err: Option<LlmError> = None;
             let mut repetition_detected = false;
@@ -1101,6 +1157,16 @@ impl Agent {
                             reasoning_elapsed.get_or_insert_with(|| started.elapsed());
                         }
                         tool_asm.push(index, id, name, arguments);
+                        let current_name = tool_asm.current_name(index).map(str::to_string);
+                        let next_prep = (index, current_name);
+                        if last_announced_tool_prep.as_ref() != Some(&next_prep) {
+                            let _ = events
+                                .send(AgentEvent::ToolCallPreparing {
+                                    tool_name: next_prep.1.clone(),
+                                })
+                                .await;
+                            last_announced_tool_prep = Some(next_prep);
+                        }
                     }
                     Ok(StreamDelta::Usage(u)) => {
                         step_usage = Some(u);
@@ -3871,5 +3937,325 @@ mod tests {
         assert_eq!(main_prompts, vec![40_000, 42_000]);
         assert_eq!(explore_ctxs, vec![Some(1_530), Some(2_260)]);
         assert_eq!(explore_finished_ctx, Some(2_260));
+    }
+
+    #[tokio::test]
+    async fn compaction_uses_configured_sampling_handles_reasoning_and_emits_started_event() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(RecordingLlm::new(vec![
+            // Step 1: read_file with usage above threshold (900 >= 750)
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"a.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 900,
+                    completion_tokens: 40,
+                    total_tokens: 940,
+                })),
+            ],
+            // Step 2 (auto-compaction): reasoning followed by summary content
+            vec![
+                Ok(StreamDelta::Reasoning(
+                    "Synthesizing the conversation history carefully...".into(),
+                )),
+                Ok(StreamDelta::Content(
+                    "Summary: read a.rs defining pub fn a().".into(),
+                )),
+                Ok(StreamDelta::FinishReason("stop".into())),
+            ],
+            // Step 3: final answer after compaction
+            vec![Ok(StreamDelta::Content("Done inspecting a.rs.".into()))],
+        ]));
+
+        let mut opts = test_opts(6);
+        opts.temperature = Some(0.6);
+        opts.max_tokens = None;
+        opts.max_context_tokens = Some(1000);
+        opts.compact_threshold_ratio = 0.75;
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("check a.rs".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let reqs = llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let compact_req = &reqs[1];
+        assert!(compact_req.tools.is_empty());
+        assert_eq!(compact_req.temperature, Some(0.6));
+        assert_eq!(compact_req.max_tokens, None);
+        for pair in compact_req.messages.windows(2) {
+            assert!(
+                !(pair[0].role == Role::User && pair[1].role == Role::User),
+                "compaction request must not contain consecutive User messages"
+            );
+        }
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let started_idx = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::CompactionStarted { automatic: true }))
+            .expect("expected CompactionStarted { automatic: true }");
+        let compacted_idx = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::ContextCompacted { automatic: true, .. }))
+            .expect("expected ContextCompacted { automatic: true }");
+        assert!(
+            started_idx < compacted_idx,
+            "CompactionStarted must precede ContextCompacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_empty_summary_reports_diagnostics_and_skips_rest_of_turn() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(ws.path().join("b.rs"), "pub fn b() {}\n").unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(RecordingLlm::new(vec![
+            // Turn 1, Step 1: read a.rs + high prompt usage (850 >= 750)
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"a.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 850,
+                    completion_tokens: 30,
+                    total_tokens: 880,
+                })),
+            ],
+            // Turn 1, Auto-compaction attempt: reasoning only + length truncation (empty content!)
+            vec![
+                Ok(StreamDelta::Reasoning(
+                    "Long chain of thought that exhausts max_tokens...".into(),
+                )),
+                Ok(StreamDelta::FinishReason("length".into())),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 880,
+                    completion_tokens: 2048,
+                    total_tokens: 2928,
+                })),
+            ],
+            // Turn 1, Step 2: continues with existing context, reads b.rs, usage still high (920)
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c2".into()),
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"b.rs"}"#.into()),
+                }),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 920,
+                    completion_tokens: 25,
+                    total_tokens: 945,
+                })),
+            ],
+            // Turn 1, Step 3: NO second compaction retry in same turn; finishes cleanly
+            vec![
+                Ok(StreamDelta::Content("Read both files.".into())),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 960,
+                    completion_tokens: 15,
+                    total_tokens: 975,
+                })),
+            ],
+            // Turn 2, Step 0: new user prompt re-enables auto-compaction and succeeds!
+            vec![
+                Ok(StreamDelta::Content(
+                    "Compacted summary of a.rs and b.rs.".into(),
+                )),
+                Ok(StreamDelta::FinishReason("stop".into())),
+            ],
+            // Turn 2, Step 1: answers after compaction
+            vec![Ok(StreamDelta::Content("All caught up.".into()))],
+        ]));
+
+        let mut opts = test_opts(6);
+        opts.max_context_tokens = Some(1000);
+        opts.compact_threshold_ratio = 0.75;
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("read both files".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut turn1_compact_starts = 0usize;
+        let mut warnings = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::CompactionStarted { automatic: true } => turn1_compact_starts += 1,
+                AgentEvent::LoopGuardWarning(w) => warnings.push(w),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            turn1_compact_starts, 1,
+            "failed auto-compaction must not retry on subsequent steps of the same turn"
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("hit max_tokens limit during reasoning"),
+            "warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("finish_reason=length"),
+            "warning: {}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains("failed to decode LLM response JSON"),
+            "must not report misleading JSON decode prefix: {}",
+            warnings[0]
+        );
+
+        // Turn 2: cooldown resets on next user prompt; compaction now succeeds and avoids consecutive User msgs.
+        agent
+            .run_turn("next question".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut turn2_compacted = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::ContextCompacted { automatic: true, .. }) {
+                turn2_compacted = true;
+            }
+        }
+        assert!(
+            turn2_compacted,
+            "auto-compaction should re-enable on the next user turn"
+        );
+        let reqs = llm.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 6);
+        let turn2_compact_req = &reqs[4];
+        for pair in turn2_compact_req.messages.windows(2) {
+            assert!(
+                !(pair[0].role == Role::User && pair[1].role == Role::User),
+                "step-0 auto-compaction must merge into trailing User message"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_call_after_reasoning_emits_preparing_tool_events_without_spam() {
+        let ws = TempDir::new().unwrap();
+        std::fs::write(ws.path().join("a.rs"), "pub fn hello() {}\n").unwrap();
+        let fs_tools = Arc::new(WorkspaceFsTools::new(
+            ws.path().to_path_buf(),
+            Arc::new(SkillRegistry::empty()),
+        ));
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![
+                Ok(StreamDelta::Reasoning("Need to inspect a.rs first.".into())),
+                // First tool call: id arrives before name, then name, then argument chunks
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: None,
+                    arguments: None,
+                }),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: Some("read_file".into()),
+                    arguments: Some(r#"{"path":"#.into()),
+                }),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments: Some(r#""a.rs"}"#.into()),
+                }),
+                // Second parallel tool call in the same step
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 1,
+                    id: Some("c2".into()),
+                    name: Some("grep".into()),
+                    arguments: Some(r#"{"pattern":"hello"}"#.into()),
+                }),
+            ],
+            vec![Ok(StreamDelta::Content("Found hello().".into()))],
+        ]));
+
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: Some(fs_tools),
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(4),
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("find hello".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut preps = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::ToolCallPreparing { tool_name } = ev {
+                preps.push(tool_name);
+            }
+        }
+        assert_eq!(
+            preps,
+            vec![None, Some("read_file".into()), Some("grep".into())]
+        );
     }
 }

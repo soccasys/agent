@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{compute_step_tokens_per_sec, compute_tokens_per_sec};
 use crate::compaction::{
-    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, build_compacted_history,
-    deduplicate_read_only_tool_outputs, detect_streaming_repetition, prune_images_in_history,
-    strip_images_for_compaction,
+    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, append_compaction_instruction,
+    build_compacted_history, deduplicate_read_only_tool_outputs, detect_streaming_repetition,
+    diagnose_empty_compaction_summary, prune_images_in_history, strip_images_for_compaction,
 };
 use crate::fs_tools::{
     GlobArgs, GrepArgs, ReadFileArgs, WorkspaceFsTools, glob_tool_definition, grep_tool_definition,
@@ -142,6 +142,7 @@ impl ExploreRunner {
             .map(|limit| ((limit as f64) * self.options.compact_threshold_ratio) as u64);
 
         let mut step = 0usize;
+        let mut auto_compact_failed = false;
         loop {
             if let Some(limit) = self.options.max_turns
                 && step >= limit
@@ -171,27 +172,48 @@ impl ExploreRunner {
             prune_images_in_history(&mut messages, self.options.max_images_in_context);
 
             // 2. Auto-compact subagent context if threshold reached.
-            if let Some(trigger) = compact_trigger
+            if !auto_compact_failed
+                && let Some(trigger) = compact_trigger
                 && last_prompt_tokens >= trigger
                 && messages.len() > 3
             {
                 on_update(ExploreUpdate::Status(format!(
                     "{step_tag}: compacting subagent context..."
                 )));
-                if let Ok(summary) = self
+                match self
                     .summarize_for_compaction(&messages, cancel.clone())
                     .await
                 {
-                    messages =
-                        build_compacted_history(&system_prompt, &summary, Some(&args.mission));
-                    last_prompt_tokens = 0;
-                    last_context_tokens = None;
-                    last_step_tps = None;
-                    loop_detector.reset();
-                    on_update(ExploreUpdate::Usage {
-                        context_tokens: None,
-                        tokens_per_sec: None,
-                    });
+                    Ok(summary) => {
+                        messages =
+                            build_compacted_history(&system_prompt, &summary, Some(&args.mission));
+                        last_prompt_tokens = 0;
+                        last_context_tokens = None;
+                        last_step_tps = None;
+                        loop_detector.reset();
+                        on_update(ExploreUpdate::Usage {
+                            context_tokens: None,
+                            tokens_per_sec: None,
+                        });
+                    }
+                    Err(LlmError::Cancelled) => {
+                        return ExploreOutcome {
+                            findings: "Exploration cancelled by user.".into(),
+                            steps_taken,
+                            duration: started.elapsed(),
+                            context_tokens: last_context_tokens,
+                            tokens_per_sec: final_tps(
+                                last_step_tps,
+                                total_completion_tokens,
+                                total_stream_time,
+                            ),
+                            cancelled: true,
+                            is_error: true,
+                        };
+                    }
+                    Err(_) => {
+                        auto_compact_failed = true;
+                    }
                 }
             }
 
@@ -683,20 +705,66 @@ impl ExploreRunner {
     ) -> Result<String, LlmError> {
         let mut req_msgs = messages.to_vec();
         strip_images_for_compaction(&mut req_msgs);
-        req_msgs.push(ChatMessage::user(COMPACTION_SYSTEM_INSTRUCTION));
+        append_compaction_instruction(&mut req_msgs, COMPACTION_SYSTEM_INSTRUCTION);
         let req = ChatRequest {
             model: self.options.model.clone(),
             messages: req_msgs,
-            tools: Vec::new(), // Tool-free deterministic compaction
-            temperature: Some(0.0),
-            max_tokens: Some(2048),
+            tools: Vec::new(), // Tool-free summarization
+            temperature: self.options.temperature,
+            max_tokens: self.options.max_tokens,
         };
         let mut stream = self.llm.chat_stream(req, cancel).await?;
         let mut out = String::new();
+        let mut reasoning = String::new();
+        let mut tool_asm = ToolCallAssembler::default();
+        let mut finish_reason: Option<String> = None;
+        let mut completion_tokens: Option<u64> = None;
         while let Some(item) = stream.next().await {
-            if let StreamDelta::Content(c) = item? {
-                out.push_str(&c);
+            match item? {
+                StreamDelta::Content(c) => {
+                    out.push_str(&c);
+                    if detect_streaming_repetition(&out) {
+                        return Err(LlmError::CompactionFailed(
+                            "compaction stream entered a repetition loop before completing summary"
+                                .into(),
+                        ));
+                    }
+                }
+                StreamDelta::Reasoning(r) => {
+                    reasoning.push_str(&r);
+                    if detect_streaming_repetition(&reasoning) {
+                        return Err(LlmError::CompactionFailed(
+                            "compaction stream entered a reasoning repetition loop before emitting summary"
+                                .into(),
+                        ));
+                    }
+                }
+                StreamDelta::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    tool_asm.push(index, id, name, arguments);
+                }
+                StreamDelta::FinishReason(reason) => {
+                    finish_reason = Some(reason);
+                }
+                StreamDelta::Usage(u) => {
+                    completion_tokens = Some(u.completion_tokens);
+                }
             }
+        }
+        if out.trim().is_empty() {
+            let tool_call_count = tool_asm.finish().len();
+            return Err(LlmError::CompactionFailed(
+                diagnose_empty_compaction_summary(
+                    finish_reason.as_deref(),
+                    reasoning.chars().count(),
+                    tool_call_count,
+                    completion_tokens,
+                ),
+            ));
         }
         Ok(out)
     }

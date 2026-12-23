@@ -14,7 +14,7 @@ use agent::session::{
 };
 use agent::skills::{Skill, SkillRegistry};
 use agent::theme;
-use agent::tui::app::{ActiveModal, AppAction, AppState, TerminalTitleState};
+use agent::tui::app::{ActiveModal, AgentUiStatus, AppAction, AppState, TerminalTitleState};
 use agent::tui::layout::{self, TEXT_RAIL_OFFSET};
 use agent::tui::render;
 use agent::tui::sessions::{
@@ -2177,4 +2177,158 @@ fn live_step_usage_compaction_reset_and_explore_subagent_telemetry_render_accura
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
     let compacted = buffer_text(&terminal);
     assert!(!compacted.contains("50.0K tok"), "compacted: {compacted}");
+}
+
+#[test]
+fn compaction_in_progress_indicator_renders_for_manual_and_auto_compaction() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(96, 24)).unwrap();
+
+    // 1. Manual /compact: TurnStarted must not clobber AgentUiStatus::Compacting back to Thinking.
+    state.handle_paste("/compact");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::Compact
+    );
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let manual_after_turn_started = buffer_text(&terminal);
+    assert!(
+        manual_after_turn_started.contains("Compacting context…"),
+        "manual /compact after TurnStarted: {manual_after_turn_started}"
+    );
+    assert!(
+        !manual_after_turn_started.contains("Thinking…"),
+        "TurnStarted must not overwrite Compacting: {manual_after_turn_started}"
+    );
+
+    state.apply_agent_event(AgentEvent::CompactionStarted { automatic: false });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("Compacting context…"));
+
+    state.apply_agent_event(AgentEvent::ContextCompacted {
+        before_messages: 10,
+        summary_chars: 300,
+        automatic: false,
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+    assert_eq!(state.status, AgentUiStatus::Idle);
+
+    // 2. Auto-compaction mid-turn right after a bash tool finishes:
+    // CompactionStarted must replace stale RunningBash status with Compacting context…
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::ToolStarted {
+        call_id: "c1".into(),
+        command: "cargo test".into(),
+    });
+    state.apply_agent_event(AgentEvent::ToolFinished {
+        call_id: "c1".into(),
+        command: "cargo test".into(),
+        status: ToolRunStatus::Success,
+        exit_code: Some(0),
+        duration: Duration::from_secs(1),
+        output_preview: "ok".into(),
+        truncated: false,
+    });
+    state.apply_agent_event(AgentEvent::CompactionStarted { automatic: true });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let auto_compacting = buffer_text(&terminal);
+    assert!(
+        auto_compacting.contains("Compacting context…"),
+        "auto compaction status: {auto_compacting}"
+    );
+    assert!(
+        !auto_compacting.contains("Running bash:"),
+        "stale bash status should be replaced: {auto_compacting}"
+    );
+
+    // If auto-compaction fails with a warning, status cleanly leaves Compacting back to Thinking.
+    state.apply_agent_event(AgentEvent::LoopGuardWarning(
+        "Auto-compaction failed (hit max_tokens); continuing with existing context.".into(),
+    ));
+    assert_eq!(state.status, AgentUiStatus::Thinking);
+
+    // If auto-compaction succeeds, status also transitions to Thinking for the next step.
+    state.apply_agent_event(AgentEvent::CompactionStarted { automatic: true });
+    assert_eq!(state.status, AgentUiStatus::Compacting);
+    state.apply_agent_event(AgentEvent::ContextCompacted {
+        before_messages: 14,
+        summary_chars: 500,
+        automatic: true,
+    });
+    assert_eq!(state.status, AgentUiStatus::Thinking);
+}
+
+#[test]
+fn tool_call_preparing_after_thought_finalizes_reasoning_and_shows_tool_name() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(96, 24)).unwrap();
+
+    state.apply_agent_event(AgentEvent::TurnStarted);
+    state.apply_agent_event(AgentEvent::AssistantStepStarted);
+    state.apply_agent_event(AgentEvent::ReasoningDelta("Planning the edit...".into()));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let thinking = buffer_text(&terminal);
+    assert!(thinking.contains("Thinking…"), "thinking: {thinking}");
+
+    // Tool call starts streaming without a name yet: reasoning finalizes to Thought and caption shows Streaming…
+    state.apply_agent_event(AgentEvent::ToolCallPreparing { tool_name: None });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let unnamed_prep = buffer_text(&terminal);
+    assert!(
+        unnamed_prep.contains("Streaming…"),
+        "unnamed tool prep should show Streaming…: {unnamed_prep}"
+    );
+    assert!(
+        unnamed_prep.contains("Thought ·"),
+        "reasoning block should finalize immediately on tool prep: {unnamed_prep}"
+    );
+    assert!(
+        !unnamed_prep.contains("Thinking…"),
+        "no active Thinking… should remain: {unnamed_prep}"
+    );
+
+    // Once the tool name arrives, caption updates to Preparing <tool>…
+    state.apply_agent_event(AgentEvent::ToolCallPreparing {
+        tool_name: Some("edit_file".into()),
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let named_prep = buffer_text(&terminal);
+    assert!(
+        named_prep.contains("Preparing edit_file…"),
+        "named tool prep: {named_prep}"
+    );
+
+    // Parallel tool call updates caption to the latest tool being prepared.
+    state.apply_agent_event(AgentEvent::ToolCallPreparing {
+        tool_name: Some("bash".into()),
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let second_prep = buffer_text(&terminal);
+    assert!(
+        second_prep.contains("Preparing bash…"),
+        "second tool prep: {second_prep}"
+    );
+
+    // Fast tool completion clears PreparingTool status back to Thinking.
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "e1".into(),
+        tool_name: "edit_file".into(),
+        summary: "edit src/lib.rs (+1 -1)".into(),
+        diff_preview: None,
+        is_error: false,
+    });
+    assert_eq!(state.status, AgentUiStatus::Thinking);
 }

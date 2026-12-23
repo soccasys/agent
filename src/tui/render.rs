@@ -545,6 +545,16 @@ fn draw_composer(
             Span::styled("Streaming…", Style::default().fg(theme::ACCENT_BLUE).bg(bg)),
             Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
         ],
+        AgentUiStatus::PreparingTool(tool_name) => {
+            let label = match tool_name.as_deref().filter(|s| !s.is_empty()) {
+                Some(name) => format!("Preparing {}…", truncate_display(name, 36)),
+                None => "Streaming…".to_string(),
+            };
+            vec![
+                Span::styled(label, Style::default().fg(theme::ACCENT_BLUE).bg(bg)),
+                Span::styled(" · Esc to cancel", Style::default().fg(theme::FG_DIM).bg(bg)),
+            ]
+        }
         AgentUiStatus::RunningBash(cmd) => {
             let short = truncate_display(cmd, 36);
             vec![

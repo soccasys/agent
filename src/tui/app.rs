@@ -27,6 +27,7 @@ pub enum AgentUiStatus {
     Idle,
     Thinking,
     Streaming,
+    PreparingTool(Option<String>),
     RunningBash(String),
     FetchingWeb(String),
     Exploring(String),
@@ -1986,6 +1987,7 @@ impl AppState {
             AgentUiStatus::AwaitingQuestion => TerminalTitleState::AwaitingQuestion,
             AgentUiStatus::Thinking
             | AgentUiStatus::Streaming
+            | AgentUiStatus::PreparingTool(_)
             | AgentUiStatus::RunningBash(_)
             | AgentUiStatus::FetchingWeb(_)
             | AgentUiStatus::Exploring(_)
@@ -3410,7 +3412,9 @@ impl AppState {
         self.dirty = true;
         match event {
             AgentEvent::TurnStarted => {
-                self.status = AgentUiStatus::Thinking;
+                if !matches!(self.status, AgentUiStatus::Compacting) {
+                    self.status = AgentUiStatus::Thinking;
+                }
                 self.idle_title_marker = IdleTitleMarker::None;
                 self.pending_turn_outcome = PendingTurnOutcome::Completed;
                 self.step_tps_updated_this_turn = false;
@@ -3467,6 +3471,10 @@ impl AppState {
                         });
                     }
                 }
+            }
+            AgentEvent::ToolCallPreparing { tool_name } => {
+                self.finalize_active_streaming_blocks();
+                self.status = AgentUiStatus::PreparingTool(tool_name);
             }
             AgentEvent::ToolStarted { call_id, command } => {
                 self.finalize_active_streaming_blocks();
@@ -3536,6 +3544,10 @@ impl AppState {
                 });
             }
             AgentEvent::SkillLoaded { id, name } => {
+                self.finalize_active_streaming_blocks();
+                if matches!(self.status, AgentUiStatus::PreparingTool(_)) {
+                    self.status = AgentUiStatus::Thinking;
+                }
                 self.blocks.push(TranscriptBlock::SkillLoaded {
                     id,
                     name,
@@ -3555,7 +3567,10 @@ impl AppState {
                 ..
             } => {
                 self.finalize_active_streaming_blocks();
-                if matches!(self.status, AgentUiStatus::FetchingWeb(_)) {
+                if matches!(
+                    self.status,
+                    AgentUiStatus::FetchingWeb(_) | AgentUiStatus::PreparingTool(_)
+                ) {
                     self.status = AgentUiStatus::Thinking;
                 }
                 self.blocks.push(TranscriptBlock::ToolActivity {
@@ -3659,6 +3674,10 @@ impl AppState {
                     *version += 1;
                 }
             }
+            AgentEvent::CompactionStarted { .. } => {
+                self.finalize_active_streaming_blocks();
+                self.status = AgentUiStatus::Compacting;
+            }
             AgentEvent::ContextCompacted {
                 before_messages,
                 summary_chars,
@@ -3666,6 +3685,9 @@ impl AppState {
             } => {
                 self.telemetry = None;
                 self.step_tps_updated_this_turn = false;
+                if automatic {
+                    self.status = AgentUiStatus::Thinking;
+                }
                 let kind_label = if automatic {
                     "Auto-compacted"
                 } else {
@@ -3680,6 +3702,9 @@ impl AppState {
             }
             AgentEvent::LoopGuardWarning(msg) => {
                 self.finalize_active_streaming_blocks();
+                if matches!(self.status, AgentUiStatus::Compacting) {
+                    self.status = AgentUiStatus::Thinking;
+                }
                 self.push_notice(NoticeKind::Warning, msg);
             }
             AgentEvent::StepUsage {
