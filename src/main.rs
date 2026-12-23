@@ -165,6 +165,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     let final_workspace = cfg.workspace.clone();
+    if cfg.sandbox.git_name.is_none() || cfg.sandbox.git_email.is_none() {
+        let (detected_name, detected_email) =
+            agent::sandbox::detect_host_git_identity(&cfg.workspace);
+        if cfg.sandbox.git_name.is_none() {
+            cfg.sandbox.git_name = detected_name;
+        }
+        if cfg.sandbox.git_email.is_none() {
+            cfg.sandbox.git_email = detected_email;
+        }
+    }
     let session_store: Arc<dyn SessionStore> = if cfg.session.enabled {
         let store = JsonlSessionStore::new(&cfg.session);
         let _ = store.prune_sessions(&cfg.workspace);

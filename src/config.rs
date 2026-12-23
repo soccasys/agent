@@ -153,6 +153,14 @@ pub struct CliArgs {
     #[arg(long = "extra-env", global = true)]
     pub extra_envs: Vec<String>,
 
+    /// Git author/committer name for commits inside the sandbox (defaults to host git config)
+    #[arg(long = "git-name", global = true)]
+    pub git_name: Option<String>,
+
+    /// Git author/committer email for commits inside the sandbox (defaults to host git config)
+    #[arg(long = "git-email", global = true)]
+    pub git_email: Option<String>,
+
     /// Additional skill directories to scan for <id>/SKILL.md (repeatable)
     #[arg(long = "skills-dir", global = true)]
     pub skills_dirs: Vec<PathBuf>,
@@ -269,6 +277,8 @@ struct FileSandboxConfig {
     extra_paths: Vec<String>,
     #[serde(default)]
     extra_envs: Vec<String>,
+    git_name: Option<String>,
+    git_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -337,6 +347,8 @@ pub struct SandboxSettings {
     pub ro_bind_targets: Vec<(PathBuf, PathBuf)>,
     pub extra_paths: Vec<String>,
     pub extra_envs: Vec<String>,
+    pub git_name: Option<String>,
+    pub git_email: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -628,6 +640,19 @@ impl AppConfig {
             }
         }
 
+        let git_name = validate_git_identity_field(
+            "sandbox.git_name",
+            non_empty_opt(&cli.git_name)
+                .or_else(|| non_empty_env(env, "AGENT_GIT_NAME"))
+                .or_else(|| non_empty_opt(&file.sandbox.git_name)),
+        )?;
+        let git_email = validate_git_identity_field(
+            "sandbox.git_email",
+            non_empty_opt(&cli.git_email)
+                .or_else(|| non_empty_env(env, "AGENT_GIT_EMAIL"))
+                .or_else(|| non_empty_opt(&file.sandbox.git_email)),
+        )?;
+
         let workspace_raw = cli
             .workspace
             .as_ref()
@@ -755,6 +780,8 @@ impl AppConfig {
                 ro_bind_targets: Vec::new(),
                 extra_paths,
                 extra_envs,
+                git_name,
+                git_email,
             },
             webfetch: WebFetchSettings {
                 enabled: webfetch_enabled,
@@ -875,6 +902,25 @@ where
 
 fn non_empty_opt(val: &Option<String>) -> Option<String> {
     val.as_ref().filter(|v| !v.trim().is_empty()).cloned()
+}
+
+fn validate_git_identity_field(
+    field: &'static str,
+    val: Option<String>,
+) -> Result<Option<String>, ConfigError> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(ConfigError::Validation(format!(
+            "{field} must not contain NUL or newline characters"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn parse_env_usize<F>(env: &F, key: &'static str) -> Result<Option<usize>, ConfigError>
@@ -1278,5 +1324,69 @@ max_age_days = 0
             before.sessions_dir,
             Some(PathBuf::from("/tmp/custom-sessions"))
         );
+    }
+
+    #[test]
+    fn git_identity_precedence_and_validation() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[sandbox]
+git_name = "Toml User"
+git_email = "toml@example.com"
+"#,
+        )
+        .unwrap();
+
+        // 1. Default without config/env/CLI is None (host auto-detect happens at runtime).
+        let cli_def = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_def = AppConfig::load_with_env(&cli_def, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_def.sandbox.git_name, None);
+        assert_eq!(cfg_def.sandbox.git_email, None);
+
+        // 2. TOML values are loaded.
+        let cli_toml = CliArgs {
+            config: Some(cfg_file.clone()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_toml = AppConfig::load_with_env(&cli_toml, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_toml.sandbox.git_name.as_deref(), Some("Toml User"));
+        assert_eq!(
+            cfg_toml.sandbox.git_email.as_deref(),
+            Some("toml@example.com")
+        );
+
+        // 3. Env overrides TOML; CLI overrides env.
+        let mut env_map = HashMap::new();
+        env_map.insert("AGENT_GIT_NAME", "Env User".to_string());
+        env_map.insert("AGENT_GIT_EMAIL", "env@example.com".to_string());
+        let cli_override = CliArgs {
+            config: Some(cfg_file),
+            workspace: Some(dir.path().to_path_buf()),
+            git_name: Some("  Cli User  ".to_string()),
+            ..Default::default()
+        };
+        let cfg_over =
+            AppConfig::load_with_env(&cli_override, dir.path(), |k| env_map.get(k).cloned())
+                .unwrap();
+        assert_eq!(cfg_over.sandbox.git_name.as_deref(), Some("Cli User"));
+        assert_eq!(
+            cfg_over.sandbox.git_email.as_deref(),
+            Some("env@example.com")
+        );
+
+        // 4. Rejects control newlines in git_name / git_email.
+        let cli_bad = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            git_name: Some("Bad\n[core]\n\tsshCommand = evil".to_string()),
+            ..Default::default()
+        };
+        assert!(AppConfig::load_with_env(&cli_bad, dir.path(), |_| None).is_err());
     }
 }

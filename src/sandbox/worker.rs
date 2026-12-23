@@ -27,6 +27,10 @@ pub struct SandboxSpec {
     pub ro_bind_targets: Vec<(PathBuf, PathBuf)>,
     pub extra_paths: Vec<String>,
     pub extra_envs: Vec<String>,
+    #[serde(default)]
+    pub git_name: Option<String>,
+    #[serde(default)]
+    pub git_email: Option<String>,
 }
 
 /// Strictly single-threaded entrypoint invoked before Tokio initializes.
@@ -317,6 +321,15 @@ fn exec_inside_pid1(
     )
     .map_err(|e| format!("failed remounting container root read-only: {e}"))?;
 
+    // Write minimal global ~/.gitconfig (HOME=/tmp) with only [user] name/email so `git commit`
+    // works cleanly while still letting repo-local `.git/config` take precedence.
+    if let Some(gitconfig) =
+        format_gitconfig(spec.git_name.as_deref(), spec.git_email.as_deref())
+    {
+        fs::write("/tmp/.gitconfig", gitconfig)
+            .map_err(|e| format!("failed writing /tmp/.gitconfig: {e}"))?;
+    }
+
     // Redirect stdin to /dev/null so non-interactive commands never hang reading stdin.
     let dev_null = File::open("/dev/null").map_err(|e| format!("failed opening /dev/null: {e}"))?;
     unsafe {
@@ -516,4 +529,68 @@ fn bring_up_loopback() -> Result<(), String> {
         libc::close(sock);
     }
     result
+}
+
+/// Format a minimal global `.gitconfig` containing only `[user]` `name` and/or `email`.
+/// Values are double-quoted with `\` and `"` escaped so `#`, `;`, quotes, and whitespace
+/// are preserved verbatim without risking git config injection.
+pub(crate) fn format_gitconfig(git_name: Option<&str>, git_email: Option<&str>) -> Option<String> {
+    let clean = |s: Option<&str>| -> Option<String> {
+        let trimmed = s?.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+        {
+            return None;
+        }
+        let mut escaped = String::with_capacity(trimmed.len() + 2);
+        escaped.push('"');
+        for ch in trimmed.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                other => escaped.push(other),
+            }
+        }
+        escaped.push('"');
+        Some(escaped)
+    };
+
+    let name = clean(git_name);
+    let email = clean(git_email);
+    if name.is_none() && email.is_none() {
+        return None;
+    }
+
+    let mut out = String::from("[user]\n");
+    if let Some(n) = name {
+        out.push_str(&format!("\tname = {n}\n"));
+    }
+    if let Some(e) = email {
+        out.push_str(&format!("\temail = {e}\n"));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_gitconfig_quotes_and_escapes_user_fields() {
+        assert_eq!(format_gitconfig(None, None), None);
+        assert_eq!(format_gitconfig(Some("   "), Some("")), None);
+        assert_eq!(
+            format_gitconfig(Some("Bad\n[core]"), Some("ok@example.com")),
+            Some("[user]\n\temail = \"ok@example.com\"\n".to_string())
+        );
+        assert_eq!(
+            format_gitconfig(Some(r#"Jane "J" #1 \ Dev"#), Some("jane@example.com")),
+            Some(
+                "[user]\n\tname = \"Jane \\\"J\\\" #1 \\\\ Dev\"\n\temail = \"jane@example.com\"\n"
+                    .to_string()
+            )
+        );
+    }
 }

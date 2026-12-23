@@ -24,6 +24,8 @@ fn default_settings(allow_network: bool, ro_binds: Vec<PathBuf>) -> SandboxSetti
         ro_bind_targets: vec![],
         extra_paths: vec![],
         extra_envs: vec![],
+        git_name: None,
+        git_email: None,
     }
 }
 
@@ -476,4 +478,80 @@ async fn readonly_work_mode_allows_reads_and_blocks_writes_inside_work() {
         "read-only /work unexpectedly allowed creating a file"
     );
     assert!(!ws.path().join("should_fail").exists());
+}
+
+#[tokio::test]
+async fn sandbox_git_identity_writes_minimal_gitconfig_and_respects_repo_local_override() {
+    let ws = TempDir::new().unwrap();
+    let mut settings = default_settings(false, vec![]);
+    settings.git_name = Some("Jane \"J\" #1 Dev".to_string());
+    settings.git_email = Some("jane@example.com".to_string());
+
+    let host = SandboxHost::with_worker_exe(ws.path().to_path_buf(), settings, worker_bin());
+
+    // Skip git-specific assertions only if `git` is not installed on the test machine.
+    let has_git = host
+        .execute_bash(bash("command -v git"), CancellationToken::new())
+        .await
+        .unwrap();
+    if has_git.status != ToolRunStatus::Success {
+        return;
+    }
+
+    // 1. Minimal /tmp/.gitconfig enables `git commit` without repo-local user config.
+    let commit_out = host
+        .execute_bash(
+            bash(
+                "git init -q && \
+                 echo hello > file.txt && \
+                 git add file.txt && \
+                 git commit -q -m 'initial commit' && \
+                 git log -1 --format='%an <%ae>'",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_out.status,
+        ToolRunStatus::Success,
+        "git commit with sandbox git identity failed: {}",
+        commit_out.display_output
+    );
+    assert_eq!(
+        commit_out.display_output.trim(),
+        "Jane \"J\" #1 Dev <jane@example.com>"
+    );
+
+    // 2. Repo-local `.git/config` still takes precedence over `/tmp/.gitconfig`.
+    let local_override = host
+        .execute_bash(
+            bash(
+                "git config user.name 'Repo Local' && \
+                 git config user.email 'local@corp.example' && \
+                 echo world >> file.txt && \
+                 git add file.txt && \
+                 git commit -q -m 'local identity commit' && \
+                 git log -1 --format='%an <%ae>'",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        local_override.status,
+        ToolRunStatus::Success,
+        "git commit with repo-local override failed: {}",
+        local_override.display_output
+    );
+    assert_eq!(
+        local_override.display_output.trim(),
+        "Repo Local <local@corp.example>"
+    );
+
+    // 3. Host-side `detect_host_git_identity` reads effective repo/host identity cleanly.
+    let (detected_name, detected_email) =
+        agent::sandbox::detect_host_git_identity(ws.path());
+    assert_eq!(detected_name.as_deref(), Some("Repo Local"));
+    assert_eq!(detected_email.as_deref(), Some("local@corp.example"));
 }

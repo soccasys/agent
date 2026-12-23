@@ -1,6 +1,6 @@
 pub mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -199,6 +199,8 @@ impl ToolExecutor for SandboxHost {
             ro_bind_targets: self.settings.ro_bind_targets.clone(),
             extra_paths: self.settings.extra_paths.clone(),
             extra_envs: self.settings.extra_envs.clone(),
+            git_name: self.settings.git_name.clone(),
+            git_email: self.settings.git_email.clone(),
         };
         let spec_json = serde_json::to_vec(&spec).expect("SandboxSpec serializes cleanly");
 
@@ -345,6 +347,37 @@ impl ToolExecutor for SandboxHost {
             truncated,
         })
     }
+}
+
+/// Best-effort lookup of the host user's effective `user.name` and `user.email`
+/// for `workspace` (honoring host `~/.gitconfig`, XDG git config, `includeIf` rules,
+/// and repo-local config without exposing host git config files or credentials to the sandbox).
+pub fn detect_host_git_identity(workspace: &Path) -> (Option<String>, Option<String>) {
+    let read_key = |key: &str| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(["config", "--get", key])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let val = String::from_utf8(output.stdout).ok()?;
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    (read_key("user.name"), read_key("user.email"))
 }
 
 enum RunOutcome {

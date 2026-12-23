@@ -194,7 +194,7 @@ flowchart TD
 - **Merged-`/usr` Symlinks, `/sbin` `PATH`, Isolated Loopback & DNS:** System entries (`/usr`, `/etc`, `/bin`, `/sbin`, `/lib`, `/lib64`) preserve symlinks on merged-`/usr` distros (and default container `PATH` includes `/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin` after any configured `extra_paths`); when `allow_network = false`, `bring_up_loopback()` sets `IFF_UP | IFF_RUNNING` on `lo` inside the private `CLONE_NEWNET` namespace via `ioctl(SIOCSIFFLAGS)` so `127.0.0.1`/`::1` and ephemeral `ip`-managed virtual interfaces (`dummy`/`veth`, reset on every call) work without exposing host networking; when `allow_network = true`, resolved `/etc/resolv.conf` contents are captured on the host before `pivot_root` and bind-mounted read-only so `systemd-resolved` symlinks into unmounted `/run` still resolve DNS.
 - **Skill Mounts (`ro_bind_targets`):** Discovered skill host directories bind-mount strictly read-only at `/skills/<id>` (rejecting `..` and `/work` targets), exposing companion files while keeping `$HOME` hidden.
 - **Read-Only Explore Mode (`read_only_work`):** `SandboxHost::into_readonly()` sets `read_only_work = true`, bind-mounting `/work` read-only for the `explore` subagent.
-- **Minimal `/dev`, Container Root Lockdown & Atomic Cleanup:** `/dev` is a minimal `tmpfs` with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, `fd/std*` symlinks, and `/dev/shm`. Container `/` is remounted `MS_RDONLY` after `pivot_root`. Killing PID 1 atomically destroys every descendant in the PID namespace, and the host parent's RAII `TempDir` removes the empty mountpoint on drop.
+- **Minimal `/dev`, Container Root Lockdown, Git Identity & Atomic Cleanup:** `/dev` is a minimal `tmpfs` with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, `fd/std*` symlinks, and `/dev/shm`. Container `/` is remounted `MS_RDONLY` after `pivot_root`. When `git_name` and/or `git_email` are configured (or auto-detected at startup via host `git -C <workspace> config --get user.name`/`user.email`), the worker writes a minimal escaped `/tmp/.gitconfig` containing only `[user]` `name`/`email` so `git commit` works while repo-local `.git/config` still takes precedence and host `~/.gitconfig` remains hidden. Killing PID 1 atomically destroys every descendant in the PID namespace, and the host parent's RAII `TempDir` removes the empty mountpoint on drop.
 - **Bounded Output Capture:** Host reads merged stdout/stderr asynchronously up to `output_limit` bytes (default 256 KiB; hard ceiling 1 MiB); overflow kills the worker immediately and keeps the leading 50 lines. Outputs within the byte cap exceeding `max_lines` (default 1,000) are middle-truncated keeping leading `max_lines - 50` and trailing `50` lines.
 
 ---
@@ -327,7 +327,7 @@ All TUI margins, paddings, gutters, and block gaps live in `src/tui/layout.rs` a
 
 ### 9.1 Precedence Order
 
-1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--git-name`, `--git-email`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`)
 2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
 3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
@@ -364,6 +364,8 @@ max_output_bytes = 1048576              # 1 MiB hard ceiling on model-requested 
 ro_binds = []                           # Optional host paths mounted RO (e.g. ["~/.cargo", "~/.rustup"])
 extra_paths = []                        # Optional PATH prefixes inside container
 extra_envs = []                         # Optional "KEY=VALUE" entries injected into container env
+# git_name = "Your Name"                # Optional override; defaults to host `git config user.name`
+# git_email = "you@example.com"         # Optional override; defaults to host `git config user.email`
 
 [webfetch]
 enabled = true                          # Set false to disable host webfetch tool
@@ -396,6 +398,8 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_MODEL` | `llm.model` | Explicit model ID |
 | `AGENT_VISION` | `llm.vision` | `true`/`1` or `false`/`0` overrides vision tool enablement |
 | `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking in `bash` |
+| `AGENT_GIT_NAME` | `sandbox.git_name` | Git author/committer name for sandbox `/tmp/.gitconfig` |
+| `AGENT_GIT_EMAIL` | `sandbox.git_email` | Git author/committer email for sandbox `/tmp/.gitconfig` |
 | `AGENT_MAX_TURNS` | `agent.max_turns` | Non-negative integer (`0` = unlimited) |
 | `AGENT_WEBFETCH_PROXY` | `webfetch.proxy` | External HTTP/HTTPS proxy URL |
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |

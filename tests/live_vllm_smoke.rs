@@ -43,6 +43,8 @@ async fn live_vllm_model_discovery_and_sandboxed_bash_roundtrip() {
             ro_bind_targets: vec![],
             extra_paths: vec![],
             extra_envs: vec![],
+            git_name: None,
+            git_email: None,
         },
         PathBuf::from(env!("CARGO_BIN_EXE_agent")),
     ));
@@ -141,6 +143,8 @@ async fn live_vllm_vision_auto_discovery_and_read_image_roundtrip() {
             ro_bind_targets: vec![],
             extra_paths: vec![],
             extra_envs: vec![],
+            git_name: None,
+            git_email: None,
         },
         PathBuf::from(env!("CARGO_BIN_EXE_agent")),
     ));

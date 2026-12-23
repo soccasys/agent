@@ -105,6 +105,8 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--ro-bind <PATH>` | Additional host path mounted read-only inside the sandbox (repeatable) |
 | `--extra-path <DIR>` | Extra directory prepended to container `PATH` (repeatable) |
 | `--extra-env <KEY=VALUE>` | Extra environment variable injected into container (repeatable) |
+| `--git-name <NAME>` | Git author/committer name inside the sandbox (`AGENT_GIT_NAME`; defaults to host `git config user.name` for the workspace) |
+| `--git-email <EMAIL>` | Git author/committer email inside the sandbox (`AGENT_GIT_EMAIL`; defaults to host `git config user.email` for the workspace) |
 | `--skills-dir <PATH>` | Additional skills directory to scan for `<id>/SKILL.md` (repeatable; also `AGENT_SKILLS_DIRS` or TOML `skills.paths`) |
 | `--reasoning-expanded [true\|false]` | Start with reasoning blocks expanded (default: `false`) |
 | `--resume [SESSION_ID]`, `-r` | Resume a saved session for this workspace (omit ID to resume the latest idle session) |
@@ -152,6 +154,8 @@ max_output_bytes = 1048576
 ro_binds = ["~/.cargo", "~/.rustup"]
 extra_paths = ["/home/user/.cargo/bin"]
 extra_envs = []
+# git_name = "Your Name"       # omit to auto-detect from host `git config user.name`
+# git_email = "you@example.com" # omit to auto-detect from host `git config user.email`
 
 [webfetch]
 enabled = true
