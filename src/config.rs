@@ -18,7 +18,6 @@ use crate::webfetch::{
 };
 
 pub const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1";
-pub const DEFAULT_MAX_TURNS: usize = 20;
 pub const DEFAULT_COMPACT_THRESHOLD_RATIO: f64 = 0.75;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_MAX_TIMEOUT_SECS: u64 = 600;
@@ -118,7 +117,7 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub max_tokens: Option<u32>,
 
-    /// Maximum consecutive tool-call turns per user prompt
+    /// Optional maximum consecutive tool-call turns per user prompt (unlimited when omitted or 0)
     #[arg(long, global = true)]
     pub max_turns: Option<usize>,
 
@@ -317,7 +316,7 @@ pub struct LlmConfig {
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
     pub subagent_max_turns: Option<usize>,
@@ -455,12 +454,7 @@ impl AppConfig {
             .max_turns
             .or(env_max_turns)
             .or(file.agent.max_turns)
-            .unwrap_or(DEFAULT_MAX_TURNS);
-        if max_turns == 0 {
-            return Err(ConfigError::Validation(
-                "agent.max_turns must be at least 1".to_string(),
-            ));
-        }
+            .filter(|&n| n > 0);
 
         let max_context_tokens = cli.max_context_tokens.or(file.agent.max_context_tokens);
         if let Some(0) = max_context_tokens {
@@ -972,7 +966,7 @@ reasoning_expanded = true
         assert_eq!(cfg.llm.model.as_deref(), Some("env-model"));
         assert_eq!(cfg.llm.api_key.as_deref(), Some("toml-key"));
         assert_eq!(cfg.llm.temperature, Some(0.5));
-        assert_eq!(cfg.agent.max_turns, 15);
+        assert_eq!(cfg.agent.max_turns, Some(15));
         assert!(!cfg.sandbox.allow_network);
         assert_eq!(
             cfg.sandbox.ro_binds,
@@ -999,11 +993,55 @@ reasoning_expanded = true
         assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
 
         let cli = CliArgs {
-            max_turns: Some(0),
+            max_tokens: Some(0),
             workspace: Some(dir.path().to_path_buf()),
             ..Default::default()
         };
         assert!(AppConfig::load_with_env(&cli, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn max_turns_defaults_to_unlimited_and_zero_overrides_config_cap() {
+        let dir = TempDir::new().unwrap();
+
+        // Omitted everywhere -> None (unlimited)
+        let cli_default = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_default = AppConfig::load_with_env(&cli_default, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_default.agent.max_turns, None);
+
+        // Configured cap in TOML -> Some(20), overridden to unlimited by --max-turns 0 or AGENT_MAX_TURNS=0
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(&cfg_file, "[agent]\nmax_turns = 20\n").unwrap();
+
+        let cli_toml = CliArgs {
+            config: Some(cfg_file.clone()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_toml = AppConfig::load_with_env(&cli_toml, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_toml.agent.max_turns, Some(20));
+
+        let cli_zero = CliArgs {
+            config: Some(cfg_file.clone()),
+            max_turns: Some(0),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let cfg_zero = AppConfig::load_with_env(&cli_zero, dir.path(), |_| None).unwrap();
+        assert_eq!(cfg_zero.agent.max_turns, None);
+
+        let cfg_env_zero = AppConfig::load_with_env(&cli_toml, dir.path(), |k| {
+            if k == "AGENT_MAX_TURNS" {
+                Some("0".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(cfg_env_zero.agent.max_turns, None);
     }
 
     #[test]

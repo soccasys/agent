@@ -343,7 +343,7 @@ temperature = 0.2                       # Optional float [0.0, 2.0]
 max_tokens = 8192                       # Optional completion cap
 
 [agent]
-max_turns = 20                          # Max consecutive tool-call loops per prompt
+# max_turns = 20                        # Optional max consecutive tool-call loops per prompt (unlimited when omitted or 0)
 # max_context_tokens = 262144           # Optional override; defaults to vLLM max_model_len
 compact_threshold_ratio = 0.75          # Auto-compact trigger ratio [0.2, 0.95]
 # subagent_max_turns = 15               # Optional cap for explore subagent (unlimited when omitted)
@@ -394,7 +394,7 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_MODEL` | `llm.model` | Explicit model ID |
 | `AGENT_VISION` | `llm.vision` | `true`/`1` or `false`/`0` overrides vision tool enablement |
 | `AGENT_ALLOW_NETWORK` | `sandbox.allow_network` | `true`/`1` enables host networking in `bash` |
-| `AGENT_MAX_TURNS` | `agent.max_turns` | Positive integer |
+| `AGENT_MAX_TURNS` | `agent.max_turns` | Non-negative integer (`0` = unlimited) |
 | `AGENT_WEBFETCH_PROXY` | `webfetch.proxy` | External HTTP/HTTPS proxy URL |
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
 | `AGENT_SESSION_SAVE` | `session.enabled` | `true`/`1` or `false`/`0` (`--no-save` / `--resume` override) |

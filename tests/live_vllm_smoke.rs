@@ -55,7 +55,7 @@ async fn live_vllm_model_discovery_and_sandboxed_bash_roundtrip() {
             default_system_prompt(false),
             Some(0.0),
             Some(1024),
-            5,
+            Some(5),
             false,
         ),
     );
@@ -154,7 +154,7 @@ async fn live_vllm_vision_auto_discovery_and_read_image_roundtrip() {
         default_system_prompt(false),
         Some(0.0),
         Some(512),
-        5,
+        Some(5),
         false,
     );
     opts.vision_enabled = info.supports_vision.unwrap_or(false);

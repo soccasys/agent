@@ -96,7 +96,7 @@ cargo test --test live_vllm_smoke -- --ignored --nocapture
 | `--system-prompt <TEXT>` | Custom system prompt override |
 | `--temperature <FLOAT>` | Sampling temperature in `[0.0, 2.0]` |
 | `--max-tokens <INT>` | Maximum completion tokens per request |
-| `--max-turns <INT>` | Maximum consecutive tool-call turns per prompt (default: `20`) |
+| `--max-turns <INT>` | Optional max consecutive tool-call turns per prompt (unlimited when omitted or `0`) |
 | `--max-context-tokens <INT>` | Context token budget for auto-compaction (defaults to vLLM `max_model_len`) |
 | `--subagent-max-turns <INT>` | Optional turn limit for a read-only `explore` subagent call (unlimited by default) |
 | `--webfetch-proxy <URL>` | Optional HTTP/HTTPS proxy URL for `webfetch` (`AGENT_WEBFETCH_PROXY`) |
@@ -133,7 +133,7 @@ base_url = "http://192.168.1.8:8000/v1"
 # max_tokens = 8192
 
 [agent]
-max_turns = 20
+# max_turns = 20                 # optional; omit or set to 0 for unlimited turns
 # max_context_tokens = 262144  # omit to use vLLM's advertised max_model_len
 compact_threshold_ratio = 0.75
 # subagent_max_turns = 15      # optional; omit for unlimited explore turns

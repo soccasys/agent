@@ -197,7 +197,7 @@ pub struct AgentOptions {
     pub system_prompt: String,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     pub allow_network: bool,
     pub max_context_tokens: Option<u64>,
     pub compact_threshold_ratio: f64,
@@ -213,7 +213,7 @@ impl AgentOptions {
         system_prompt: String,
         temperature: Option<f32>,
         max_tokens: Option<u32>,
-        max_turns: usize,
+        max_turns: Option<usize>,
         allow_network: bool,
     ) -> Self {
         Self {
@@ -984,7 +984,51 @@ impl Agent {
         let mut total_stream_time = Duration::ZERO;
         let mut auto_compact_failed_this_turn = false;
 
-        for iteration in 0..self.options.max_turns {
+        for iteration in 0usize.. {
+            if let Some(limit) = self.options.max_turns
+                && iteration >= limit
+            {
+                let elapsed = turn_started.elapsed();
+                let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
+                self.persist_record(
+                    &SessionRecord::Notice {
+                        kind: SessionNoticeKind::Warning,
+                        text: format!(
+                            "Reached max agentic tool turns ({limit}). Inspect progress or send a follow-up prompt."
+                        ),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnUsage {
+                        prompt_tokens: last_step_prompt_tokens,
+                        completion_tokens: last_step_completion_tokens,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        tokens_per_sec: tps,
+                        step_tokens_per_sec: last_step_tps,
+                        model: self.options.model.clone(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::MaxTurns,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::MaxTurnsReached(limit)).await;
+                emit_usage(
+                    events,
+                    last_step_prompt_tokens,
+                    last_step_completion_tokens,
+                    elapsed,
+                    tps,
+                )
+                .await;
+                let _ = events.send(AgentEvent::TurnFinished).await;
+                return;
+            }
             if cancel.is_cancelled() {
                 self.persist_record(
                     &SessionRecord::Notice {
@@ -1515,15 +1559,16 @@ impl Agent {
                 return;
             }
 
-            if iteration + 1 >= self.options.max_turns {
+            if let Some(limit) = self.options.max_turns
+                && iteration + 1 >= limit
+            {
                 let elapsed = turn_started.elapsed();
                 let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
                 self.persist_record(
                     &SessionRecord::Notice {
                         kind: SessionNoticeKind::Warning,
                         text: format!(
-                            "Reached max agentic tool turns ({}). Inspect progress or send a follow-up prompt.",
-                            self.options.max_turns
+                            "Reached max agentic tool turns ({limit}). Inspect progress or send a follow-up prompt."
                         ),
                     },
                     Some(events),
@@ -1546,9 +1591,7 @@ impl Agent {
                     },
                     Some(events),
                 );
-                let _ = events
-                    .send(AgentEvent::MaxTurnsReached(self.options.max_turns))
-                    .await;
+                let _ = events.send(AgentEvent::MaxTurnsReached(limit)).await;
                 emit_usage(
                     events,
                     last_step_prompt_tokens,
@@ -1561,8 +1604,6 @@ impl Agent {
                 return;
             }
         }
-
-        let _ = events.send(AgentEvent::TurnFinished).await;
     }
 
     async fn execute_single_tool(
@@ -2646,7 +2687,14 @@ mod tests {
     }
 
     fn test_opts(max_turns: usize) -> AgentOptions {
-        AgentOptions::basic("test-model".into(), "sys".into(), None, None, max_turns, false)
+        AgentOptions::basic(
+            "test-model".into(),
+            "sys".into(),
+            None,
+            None,
+            Some(max_turns),
+            false,
+        )
     }
 
     #[tokio::test]
@@ -2796,6 +2844,50 @@ mod tests {
             }
         }
         assert!(saw_limit);
+    }
+
+    #[tokio::test]
+    async fn unlimited_max_turns_runs_past_twenty_steps_without_halting() {
+        let mut responses: Vec<Vec<Result<StreamDelta, LlmError>>> = (1..=25)
+            .map(|n| {
+                vec![Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some(format!("call_step_{n}")),
+                    name: Some("bash".into()),
+                    arguments: Some(format!(r#"{{"command":"echo step {n}"}}"#)),
+                })]
+            })
+            .collect();
+        responses.push(vec![Ok(StreamDelta::Content(
+            "Completed all 25 steps.".into(),
+        ))]);
+
+        let llm = Arc::new(ScriptedLlm::new(responses));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let opts = AgentOptions::basic("test-model".into(), "sys".into(), None, None, None, false);
+        let mut agent = Agent::new(llm, tools, opts);
+        let (tx, mut rx) = mpsc::channel(256);
+        agent
+            .run_turn("run long task".into(), CancellationToken::new(), &tx)
+            .await;
+
+        assert!(is_history_structurally_valid(agent.messages()));
+        let mut tool_finished = 0usize;
+        let mut saw_limit = false;
+        let mut final_content = String::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::ToolFinished { .. } => tool_finished += 1,
+                AgentEvent::MaxTurnsReached(_) => saw_limit = true,
+                AgentEvent::ContentDelta(c) => final_content.push_str(&c),
+                _ => {}
+            }
+        }
+        assert_eq!(tool_finished, 25);
+        assert!(!saw_limit);
+        assert_eq!(final_content, "Completed all 25 steps.");
     }
 
     struct MockPrompter {
