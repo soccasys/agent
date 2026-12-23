@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -141,7 +142,7 @@ impl WorkspaceFsTools {
             };
         }
 
-        let bytes = match fs::read(&resolved) {
+        let bytes = match read_bytes_nofollow(&resolved) {
             Ok(b) => b,
             Err(err) => {
                 return FileToolOutput {
@@ -255,8 +256,20 @@ impl WorkspaceFsTools {
             };
         }
 
+        let file = match open_read_nofollow(&resolved) {
+            Ok(f) => f,
+            Err(err) => {
+                return ImageToolOutput {
+                    llm_output: format!("Error reading image '{}': {err}", args.path),
+                    summary: format!("read_image {}", args.path),
+                    attachment: None,
+                    is_error: true,
+                };
+            }
+        };
+
         // Enforce raw input file byte cap before reading into host memory (NFR-3).
-        let meta = match fs::metadata(&resolved) {
+        let meta = match file.metadata() {
             Ok(m) => m,
             Err(err) => {
                 return ImageToolOutput {
@@ -281,17 +294,31 @@ impl WorkspaceFsTools {
             };
         }
 
-        let bytes = match fs::read(&resolved) {
-            Ok(b) => b,
-            Err(err) => {
-                return ImageToolOutput {
-                    llm_output: format!("Error reading image '{}': {err}", args.path),
-                    summary: format!("read_image {}", args.path),
-                    attachment: None,
-                    is_error: true,
-                };
-            }
-        };
+        let mut bytes =
+            Vec::with_capacity(meta.len().min(limits.max_input_bytes as u64) as usize);
+        if let Err(err) = file
+            .take(limits.max_input_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+        {
+            return ImageToolOutput {
+                llm_output: format!("Error reading image '{}': {err}", args.path),
+                summary: format!("read_image {}", args.path),
+                attachment: None,
+                is_error: true,
+            };
+        }
+        if bytes.len() > limits.max_input_bytes {
+            return ImageToolOutput {
+                llm_output: format!(
+                    "Error: image '{}' exceeds the maximum allowed input size of {}.",
+                    args.path,
+                    format_human_bytes(limits.max_input_bytes)
+                ),
+                summary: format!("read_image {} (too large)", args.path),
+                attachment: None,
+                is_error: true,
+            };
+        }
 
         match encode_image_attachment(args.path.clone(), &bytes, limits, args.detail) {
             Ok(attachment) => {
@@ -345,7 +372,7 @@ impl WorkspaceFsTools {
             }
         };
 
-        let original = match fs::read_to_string(&resolved) {
+        let original = match read_to_string_nofollow(&resolved) {
             Ok(s) => s,
             Err(err) => {
                 return FileToolOutput {
@@ -387,7 +414,7 @@ impl WorkspaceFsTools {
             original.replacen(&args.old_string, &args.new_string, 1)
         };
 
-        if let Err(err) = fs::write(&resolved, &updated) {
+        if let Err(err) = write_bytes_nofollow(&resolved, updated.as_bytes(), false) {
             return FileToolOutput {
                 llm_output: format!("Error writing '{}': {err}", args.path),
                 summary: format!("edit {}", args.path),
@@ -422,19 +449,44 @@ impl WorkspaceFsTools {
             }
         };
 
-        let previous = fs::read_to_string(&resolved).ok();
-        if let Some(parent) = resolved.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            return FileToolOutput {
-                llm_output: format!("Error creating parent directories for '{}': {err}", args.path),
-                summary: format!("write {}", args.path),
-                diff_preview: None,
-                is_error: true,
-            };
+        let previous = read_to_string_nofollow(&resolved).ok();
+        if let Some(parent) = resolved.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                return FileToolOutput {
+                    llm_output: format!("Error creating parent directories for '{}': {err}", args.path),
+                    summary: format!("write {}", args.path),
+                    diff_preview: None,
+                    is_error: true,
+                };
+            }
+            match fs::canonicalize(parent) {
+                Ok(canon_parent) if canon_parent.starts_with(&self.workspace) => {}
+                Ok(_) => {
+                    return FileToolOutput {
+                        llm_output: format!(
+                            "Error writing '{}': parent directory resolves outside workspace root via symlink",
+                            args.path
+                        ),
+                        summary: format!("write {}", args.path),
+                        diff_preview: None,
+                        is_error: true,
+                    };
+                }
+                Err(err) => {
+                    return FileToolOutput {
+                        llm_output: format!(
+                            "Error verifying parent directory for '{}': {err}",
+                            args.path
+                        ),
+                        summary: format!("write {}", args.path),
+                        diff_preview: None,
+                        is_error: true,
+                    };
+                }
+            }
         }
 
-        if let Err(err) = fs::write(&resolved, &args.content) {
+        if let Err(err) = write_bytes_nofollow(&resolved, args.content.as_bytes(), true) {
             return FileToolOutput {
                 llm_output: format!("Error writing '{}': {err}", args.path),
                 summary: format!("write {}", args.path),
@@ -626,14 +678,25 @@ impl WorkspaceFsTools {
 
         for entry in walker.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            let Some(ft) = entry
+                .file_type()
+                .or_else(|| fs::symlink_metadata(path).ok().map(|m| m.file_type()))
+            else {
                 continue;
-            }
-            if let Some(meta) = entry.metadata().ok()
-                && meta.len() > MAX_GREP_FILE_BYTES
-            {
+            };
+            let target = if ft.is_symlink() {
+                let Ok(canon) = fs::canonicalize(path) else {
+                    continue;
+                };
+                if !canon.starts_with(&self.workspace) {
+                    continue;
+                }
+                canon
+            } else if ft.is_file() {
+                path.to_path_buf()
+            } else {
                 continue;
-            }
+            };
             if let Some(matcher) = &include_matcher {
                 let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 let rel = path.strip_prefix(&self.workspace).unwrap_or(path);
@@ -642,9 +705,24 @@ impl WorkspaceFsTools {
                 }
             }
 
-            let Ok(bytes) = fs::read(path) else {
+            let Ok(file) = open_read_nofollow(&target) else {
                 continue;
             };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            if file
+                .take(MAX_GREP_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > MAX_GREP_FILE_BYTES
+            {
+                continue;
+            }
             if is_probably_binary(&bytes) {
                 continue;
             }
@@ -755,43 +833,112 @@ impl WorkspaceFsTools {
             ));
         }
 
-        if allow_missing && !cleaned.exists() {
-            // Canonicalize the deepest existing ancestor to defeat symlink escapes.
-            let mut ancestor = cleaned.as_path();
-            let mut suffix_parts = Vec::new();
-            while !ancestor.exists() {
-                if let Some(name) = ancestor.file_name() {
-                    suffix_parts.push(name.to_os_string());
+        // Use symlink_metadata (lstat) so dangling symlinks are detected as existing
+        // entries rather than treated as missing paths that fs::write would follow.
+        match fs::symlink_metadata(&cleaned) {
+            Ok(meta) => {
+                let canonical = fs::canonicalize(&cleaned).map_err(|e| {
+                    if meta.file_type().is_symlink() {
+                        format!("path '{raw}' traverses an unresolvable symlink ({e})")
+                    } else {
+                        format!("cannot resolve '{raw}': {e}")
+                    }
+                })?;
+                if !canonical.starts_with(&self.workspace) {
+                    return Err(format!(
+                        "path '{}' resolves outside workspace root via symlink",
+                        raw
+                    ));
                 }
-                ancestor = ancestor
-                    .parent()
-                    .ok_or_else(|| "path has no existing ancestor".to_string())?;
+                Ok(canonical)
             }
-            let canon_ancestor = fs::canonicalize(ancestor)
-                .map_err(|e| format!("cannot resolve ancestor '{}': {e}", ancestor.display()))?;
-            if !canon_ancestor.starts_with(&self.workspace) {
-                return Err(format!(
-                    "path '{}' resolves outside workspace root via symlink",
-                    raw
-                ));
+            Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => {
+                // Walk upward with lstat to the deepest existing ancestor (including any
+                // symlink) and canonicalize it to defeat both live and dangling symlink escapes.
+                let mut ancestor = cleaned.as_path();
+                let mut suffix_parts = Vec::new();
+                loop {
+                    match fs::symlink_metadata(ancestor) {
+                        Ok(meta) => {
+                            let canon_ancestor = fs::canonicalize(ancestor).map_err(|err| {
+                                if meta.file_type().is_symlink() {
+                                    format!(
+                                        "path '{raw}' traverses an unresolvable symlink ({err})"
+                                    )
+                                } else {
+                                    format!(
+                                        "cannot resolve ancestor '{}': {err}",
+                                        ancestor.display()
+                                    )
+                                }
+                            })?;
+                            if !canon_ancestor.starts_with(&self.workspace) {
+                                return Err(format!(
+                                    "path '{}' resolves outside workspace root via symlink",
+                                    raw
+                                ));
+                            }
+                            let mut final_path = canon_ancestor;
+                            for part in suffix_parts.into_iter().rev() {
+                                final_path.push(part);
+                            }
+                            return Ok(final_path);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let Some(name) = ancestor.file_name() else {
+                                return Err("path has no existing ancestor".to_string());
+                            };
+                            suffix_parts.push(name.to_os_string());
+                            ancestor = ancestor
+                                .parent()
+                                .ok_or_else(|| "path has no existing ancestor".to_string())?;
+                        }
+                        Err(err) => {
+                            return Err(format!("cannot resolve '{raw}': {err}"));
+                        }
+                    }
+                }
             }
-            let mut final_path = canon_ancestor;
-            for part in suffix_parts.into_iter().rev() {
-                final_path.push(part);
-            }
-            return Ok(final_path);
+            Err(e) => Err(format!("cannot resolve '{raw}': {e}")),
         }
-
-        let canonical =
-            fs::canonicalize(&cleaned).map_err(|e| format!("cannot resolve '{raw}': {e}"))?;
-        if !canonical.starts_with(&self.workspace) {
-            return Err(format!(
-                "path '{}' resolves outside workspace root via symlink",
-                raw
-            ));
-        }
-        Ok(canonical)
     }
+}
+
+fn open_read_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn read_bytes_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = open_read_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let mut file = open_read_nofollow(path)?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+fn write_bytes_nofollow(path: &Path, bytes: &[u8], create: bool) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(create).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -1254,5 +1401,148 @@ mod tests {
         });
         assert!(rf.is_error);
         assert!(rf.llm_output.contains("read_image"));
+    }
+
+    #[test]
+    fn symlink_escape_guards_for_write_edit_and_grep() {
+        let ws = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+
+        let outside_existing = outside.path().join("secret.txt");
+        fs::write(&outside_existing, "top-secret-token\n").unwrap();
+        let outside_new = outside.path().join("created_via_dangling.txt");
+        let outside_missing_dir = outside.path().join("missing_dir");
+
+        // 1. Dangling file symlink pointing outside the workspace
+        symlink(&outside_new, ws.path().join("dangling_escape")).unwrap();
+        // 2. Dangling directory symlink pointing outside the workspace
+        symlink(&outside_missing_dir, ws.path().join("dangling_dir")).unwrap();
+        // 3. Live directory symlink pointing outside the workspace
+        symlink(outside.path(), ws.path().join("outside_dir")).unwrap();
+        // 4. Live file symlink pointing outside the workspace
+        symlink(&outside_existing, ws.path().join("outside_file.txt")).unwrap();
+        // 5. Symlink loop inside the workspace
+        symlink(ws.path().join("loop_link"), ws.path().join("loop_link")).unwrap();
+
+        // 6. Legitimate symlinks staying inside the workspace
+        fs::create_dir_all(ws.path().join("real_dir")).unwrap();
+        fs::write(ws.path().join("real_dir/inside.txt"), "inside-value\n").unwrap();
+        symlink(ws.path().join("real_dir"), ws.path().join("in_dir_link")).unwrap();
+        symlink(
+            ws.path().join("real_dir/inside.txt"),
+            ws.path().join("in_file_link.txt"),
+        )
+        .unwrap();
+
+        let tools = WorkspaceFsTools::new(ws.path().to_path_buf(), Arc::new(SkillRegistry::empty()));
+
+        // Dangling file symlink must NOT be followed by write_file
+        let w1 = tools.write_file(WriteFileArgs {
+            path: "dangling_escape".into(),
+            content: "escaped!".into(),
+        });
+        assert!(w1.is_error, "expected dangling symlink write to fail");
+        assert!(!outside_new.exists(), "outside file must not be created");
+
+        // Dangling directory symlink must NOT be traversed by write_file
+        let w2 = tools.write_file(WriteFileArgs {
+            path: "dangling_dir/nested/pwn.txt".into(),
+            content: "escaped!".into(),
+        });
+        assert!(w2.is_error, "expected dangling dir symlink write to fail");
+        assert!(!outside_missing_dir.exists());
+
+        // Live outside directory symlink must NOT allow creating new files or subdirs
+        let w3 = tools.write_file(WriteFileArgs {
+            path: "outside_dir/new_file.txt".into(),
+            content: "escaped!".into(),
+        });
+        assert!(w3.is_error, "expected outside dir symlink write to fail");
+        assert!(!outside.path().join("new_file.txt").exists());
+
+        let w4 = tools.write_file(WriteFileArgs {
+            path: "outside_dir/sub/new_file.txt".into(),
+            content: "escaped!".into(),
+        });
+        assert!(w4.is_error, "expected outside dir nested write to fail");
+        assert!(!outside.path().join("sub").exists());
+
+        // Live outside file symlink must NOT be overwritten or edited
+        let w5 = tools.write_file(WriteFileArgs {
+            path: "outside_file.txt".into(),
+            content: "overwritten!".into(),
+        });
+        assert!(w5.is_error, "expected outside file symlink write to fail");
+        let e1 = tools.edit_file(EditFileArgs {
+            path: "outside_file.txt".into(),
+            old_string: "top-secret-token".into(),
+            new_string: "pwned".into(),
+            replace_all: false,
+        });
+        assert!(e1.is_error, "expected outside file symlink edit to fail");
+        assert_eq!(fs::read_to_string(&outside_existing).unwrap(), "top-secret-token\n");
+
+        // Symlink loop must fail cleanly
+        let w6 = tools.write_file(WriteFileArgs {
+            path: "loop_link".into(),
+            content: "loop".into(),
+        });
+        assert!(w6.is_error);
+        let w7 = tools.write_file(WriteFileArgs {
+            path: "loop_link/child.txt".into(),
+            content: "loop".into(),
+        });
+        assert!(w7.is_error);
+
+        // grep must NOT leak content from symlinks pointing outside the workspace
+        let gr = tools.grep(GrepArgs {
+            pattern: "top-secret-token".into(),
+            path: None,
+            include: None,
+            case_sensitive: true,
+            literal: true,
+            limit: None,
+        });
+        assert!(!gr.is_error);
+        assert!(
+            gr.llm_output.starts_with("No matches found"),
+            "grep leaked outside symlink target: {}",
+            gr.llm_output
+        );
+        assert!(!gr.llm_output.contains("outside_file.txt"));
+
+        // Legitimate in-workspace symlinks continue to work cleanly
+        let ok_write = tools.write_file(WriteFileArgs {
+            path: "in_dir_link/created_inside.txt".into(),
+            content: "ok-inside\n".into(),
+        });
+        assert!(!ok_write.is_error, "{}", ok_write.llm_output);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("real_dir/created_inside.txt")).unwrap(),
+            "ok-inside\n"
+        );
+
+        let ok_edit = tools.edit_file(EditFileArgs {
+            path: "in_file_link.txt".into(),
+            old_string: "inside-value".into(),
+            new_string: "updated-inside-value".into(),
+            replace_all: false,
+        });
+        assert!(!ok_edit.is_error, "{}", ok_edit.llm_output);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("real_dir/inside.txt")).unwrap(),
+            "updated-inside-value\n"
+        );
+
+        let ok_grep = tools.grep(GrepArgs {
+            pattern: "updated-inside-value".into(),
+            path: None,
+            include: None,
+            case_sensitive: true,
+            literal: true,
+            limit: None,
+        });
+        assert!(!ok_grep.is_error);
+        assert!(ok_grep.llm_output.contains("updated-inside-value"));
     }
 }
