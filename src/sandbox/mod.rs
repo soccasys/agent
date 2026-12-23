@@ -77,7 +77,7 @@ pub fn bash_tool_definition_with_mode(allow_network: bool, read_only_work: bool)
     let net = if allow_network {
         "Outbound network access is enabled."
     } else {
-        "Outbound network access is disabled (offline)."
+        "Outbound network access is disabled (offline), with a fresh isolated network namespace per call (loopback 127.0.0.1/::1 UP by default and CAP_NET_ADMIN for ephemeral virtual interfaces such as dummy/veth via `ip`; network state resets on every call)."
     };
     let work_mode = if read_only_work {
         "with the project directory mounted READ-ONLY at /work (all write attempts to /work fail with Permission Denied/EROFS)"

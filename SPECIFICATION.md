@@ -82,10 +82,10 @@ stateDiagram-v2
 - **FR-13 (Filesystem Isolation Boundary):** Inside the container:
   - The configured project root is bind-mounted at `/work` with read-write permissions.
   - An ephemeral in-memory `/tmp` is mounted writable for the duration of that single command.
-  - Essential host system directories (`/bin`, `/lib`, `/lib64`, `/usr`, `/etc`) are bind-mounted strictly **read-only**.
+  - Essential host system directories (`/bin`, `/sbin`, `/lib`, `/lib64`, `/usr`, `/etc`) are bind-mounted strictly **read-only** (preserving merged-`/usr` symlinks), with `/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin` in the default container `PATH`.
   - Optional user-configured host directories (such as local language toolchains in `~/.cargo` or `~/.rustup`) may be bind-mounted **read-only** when explicitly configured, along with optional `PATH` additions.
   - All other host paths—including the user's `$HOME`, credentials, SSH keys, and unrelated repositories—are absent and inaccessible from inside the container.
-- **FR-14 (Offline-By-Default Network Isolation):** By default, the sandboxed container has no external network access (preventing unintended data exfiltration or surprise network calls). Users may explicitly opt in to host network access via a CLI flag or configuration setting when a workflow requires outbound connectivity (e.g., fetching dependencies).
+- **FR-14 (Offline-By-Default Network Isolation):** By default, each sandboxed container runs in a fresh isolated network namespace with no external or host network access (preventing unintended data exfiltration or surprise network calls), while bringing the container-local loopback interface (`lo`: `127.0.0.1`/`::1`) `UP` automatically and preserving `CAP_NET_ADMIN` inside the isolated namespace so local client/server tests and ephemeral virtual interfaces (`dummy`/`veth`) work out of the box and reset cleanly on every call. Users may explicitly opt in to host network access via a CLI flag or configuration setting when a workflow requires outbound connectivity (e.g., fetching dependencies).
 - **FR-15 (Execution Limits, Process Cleanup & Output Truncation):**
   - Every command enforces a wall-clock timeout (default: 120 seconds) and a combined stdout/stderr volume limit (default: 256 KiB).
   - Exceeding the timeout, exceeding the byte cap, or cancelling the turn must terminate the entire sandboxed process tree (including any spawned subshells or background jobs).

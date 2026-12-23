@@ -178,6 +178,101 @@ async fn default_sandbox_blocks_network_connections() {
 }
 
 #[tokio::test]
+async fn offline_sandbox_enables_isolated_loopback_and_sbin_path() {
+    let ws = TempDir::new().unwrap();
+    let host = SandboxHost::with_worker_exe(
+        ws.path().to_path_buf(),
+        default_settings(false, vec![]),
+        worker_bin(),
+    );
+
+    // 1. Verify /sbin and /usr/sbin are in PATH and /sbin exists in container.
+    let path_out = host
+        .execute_bash(
+            bash("echo \"PATH=$PATH\" && test -e /sbin"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        path_out.status,
+        ToolRunStatus::Success,
+        "sbin path check failed: {}",
+        path_out.display_output
+    );
+    assert!(
+        path_out.display_output.contains("/usr/sbin") && path_out.display_output.contains("/sbin"),
+        "expected /usr/sbin and /sbin in PATH, got: {}",
+        path_out.display_output
+    );
+
+    // 2. Verify private loopback (lo) is UP by default inside the isolated netns.
+    //    `/proc/net/fib_trie` only lists 127.0.0.1 LOCAL once `lo` is UP.
+    let lo_check = host
+        .execute_bash(
+            bash(
+                "grep -q '127.0.0.1' /proc/net/fib_trie && \
+                 if command -v ip >/dev/null 2>&1; then ip -o link show lo; fi && \
+                 if command -v python3 >/dev/null 2>&1; then \
+                   python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); p=s.getsockname()[1]; c=socket.create_connection((\"127.0.0.1\",p),timeout=2); a,_=s.accept(); c.sendall(b\"lo-ok\"); assert a.recv(16)==b\"lo-ok\"; print(\"py-lo-ok\")'; \
+                 fi",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lo_check.status,
+        ToolRunStatus::Success,
+        "isolated loopback check failed: {}",
+        lo_check.display_output
+    );
+    if lo_check.display_output.contains("lo:") {
+        assert!(
+            lo_check.display_output.contains("UP"),
+            "expected lo interface to be UP, got: {}",
+            lo_check.display_output
+        );
+    }
+
+    // 3. Verify ephemeral virtual interfaces (veth) can be created via `ip` and reset per call.
+    let has_ip = host
+        .execute_bash(bash("command -v ip"), CancellationToken::new())
+        .await
+        .unwrap();
+    if has_ip.status == ToolRunStatus::Success {
+        let create_veth = host
+            .execute_bash(
+                bash(
+                    "ip link add veth0 type veth peer name veth1 && \
+                     ip link set veth0 up && ip link set veth1 up && \
+                     ip -o link show veth0",
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            create_veth.status,
+            ToolRunStatus::Success,
+            "veth creation failed inside isolated netns: {}",
+            create_veth.display_output
+        );
+        assert!(create_veth.display_output.contains("veth0"));
+
+        let next_call = host
+            .execute_bash(bash("ip link show veth0"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(
+            next_call.status,
+            ToolRunStatus::Success,
+            "veth0 unexpectedly persisted across separate bash calls"
+        );
+    }
+}
+
+#[tokio::test]
 async fn fresh_container_per_call_has_ephemeral_tmp() {
     let ws = TempDir::new().unwrap();
     let host = SandboxHost::with_worker_exe(

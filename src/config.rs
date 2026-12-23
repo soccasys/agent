@@ -787,7 +787,7 @@ pub fn default_system_prompt(allow_network: bool) -> String {
     let net_note = if allow_network {
         "Outbound network access is ENABLED inside the sandbox."
     } else {
-        "Outbound network access is DISABLED inside the sandbox (offline mode)."
+        "Outbound network access is DISABLED inside the sandbox (offline mode). Each `bash` call starts in a fresh isolated network namespace with private loopback (`lo`: `127.0.0.1`/`::1`) UP by default and `CAP_NET_ADMIN` available for ephemeral virtual interfaces (e.g. `ip link add dummy0 type dummy` or `veth` pairs); all custom interfaces, listeners, and network state reset on every call."
     };
     format!(
         "You are a concise, accurate technical assistant collaborating with a human developer in a Linux terminal.\n\n\

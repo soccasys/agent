@@ -124,6 +124,9 @@ fn exec_inside_pid1(
 ) -> Result<std::convert::Infallible, String> {
     set_pdeathsig_sigkill();
     let _ = sethostname("agent-sandbox");
+    if !spec.allow_network {
+        bring_up_loopback()?;
+    }
 
     // Prevent any mount events from propagating back to the host namespace.
     mount(
@@ -146,7 +149,7 @@ fn exec_inside_pid1(
     .map_err(|e| format!("failed mounting tmpfs on new_root {}: {e}", new_root.display()))?;
 
     // Bind-mount essential host system directories read-only, preserving symlinks on merged-/usr distros.
-    for dir in ["usr", "etc", "bin", "lib", "lib64"] {
+    for dir in ["usr", "etc", "bin", "sbin", "lib", "lib64"] {
         let host_path = Path::new("/").join(dir);
         let meta = match fs::symlink_metadata(&host_path) {
             Ok(m) => m,
@@ -328,7 +331,17 @@ fn exec_inside_pid1(
 
     // Build sanitized environment and exec /bin/bash.
     let mut path_parts = spec.extra_paths.clone();
-    path_parts.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+    path_parts.extend(
+        [
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/local/sbin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        .map(String::from),
+    );
     let final_path = path_parts.join(":");
 
     let mut envs = vec![
@@ -463,4 +476,44 @@ fn set_pdeathsig_sigkill() {
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
     }
+}
+
+/// Bring the container-local `lo` interface UP inside the isolated `CLONE_NEWNET` namespace
+/// so `127.0.0.1` and `::1` work out of the box without exposing host or outbound networking.
+fn bring_up_loopback() -> Result<(), String> {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return Err(format!(
+            "failed creating socket to configure loopback: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let result = (|| {
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+
+        if unsafe { libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr) } < 0 {
+            return Err(format!(
+                "ioctl(SIOCGIFFLAGS, lo) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        unsafe {
+            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        }
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &ifr) } < 0 {
+            return Err(format!(
+                "ioctl(SIOCSIFFLAGS, lo) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    })();
+
+    unsafe {
+        libc::close(sock);
+    }
+    result
 }

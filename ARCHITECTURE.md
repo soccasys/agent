@@ -181,7 +181,7 @@ flowchart TD
     C --> D["Write /proc/self/setgroups='deny'<br/>uid_map='0 host_uid 1', gid_map='0 host_gid 1'"]
     D --> E["fork()"]
     E -->|"Supervisor"| F["waitpid(pid1)<br/>Propagate exit code"]
-    E -->|"PID 1 in new PID ns"| G["PR_SET_PDEATHSIG(SIGKILL)<br/>sethostname('agent-sandbox')<br/>mount(MS_PRIVATE | MS_REC) on /"]
+    E -->|"PID 1 in new PID ns"| G["PR_SET_PDEATHSIG(SIGKILL)<br/>sethostname('agent-sandbox')<br/>bring_up_loopback() if offline<br/>mount(MS_PRIVATE | MS_REC) on /"]
     G --> H["Mount tmpfs new_root + /tmp<br/>Bind RO: system dirs, ro_binds, /skills/id<br/>Bind /work (RW or RO if read_only_work)<br/>Mount /proc and minimal /dev"]
     H --> I["pivot_root(new_root, .old_root)<br/>chdir('/work'), umount2('/.old_root', MNT_DETACH)<br/>Remount / strictly read-only"]
     I --> J["Redirect stdin -> /dev/null<br/>Sanitize env (HOME=/tmp, PATH)<br/>execve('/bin/bash', ['bash', '-c', cmd])"]
@@ -191,7 +191,7 @@ flowchart TD
 
 - **Locked Flag Preservation:** `remount_readonly` reads host mount flags via `libc::statvfs` (`ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`, `ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`) so `MS_BIND | MS_REMOUNT | MS_RDONLY` succeeds in unprivileged user namespaces.
 - **Mount Ordering:** Ephemeral `/tmp` (`tmpfs`, `size=256m,mode=1777`) is mounted **before** `ro_binds` and `ro_bind_targets` so host directories under `/tmp` are never shadowed.
-- **Merged-`/usr` Symlinks & DNS:** System entries (`/usr`, `/etc`, `/bin`, `/lib`, `/lib64`) preserve symlinks on merged-`/usr` distros; when `allow_network = true`, resolved `/etc/resolv.conf` contents are captured on the host before `pivot_root` and bind-mounted read-only so `systemd-resolved` symlinks into unmounted `/run` still resolve DNS.
+- **Merged-`/usr` Symlinks, `/sbin` `PATH`, Isolated Loopback & DNS:** System entries (`/usr`, `/etc`, `/bin`, `/sbin`, `/lib`, `/lib64`) preserve symlinks on merged-`/usr` distros (and default container `PATH` includes `/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin` after any configured `extra_paths`); when `allow_network = false`, `bring_up_loopback()` sets `IFF_UP | IFF_RUNNING` on `lo` inside the private `CLONE_NEWNET` namespace via `ioctl(SIOCSIFFLAGS)` so `127.0.0.1`/`::1` and ephemeral `ip`-managed virtual interfaces (`dummy`/`veth`, reset on every call) work without exposing host networking; when `allow_network = true`, resolved `/etc/resolv.conf` contents are captured on the host before `pivot_root` and bind-mounted read-only so `systemd-resolved` symlinks into unmounted `/run` still resolve DNS.
 - **Skill Mounts (`ro_bind_targets`):** Discovered skill host directories bind-mount strictly read-only at `/skills/<id>` (rejecting `..` and `/work` targets), exposing companion files while keeping `$HOME` hidden.
 - **Read-Only Explore Mode (`read_only_work`):** `SandboxHost::into_readonly()` sets `read_only_work = true`, bind-mounting `/work` read-only for the `explore` subagent.
 - **Minimal `/dev`, Container Root Lockdown & Atomic Cleanup:** `/dev` is a minimal `tmpfs` with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, `fd/std*` symlinks, and `/dev/shm`. Container `/` is remounted `MS_RDONLY` after `pivot_root`. Killing PID 1 atomically destroys every descendant in the PID namespace, and the host parent's RAII `TempDir` removes the empty mountpoint on drop.
