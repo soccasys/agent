@@ -85,6 +85,7 @@ pub enum AppAction {
         lookup_metadata: bool,
     },
     CopyClipboard(String),
+    Redraw,
     Quit,
 }
 
@@ -1045,6 +1046,220 @@ fn render_tool_activity_header(
     lines
 }
 
+/// A single soft-wrapped visual row of an editable text buffer with exact UTF-8 byte bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedEditLine {
+    /// Text slice for this visual row (never contains `\n`).
+    pub text: String,
+    /// Starting UTF-8 byte offset within the source text.
+    pub byte_start: usize,
+    /// Ending UTF-8 byte offset within the source text (exclusive).
+    pub byte_end: usize,
+    /// Display width of `text` in terminal columns.
+    pub display_width: usize,
+    /// Maximum terminal columns available for this visual row.
+    pub max_width: usize,
+}
+
+/// Complete soft-wrapped layout of an editable text buffer paired with exact visual cursor coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedEditLayout {
+    pub lines: Vec<WrappedEditLine>,
+    /// 0-based visual row index of the cursor (`0..lines.len()`).
+    pub cursor_row: usize,
+    /// 0-based terminal column of the cursor within `lines[cursor_row]`.
+    pub cursor_col: usize,
+}
+
+/// Soft-wrap editable text into visual lines while preserving exact 1-to-1 cursor coordinates.
+///
+/// Uses word-aware breaks (breaking after whitespace when possible, falling back to character
+/// boundaries for long unbroken tokens) and supports distinct `first_width` and `cont_width`
+/// so prefixed single-field inputs (such as the question custom answer field) align cleanly.
+pub fn wrap_editable_text(
+    text: &str,
+    cursor_byte: usize,
+    first_width: usize,
+    cont_width: usize,
+) -> WrappedEditLayout {
+    let first_w = first_width.max(1);
+    let cont_w = cont_width.max(1);
+    let mut cursor = cursor_byte.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+
+    let mut lines: Vec<WrappedEditLine> = Vec::new();
+    let mut cursor_pos: Option<(usize, usize)> = None;
+    let mut para_start = 0usize;
+
+    for raw_para in text.split('\n') {
+        let para_end = para_start + raw_para.len();
+        let para_first_row = lines.len();
+
+        if raw_para.is_empty() {
+            let max_w = if lines.is_empty() { first_w } else { cont_w };
+            lines.push(WrappedEditLine {
+                text: String::new(),
+                byte_start: para_start,
+                byte_end: para_start,
+                display_width: 0,
+                max_width: max_w,
+            });
+        } else {
+            let mut pos = 0usize;
+            while pos < raw_para.len() {
+                let max_w = if lines.is_empty() { first_w } else { cont_w };
+                let mut acc_w = 0usize;
+                let mut fit_end = pos;
+                let mut fit_w = 0usize;
+                let mut last_ws_break: Option<(usize, usize, bool)> = None;
+                let mut seen_non_ws = false;
+                let mut overflowed = false;
+
+                for (rel_idx, ch) in raw_para[pos..].char_indices() {
+                    let abs_local = pos + rel_idx;
+                    let next_local = abs_local + ch.len_utf8();
+                    let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if acc_w + ch_w > max_w && abs_local > pos {
+                        overflowed = true;
+                        break;
+                    }
+                    acc_w += ch_w;
+                    fit_end = next_local;
+                    fit_w = acc_w;
+                    if ch.is_whitespace() {
+                        last_ws_break = Some((next_local, acc_w, seen_non_ws));
+                    } else {
+                        seen_non_ws = true;
+                    }
+                }
+
+                let (slice_end, slice_w) = if !overflowed {
+                    (fit_end, fit_w)
+                } else if let Some((ws_end, ws_w, had_non_ws)) = last_ws_break
+                    && ws_end > pos
+                {
+                    if had_non_ws {
+                        (ws_end, ws_w)
+                    } else {
+                        let next_word = raw_para[ws_end..]
+                            .split(char::is_whitespace)
+                            .next()
+                            .unwrap_or("");
+                        if UnicodeWidthStr::width(next_word) <= cont_w {
+                            (ws_end, ws_w)
+                        } else {
+                            (fit_end, fit_w)
+                        }
+                    }
+                } else {
+                    (fit_end, fit_w)
+                };
+
+                lines.push(WrappedEditLine {
+                    text: raw_para[pos..slice_end].to_string(),
+                    byte_start: para_start + pos,
+                    byte_end: para_start + slice_end,
+                    display_width: slice_w,
+                    max_width: max_w,
+                });
+                pos = slice_end;
+            }
+        }
+
+        if cursor >= para_start && cursor <= para_end && cursor_pos.is_none() {
+            if let Some((offset, line)) = lines[para_first_row..]
+                .iter()
+                .enumerate()
+                .find(|(_, l)| cursor >= l.byte_start && cursor < l.byte_end)
+            {
+                let col = UnicodeWidthStr::width(&text[line.byte_start..cursor]);
+                cursor_pos = Some((para_first_row + offset, col));
+            } else {
+                let last_row = lines.len() - 1;
+                let last = &lines[last_row];
+                if last.display_width < last.max_width {
+                    cursor_pos = Some((last_row, last.display_width));
+                } else {
+                    // Cursor sits right past a completely full visual line: show a fresh
+                    // continuation row so the user always sees the cursor cleanly.
+                    lines.push(WrappedEditLine {
+                        text: String::new(),
+                        byte_start: para_end,
+                        byte_end: para_end,
+                        display_width: 0,
+                        max_width: cont_w,
+                    });
+                    cursor_pos = Some((lines.len() - 1, 0));
+                }
+            }
+        }
+
+        para_start = para_end + 1;
+    }
+
+    let (cursor_row, cursor_col) = cursor_pos.unwrap_or((0, 0));
+    WrappedEditLayout {
+        lines,
+        cursor_row,
+        cursor_col,
+    }
+}
+
+/// Move a byte cursor vertically by `delta_rows` (`-1` for Up, `+1` for Down) across soft-wrapped
+/// visual lines while preserving the visual display column as closely as possible.
+pub fn move_cursor_vertical_wrapped(
+    text: &str,
+    cursor_byte: usize,
+    first_width: usize,
+    cont_width: usize,
+    delta_rows: isize,
+) -> usize {
+    let layout = wrap_editable_text(text, cursor_byte, first_width, cont_width);
+    let target_row = if delta_rows < 0 {
+        let step = delta_rows.unsigned_abs();
+        if layout.cursor_row < step {
+            return cursor_byte.min(text.len());
+        }
+        layout.cursor_row - step
+    } else {
+        let next = layout.cursor_row + delta_rows as usize;
+        if next >= layout.lines.len() {
+            return cursor_byte.min(text.len());
+        }
+        next
+    };
+
+    let line = &layout.lines[target_row];
+    let target_col = layout.cursor_col;
+
+    // A soft-wrapped line shares `byte_end` with the next visual line's `byte_start`. Landing on
+    // `byte_end` would immediately map back onto `target_row + 1`, so stop on the last character
+    // of `target_row` instead.
+    let is_soft_wrapped = target_row + 1 < layout.lines.len()
+        && line.byte_end == layout.lines[target_row + 1].byte_start
+        && line.byte_end > line.byte_start;
+    let max_byte = if is_soft_wrapped {
+        prev_char_boundary(text, line.byte_end)
+    } else {
+        line.byte_end
+    };
+
+    let mut col = 0usize;
+    let mut best = line.byte_start;
+    for (rel_idx, ch) in text[line.byte_start..max_byte].char_indices() {
+        let abs = line.byte_start + rel_idx;
+        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + ch_w > target_col {
+            return abs;
+        }
+        col += ch_w;
+        best = abs + ch.len_utf8();
+    }
+    best.min(max_byte)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ComposerState {
     text: String,
@@ -1057,6 +1272,10 @@ impl ComposerState {
         &self.text
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -1067,7 +1286,10 @@ impl ComposerState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', "    ");
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
     }
@@ -1101,6 +1323,14 @@ impl ComposerState {
         }
     }
 
+    pub fn move_up(&mut self, width: usize) {
+        self.cursor = move_cursor_vertical_wrapped(&self.text, self.cursor, width, width, -1);
+    }
+
+    pub fn move_down(&mut self, width: usize) {
+        self.cursor = move_cursor_vertical_wrapped(&self.text, self.cursor, width, width, 1);
+    }
+
     pub fn move_home(&mut self) {
         let before = &self.text[..self.cursor];
         self.cursor = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -1124,13 +1354,23 @@ impl ComposerState {
         std::mem::take(&mut self.text)
     }
 
-    /// Return `(line_index, column_display_width)` of the cursor within the composer text.
+    /// Return `(line_index, column_display_width)` of the cursor within the logical composer text.
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
         let line_idx = before.bytes().filter(|&b| b == b'\n').count();
         let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
         let col = unicode_width::UnicodeWidthStr::width(&before[line_start..]);
         (line_idx, col)
+    }
+
+    /// Compute the soft-wrapped visual layout and exact cursor position for `width` columns.
+    pub fn wrapped_layout(&self, width: usize) -> WrappedEditLayout {
+        wrap_editable_text(&self.text, self.cursor, width, width)
+    }
+
+    /// Total number of soft-wrapped visual rows at `width` columns (at least 1).
+    pub fn visual_line_count(&self, width: usize) -> usize {
+        self.wrapped_layout(width).lines.len().max(1)
     }
 
     pub fn line_count(&self) -> usize {
@@ -1195,6 +1435,12 @@ pub struct QuestionPromptState {
     pub selected: Vec<Vec<usize>>,
     /// Free-form custom answer text per question.
     pub custom_text: Vec<String>,
+    /// UTF-8 byte cursor offset within each question's `custom_text`.
+    pub custom_cursors: Vec<usize>,
+    /// Last rendered `(first_line_width, cont_line_width)` for wrapped custom answer navigation.
+    pub last_custom_widths: (usize, usize),
+    /// Sticky vertical scroll offset for the question panel body when capped at max height.
+    pub body_scroll: usize,
     /// Whether the user has completed/answered each question in the batch.
     pub answered: Vec<bool>,
     /// Whether keyboard focus is currently inside the "Type your own answer" text field.
@@ -1211,6 +1457,9 @@ impl QuestionPromptState {
             cursors: vec![0; n],
             selected: vec![Vec::new(); n],
             custom_text: vec![String::new(); n],
+            custom_cursors: vec![0; n],
+            last_custom_widths: (60, 68),
+            body_scroll: 0,
             answered: vec![false; n],
             typing_custom: false,
         }
@@ -1218,6 +1467,21 @@ impl QuestionPromptState {
 
     pub fn current_item(&self) -> &QuestionItem {
         &self.questions[self.current]
+    }
+
+    /// Return the current custom answer cursor byte offset, safely clamped to a char boundary.
+    pub fn custom_cursor(&self) -> usize {
+        let text = &self.custom_text[self.current];
+        let mut c = self.custom_cursors[self.current].min(text.len());
+        while c > 0 && !text.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
+    fn enter_typing_custom(&mut self) {
+        self.typing_custom = true;
+        self.custom_cursors[self.current] = self.custom_text[self.current].len();
     }
 
     /// Index of the automatically appended "Type your own answer" row for the current question.
@@ -1231,8 +1495,17 @@ impl QuestionPromptState {
 
     pub fn handle_paste(&mut self, text: &str) {
         if self.typing_custom {
-            let single_line = text.replace(['\r', '\n'], " ");
-            self.custom_text[self.current].push_str(&single_line);
+            let single_line: String = text
+                .chars()
+                .filter_map(|c| match c {
+                    '\r' | '\n' | '\t' => Some(' '),
+                    c if c.is_control() => None,
+                    c => Some(c),
+                })
+                .collect();
+            let pos = self.custom_cursor();
+            self.custom_text[self.current].insert_str(pos, &single_line);
+            self.custom_cursors[self.current] = pos + single_line.len();
         }
     }
 
@@ -1261,10 +1534,69 @@ impl QuestionPromptState {
                     }
                 }
                 (KeyCode::Backspace, _) => {
-                    self.custom_text[self.current].pop();
+                    let pos = self.custom_cursor();
+                    if pos > 0 {
+                        let text = &mut self.custom_text[self.current];
+                        let prev = prev_char_boundary(text, pos);
+                        text.drain(prev..pos);
+                        self.custom_cursors[self.current] = prev;
+                    }
+                }
+                (KeyCode::Delete, _) => {
+                    let pos = self.custom_cursor();
+                    let text = &mut self.custom_text[self.current];
+                    if pos < text.len() {
+                        let next = next_char_boundary(text, pos);
+                        text.drain(pos..next);
+                        self.custom_cursors[self.current] = pos;
+                    }
+                }
+                (KeyCode::Left, _) => {
+                    let pos = self.custom_cursor();
+                    if pos > 0 {
+                        self.custom_cursors[self.current] =
+                            prev_char_boundary(&self.custom_text[self.current], pos);
+                    }
+                }
+                (KeyCode::Right, _) => {
+                    let pos = self.custom_cursor();
+                    let text = &self.custom_text[self.current];
+                    if pos < text.len() {
+                        self.custom_cursors[self.current] = next_char_boundary(text, pos);
+                    }
+                }
+                (KeyCode::Home, _) => {
+                    self.custom_cursors[self.current] = 0;
+                }
+                (KeyCode::End, _) => {
+                    self.custom_cursors[self.current] = self.custom_text[self.current].len();
+                }
+                (KeyCode::Up, _) => {
+                    let pos = self.custom_cursor();
+                    let (first_w, cont_w) = self.last_custom_widths;
+                    self.custom_cursors[self.current] = move_cursor_vertical_wrapped(
+                        &self.custom_text[self.current],
+                        pos,
+                        first_w,
+                        cont_w,
+                        -1,
+                    );
+                }
+                (KeyCode::Down, _) => {
+                    let pos = self.custom_cursor();
+                    let (first_w, cont_w) = self.last_custom_widths;
+                    self.custom_cursors[self.current] = move_cursor_vertical_wrapped(
+                        &self.custom_text[self.current],
+                        pos,
+                        first_w,
+                        cont_w,
+                        1,
+                    );
                 }
                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                    self.custom_text[self.current].push(c);
+                    let pos = self.custom_cursor();
+                    self.custom_text[self.current].insert(pos, c);
+                    self.custom_cursors[self.current] = pos + c.len_utf8();
                 }
                 _ => {}
             }
@@ -1287,6 +1619,7 @@ impl QuestionPromptState {
             }
             (KeyCode::Tab, KeyModifiers::NONE) | (KeyCode::Right, _) if self.questions.len() > 1 => {
                 self.current = (self.current + 1) % self.questions.len();
+                self.body_scroll = 0;
             }
             (KeyCode::BackTab, _) | (KeyCode::Left, _) if self.questions.len() > 1 => {
                 self.current = if self.current == 0 {
@@ -1294,13 +1627,14 @@ impl QuestionPromptState {
                 } else {
                     self.current - 1
                 };
+                self.body_scroll = 0;
             }
             (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) => {
                 let idx = (ch as usize) - ('1' as usize);
                 if idx < total {
                     self.cursors[self.current] = idx;
                     if idx == custom_idx {
-                        self.typing_custom = true;
+                        self.enter_typing_custom();
                     } else if is_multi {
                         toggle_index(&mut self.selected[self.current], idx);
                     } else {
@@ -1313,7 +1647,7 @@ impl QuestionPromptState {
             (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 let cursor = self.cursors[self.current];
                 if cursor == custom_idx {
-                    self.typing_custom = true;
+                    self.enter_typing_custom();
                 } else if is_multi {
                     toggle_index(&mut self.selected[self.current], cursor);
                 }
@@ -1321,7 +1655,7 @@ impl QuestionPromptState {
             (KeyCode::Enter, _) => {
                 let cursor = self.cursors[self.current];
                 if cursor == custom_idx {
-                    self.typing_custom = true;
+                    self.enter_typing_custom();
                     return None;
                 }
                 if is_multi {
@@ -1348,6 +1682,7 @@ impl QuestionPromptState {
             .find(|&idx| !self.answered[idx])
         {
             self.current = next;
+            self.body_scroll = 0;
             return None;
         }
         Some(QuestionResponse::Answered(self.build_answers()))
@@ -1494,6 +1829,10 @@ pub struct AppState {
     pending_turn_outcome: PendingTurnOutcome,
     pub blocks: Vec<TranscriptBlock>,
     pub composer: ComposerState,
+    /// Sticky vertical scroll offset (in wrapped visual rows) for the composer viewport.
+    pub composer_scroll: usize,
+    /// Last rendered inner column width of the composer input area (used for Up/Down navigation).
+    pub last_composer_width: usize,
     pub slash_popup: SlashPopupState,
     pub active_question: Option<QuestionPromptState>,
     pub active_modal: Option<ActiveModal>,
@@ -1557,6 +1896,8 @@ impl AppState {
             pending_turn_outcome: PendingTurnOutcome::Completed,
             blocks: Vec::new(),
             composer: ComposerState::default(),
+            composer_scroll: 0,
+            last_composer_width: 72,
             slash_popup: SlashPopupState::default(),
             active_question: None,
             active_modal: None,
@@ -2178,6 +2519,12 @@ impl AppState {
             return AppAction::Quit;
         }
 
+        // Ctrl+L forces a full terminal screen clear & redraw (works in any mode).
+        if matches!((key.code, key.modifiers), (KeyCode::Char('l'), KeyModifiers::CONTROL)) {
+            self.dirty = true;
+            return AppAction::Redraw;
+        }
+
         // Route all other keyboard input into the active modal dialog when open.
         if self.active_modal.is_some() {
             return self.handle_modal_key(key);
@@ -2305,12 +2652,22 @@ impl AppState {
                 self.scroll_down(3);
                 return AppAction::None;
             }
-            (KeyCode::Up, KeyModifiers::NONE) if self.composer.is_empty() => {
-                self.scroll_up(1);
+            (KeyCode::Up, KeyModifiers::NONE) => {
+                if self.composer.is_empty() {
+                    self.scroll_up(1);
+                } else {
+                    self.composer.move_up(self.last_composer_width);
+                    self.dirty = true;
+                }
                 return AppAction::None;
             }
-            (KeyCode::Down, KeyModifiers::NONE) if self.composer.is_empty() => {
-                self.scroll_down(1);
+            (KeyCode::Down, KeyModifiers::NONE) => {
+                if self.composer.is_empty() {
+                    self.scroll_down(1);
+                } else {
+                    self.composer.move_down(self.last_composer_width);
+                    self.dirty = true;
+                }
                 return AppAction::None;
             }
             (KeyCode::Home, KeyModifiers::CONTROL) => {

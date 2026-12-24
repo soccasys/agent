@@ -137,8 +137,76 @@ pub fn render_markdown_with_rail(
     renderer.finish()
 }
 
+/// Sanitize a single display line for terminal rendering: strips ANSI CSI/OSC escape sequences
+/// and control characters (such as `\r`), and expands `\t` to spaces aligned to 4-column tab stops
+/// so `unicode-width` layout measurements match `ratatui`'s cell buffer exactly.
+pub fn sanitize_display_line(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(char::is_control) {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut col = 0usize;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // ANSI CSI sequence: ESC [ <params/intermediates> <final 0x40..=0x7E>
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // ANSI OSC sequence: ESC ] ... (BEL | ST)
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    // 2-byte ESC sequence (e.g. ESC =, ESC >, ESC c)
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\t' {
+            let spaces = 4 - (col % 4);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        col += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+
+    Cow::Owned(out)
+}
+
 /// Pad a styled `Line` to `width` columns using `bg` so elevated card surfaces stay rectangular.
 pub fn pad_surface_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line<'static> {
+    for span in &mut spans {
+        if let Cow::Owned(clean) = sanitize_display_line(span.content.as_ref()) {
+            span.content = Cow::Owned(clean);
+        }
+    }
     let used: usize = spans
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
@@ -198,14 +266,15 @@ pub fn wrap_plain_text_padded(
 }
 
 fn wrap_single_plain_line(line: &str, max_width: usize) -> Vec<String> {
-    if line.is_empty() {
+    let clean = sanitize_display_line(line);
+    if clean.is_empty() {
         return vec![String::new()];
     }
     let mut result = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
 
-    for ch in line.chars() {
+    for ch in clean.chars() {
         let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
         if current_w + ch_w > max_width && !current.is_empty() {
             result.push(std::mem::take(&mut current));
@@ -649,14 +718,15 @@ impl MarkdownRenderer {
         };
 
         for raw_line in code_lines {
+            let clean_line = sanitize_display_line(raw_line);
             let highlighted: Vec<Span<'static>> =
-                match highlighter.highlight_line(raw_line, &assets.syntax_set) {
+                match highlighter.highlight_line(clean_line.as_ref(), &assets.syntax_set) {
                     Ok(regions) => regions
                         .into_iter()
                         .map(|(st, txt)| Span::styled(txt.to_string(), syntect_to_ratatui(st, bg)))
                         .collect(),
                     Err(_) => vec![Span::styled(
-                        raw_line.to_string(),
+                        clean_line.into_owned(),
                         Style::default().fg(theme::FG_PRIMARY).bg(bg),
                     )],
                 };
@@ -1067,5 +1137,31 @@ mod tests {
             render_markdown("hello **world**", w, false)
         });
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn sanitizes_ansi_escapes_tabs_and_control_chars_with_exact_surface_width() {
+        assert_eq!(
+            sanitize_display_line("\x1b[31merror\x1b[0m\tmsg\r").as_ref(),
+            "error   msg"
+        );
+        assert_eq!(
+            sanitize_display_line("\tindented\x1b]0;title\x07").as_ref(),
+            "    indented"
+        );
+
+        let lines = wrap_plain_text_padded(
+            "\x1b[32mPASS\x1b[0m\tfoo\r",
+            30,
+            2,
+            "▎ ",
+            Style::default().fg(theme::FG_DIM).bg(theme::BG_SURFACE),
+            Style::default().fg(theme::FG_PRIMARY).bg(theme::BG_SURFACE),
+        );
+        assert_eq!(lines.len(), 1);
+        let rendered = lines[0].to_string();
+        assert!(!rendered.chars().any(char::is_control));
+        assert!(rendered.contains("PASS    foo"));
+        assert_eq!(lines[0].width(), 30);
     }
 }

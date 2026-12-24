@@ -2332,3 +2332,231 @@ fn tool_call_preparing_after_thought_finalizes_reasoning_and_shows_tool_name() {
     });
     assert_eq!(state.status, AgentUiStatus::Thinking);
 }
+
+#[test]
+fn composer_soft_wraps_long_input_expands_scrolls_and_tracks_cursor() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    // 60x24 terminal: outer_margin=2, content_width=56, text_rail_width=52.
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+
+    // Type a single-line prompt with no newlines that wraps across 3 visual rows.
+    let prompt = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra";
+    state.handle_paste(prompt);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("alpha bravo"), "first wrapped line missing: {screen}");
+    assert!(screen.contains("romeo sierra"), "last wrapped line missing: {screen}");
+
+    let cursor_end = terminal.get_cursor_position().unwrap();
+    let grid = layout::PageGrid::compute(ratatui::layout::Rect::new(0, 0, 60, 24));
+    let rail = grid.text_rail_rect(0, 1);
+    assert!(
+        cursor_end.x >= rail.x && cursor_end.x < rail.x + rail.width,
+        "cursor x={} out of rail bounds {}..{}",
+        cursor_end.x,
+        rail.x,
+        rail.x + rail.width
+    );
+
+    // Pressing Up moves the cursor up one visual wrapped line inside the composer.
+    state.handle_key_event(key(KeyCode::Up, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let cursor_up = terminal.get_cursor_position().unwrap();
+    assert_eq!(cursor_up.y, cursor_end.y - 1);
+
+    // Pressing Down returns to the bottom wrapped line.
+    state.handle_key_event(key(KeyCode::Down, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let cursor_down = terminal.get_cursor_position().unwrap();
+    assert_eq!(cursor_down.y, cursor_end.y);
+
+    // Exceeding COMPOSER_MAX_INPUT_LINES (6 rows) scrolls the composer to keep the newest text & cursor visible.
+    state.composer.clear();
+    let very_long = (1..=55)
+        .map(|i| format!("token{i:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    state.handle_paste(&very_long);
+    state.handle_paste(" TAIL_MARKER");
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let scrolled_screen = buffer_text(&terminal);
+    assert!(
+        scrolled_screen.contains("TAIL_MARKER"),
+        "tail of long wrapped composer text must remain visible: {scrolled_screen}"
+    );
+    assert!(
+        state.composer_scroll > 0,
+        "expected composer to scroll vertically past 6 visual rows"
+    );
+
+    // Cramped terminal at MIN_TERMINAL_HEIGHT (40x10) must never starve transcript or status bar.
+    let mut tiny = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    tiny.draw(|f| render::draw(f, &mut state)).unwrap();
+    let tiny_screen = buffer_text(&tiny);
+    assert!(
+        tiny_screen.contains("TAIL_MARKER"),
+        "tail should stay visible even on 40x10 terminal: {tiny_screen}"
+    );
+    assert!(
+        tiny_screen.contains("/help"),
+        "status bar must remain visible on 40x10 terminal: {tiny_screen}"
+    );
+}
+
+#[test]
+fn question_custom_answer_soft_wraps_scrolls_and_supports_cursor_editing() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    state.open_question(
+        "q1".into(),
+        vec![QuestionItem {
+            header: "Approach".into(),
+            question: "How should we proceed?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Fast path".into(),
+                    description: "Minimal change".into(),
+                },
+                QuestionOption {
+                    label: "Full refactor".into(),
+                    description: "Clean up all callers".into(),
+                },
+            ],
+            multiple: false,
+        }],
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+
+    // Jump directly to row 3 ("Type your own answer") to enter custom typing mode.
+    state.handle_key_event(key(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert!(state.active_question.as_ref().unwrap().typing_custom);
+
+    // Type a long free-form answer that wraps across multiple lines.
+    let answer = "Please implement soft wrapping with accurate cursor tracking so the final ENDWORD stays visible";
+    state.handle_paste(answer);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Custom: Please"), "start of custom answer missing: {screen}");
+    assert!(screen.contains("ENDWORD"), "wrapped custom answer missing ENDWORD: {screen}");
+    assert!(screen.contains("stays visible"), "end of wrapped custom answer missing: {screen}");
+
+    let cursor_end = terminal.get_cursor_position().unwrap();
+    let grid = layout::PageGrid::compute(ratatui::layout::Rect::new(0, 0, 60, 20));
+    let rail = grid.text_rail_rect(0, 1);
+    assert!(
+        cursor_end.x > rail.x && cursor_end.x < rail.x + rail.width,
+        "custom answer cursor should sit inside rail, got x={}",
+        cursor_end.x
+    );
+
+    // Mid-text cursor editing: move Left 7 chars (before "visible"), insert "very ".
+    for _ in 0..7 {
+        state.handle_key_event(key(KeyCode::Left, KeyModifiers::NONE));
+    }
+    state.handle_paste("very ");
+    // Verify Up moves cursor up a visual wrapped line inside the custom answer.
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let before_up = terminal.get_cursor_position().unwrap();
+    state.handle_key_event(key(KeyCode::Up, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after_up = terminal.get_cursor_position().unwrap();
+    assert_eq!(after_up.y, before_up.y - 1);
+
+    // Jump to End and append enough words to exceed the 65% panel height cap so body scrolling engages.
+    state.handle_key_event(key(KeyCode::End, KeyModifiers::NONE));
+    let overflow = (1..=45)
+        .map(|i| format!("extra{i:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    state.handle_paste(" ");
+    state.handle_paste(&overflow);
+    state.handle_paste(" FINAL_SENTINEL");
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    let scrolled = buffer_text(&terminal);
+    assert!(
+        scrolled.contains("FINAL_SENTINEL"),
+        "long custom answer must scroll panel to keep latest typed text visible: {scrolled}"
+    );
+
+    // Press Esc to leave typing mode while preserving the custom answer; it should still render wrapped.
+    state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!state.active_question.as_ref().unwrap().typing_custom);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let preserved = buffer_text(&terminal);
+    assert!(
+        preserved.contains("Type your own answer:"),
+        "preserved custom answer label missing: {preserved}"
+    );
+
+    // Re-enter typing mode and submit with Enter: full edited answer is returned.
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    let action = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    match action {
+        AppAction::SubmitQuestion(QuestionResponse::Answered(answers)) => {
+            assert_eq!(answers.len(), 1);
+            assert!(answers[0].selected[0].contains("ENDWORD stays very visible"));
+            assert!(answers[0].selected[0].ends_with("FINAL_SENTINEL"));
+        }
+        other => panic!("expected SubmitQuestion(Answered), got {other:?}"),
+    }
+}
+
+#[test]
+fn ctrl_l_emits_redraw_action_in_all_modes() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+        AppAction::Redraw
+    );
+
+    // Also works when a modal is open.
+    state.handle_paste("/help");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(state.active_modal.is_some());
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+        AppAction::Redraw
+    );
+    state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Also works while a question prompt is active (including inside typing_custom).
+    state.open_question(
+        "q1".into(),
+        vec![QuestionItem {
+            header: "Check".into(),
+            question: "Proceed?".into(),
+            options: vec![QuestionOption {
+                label: "Yes".into(),
+                description: String::new(),
+            }],
+            multiple: false,
+        }],
+    );
+    state.handle_key_event(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+        AppAction::Redraw
+    );
+}

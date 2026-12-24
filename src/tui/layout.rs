@@ -204,9 +204,16 @@ impl FrameLayout {
                 status_bar: chunks[5],
             }
         } else {
-            let input_rows = composer_input_lines
-                .clamp(COMPOSER_MIN_INPUT_LINES, COMPOSER_MAX_INPUT_LINES)
-                as u16;
+            let overhead = 1 + 3 + 1 + (CARD_PAD_Y * 2) + 1 + bottom_gap + 1;
+            let max_input_rows = frame
+                .height
+                .saturating_sub(overhead)
+                .clamp(
+                    COMPOSER_MIN_INPUT_LINES as u16,
+                    COMPOSER_MAX_INPUT_LINES as u16,
+                );
+            let input_rows = (composer_input_lines as u16)
+                .clamp(COMPOSER_MIN_INPUT_LINES as u16, max_input_rows);
             let composer_h = input_rows + CARD_PAD_Y * 2;
 
             let chunks = Layout::default()

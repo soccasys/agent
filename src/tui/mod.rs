@@ -12,17 +12,25 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
+use crossterm::cursor::MoveTo;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, EventStream,
 };
-use crossterm::execute;
+use crossterm::style::{
+    Attribute as CAttribute, Color as CColor, Colors, Print, SetAttribute, SetBackgroundColor,
+    SetColors, SetForegroundColor,
+};
+use crossterm::{execute, queue};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::style::{Color, Modifier};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -36,14 +44,241 @@ use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
 use crate::session::{LoadedSession, SessionStore, SessionWriter};
 use crate::skills::SkillRegistry;
+use crate::theme;
 use crate::tui::app::{AppAction, AppState};
 use crate::webfetch::WebFetcher;
+
+/// DEC Mode 2026 Synchronized Output markers (atomic frame updates on supporting terminals;
+/// safely ignored by terminals that do not implement Mode 2026).
+const BEGIN_SYNC_UPDATE: &[u8] = b"\x1b[?2026h";
+const END_SYNC_UPDATE: &[u8] = b"\x1b[?2026l";
 
 /// XTWINOPS sequences to save and restore the terminal window/icon title stack.
 const PUSH_TERMINAL_TITLE: &[u8] = b"\x1b[22;0t";
 const POP_TERMINAL_TITLE: &[u8] = b"\x1b[23;0t";
 
 static TITLE_PUSHED: AtomicBool = AtomicBool::new(false);
+
+/// Right outer-margin band scrubbed back to `bg` on any row that prints a non-ASCII cell,
+/// ensuring terminal Unicode-width disagreements can never leave un-diffed background artifacts
+/// frozen in the right margin across scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RightMarginGuard {
+    pub x_start: u16,
+    pub width: u16,
+    pub y_start: u16,
+    pub y_end: u16,
+    pub bg: Color,
+}
+
+/// Hardened `CrosstermBackend` wrapper that:
+/// 1. Wraps each frame draw in DEC Mode 2026 synchronized output markers.
+/// 2. Forces an explicit cursor `MoveTo` after every non-ASCII cell so any width disagreement
+///    between `unicode-width` and the host terminal emulator (e.g. VTE/GNOME Terminal with
+///    multi-codepoint emoji, variation selectors, or ambiguous-width glyphs) cannot shift
+///    subsequent cells or trailing `BG_SURFACE` padding spaces into the right outer margin.
+/// 3. Optionally scrubs the right outer margin back to `BG_CANVAS` on any row that printed a
+///    non-ASCII cell inside the content column.
+pub struct HardenedBackend<W: Write> {
+    inner: CrosstermBackend<W>,
+    right_margin_guard: Option<RightMarginGuard>,
+}
+
+impl<W: Write> HardenedBackend<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            inner: CrosstermBackend::new(writer),
+            right_margin_guard: None,
+        }
+    }
+
+    pub fn set_right_margin_guard(&mut self, guard: Option<RightMarginGuard>) {
+        self.right_margin_guard = guard;
+    }
+
+    pub fn write_raw_and_flush(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)?;
+        Backend::flush(&mut self.inner)
+    }
+}
+
+fn is_single_printable_ascii(sym: &str) -> bool {
+    sym.len() == 1 && (0x20..=0x7E).contains(&sym.as_bytes()[0])
+}
+
+fn queue_modifier_diff<W: Write>(mut w: W, from: Modifier, to: Modifier) -> io::Result<()> {
+    let removed = from - to;
+    if removed.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CAttribute::NoReverse))?;
+    }
+    if removed.contains(Modifier::BOLD) {
+        queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
+        if to.contains(Modifier::DIM) {
+            queue!(w, SetAttribute(CAttribute::Dim))?;
+        }
+    }
+    if removed.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CAttribute::NoItalic))?;
+    }
+    if removed.contains(Modifier::UNDERLINED) {
+        queue!(w, SetAttribute(CAttribute::NoUnderline))?;
+    }
+    if removed.contains(Modifier::DIM) {
+        queue!(w, SetAttribute(CAttribute::NormalIntensity))?;
+    }
+    if removed.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CAttribute::NotCrossedOut))?;
+    }
+    if removed.contains(Modifier::SLOW_BLINK) || removed.contains(Modifier::RAPID_BLINK) {
+        queue!(w, SetAttribute(CAttribute::NoBlink))?;
+    }
+
+    let added = to - from;
+    if added.contains(Modifier::REVERSED) {
+        queue!(w, SetAttribute(CAttribute::Reverse))?;
+    }
+    if added.contains(Modifier::BOLD) {
+        queue!(w, SetAttribute(CAttribute::Bold))?;
+    }
+    if added.contains(Modifier::ITALIC) {
+        queue!(w, SetAttribute(CAttribute::Italic))?;
+    }
+    if added.contains(Modifier::UNDERLINED) {
+        queue!(w, SetAttribute(CAttribute::Underlined))?;
+    }
+    if added.contains(Modifier::DIM) {
+        queue!(w, SetAttribute(CAttribute::Dim))?;
+    }
+    if added.contains(Modifier::CROSSED_OUT) {
+        queue!(w, SetAttribute(CAttribute::CrossedOut))?;
+    }
+    if added.contains(Modifier::SLOW_BLINK) {
+        queue!(w, SetAttribute(CAttribute::SlowBlink))?;
+    }
+    if added.contains(Modifier::RAPID_BLINK) {
+        queue!(w, SetAttribute(CAttribute::RapidBlink))?;
+    }
+    Ok(())
+}
+
+impl<W: Write> Backend for HardenedBackend<W> {
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        self.inner.write_all(BEGIN_SYNC_UPDATE)?;
+
+        let mut fg = Color::Reset;
+        let mut bg = Color::Reset;
+        let mut modifier = Modifier::empty();
+        let mut last_pos: Option<Position> = None;
+        let mut dirty_non_ascii_rows: Vec<u16> = Vec::new();
+        let guard = self.right_margin_guard;
+
+        for (x, y, cell) in content {
+            if !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
+                queue!(self.inner, MoveTo(x, y))?;
+            }
+            if cell.modifier != modifier {
+                queue_modifier_diff(&mut self.inner, modifier, cell.modifier)?;
+                modifier = cell.modifier;
+            }
+            if cell.fg != fg || cell.bg != bg {
+                queue!(
+                    self.inner,
+                    SetColors(Colors::new(cell.fg.into(), cell.bg.into()))
+                )?;
+                fg = cell.fg;
+                bg = cell.bg;
+            }
+
+            let sym = cell.symbol();
+            queue!(self.inner, Print(sym))?;
+
+            if is_single_printable_ascii(sym) {
+                last_pos = Some(Position { x, y });
+            } else {
+                // Force an explicit `MoveTo` before the next cell so any terminal width
+                // disagreement on this glyph cannot drift subsequent cells on the same row.
+                last_pos = None;
+                if let Some(g) = guard
+                    && y >= g.y_start
+                    && y < g.y_end
+                    && x < g.x_start
+                    && dirty_non_ascii_rows.last() != Some(&y)
+                {
+                    dirty_non_ascii_rows.push(y);
+                }
+            }
+        }
+
+        if let Some(g) = guard
+            && !dirty_non_ascii_rows.is_empty()
+            && g.width > 0
+        {
+            if modifier != Modifier::empty() {
+                queue_modifier_diff(&mut self.inner, modifier, Modifier::empty())?;
+            }
+            queue!(
+                self.inner,
+                SetColors(Colors::new(CColor::Reset, g.bg.into()))
+            )?;
+            let blank = " ".repeat(g.width as usize);
+            for y in dirty_non_ascii_rows {
+                queue!(self.inner, MoveTo(g.x_start, y), Print(&blank))?;
+            }
+        }
+
+        queue!(
+            self.inner,
+            SetForegroundColor(CColor::Reset),
+            SetBackgroundColor(CColor::Reset),
+            SetAttribute(CAttribute::Reset),
+        )?;
+        self.inner.write_all(END_SYNC_UPDATE)?;
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.inner.append_lines(n)
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Backend::flush(&mut self.inner)
+    }
+}
 
 /// Encode a window/tab title as an OSC 0 escape sequence, stripping any control characters
 /// to prevent terminal escape-sequence injection.
@@ -60,12 +295,62 @@ pub fn write_terminal_title(title: &str) -> io::Result<()> {
     stdout.flush()
 }
 
-fn sync_terminal_title(state: &AppState, last_title: &mut Option<String>) {
+fn sync_terminal_title(
+    guard: &mut TerminalGuard,
+    state: &AppState,
+    last_title: &mut Option<String>,
+) {
     let title = state.terminal_title();
     if last_title.as_deref() != Some(title.as_str()) {
-        let _ = write_terminal_title(&title);
+        let seq = encode_osc0_title(&title);
+        let _ = guard.terminal.backend_mut().write_raw_and_flush(seq.as_bytes());
         *last_title = Some(title);
     }
+}
+
+fn write_clipboard_via_guard(guard: &mut TerminalGuard, text: &str) {
+    let seq = encode_osc52(text);
+    let _ = guard.terminal.backend_mut().write_raw_and_flush(seq.as_bytes());
+
+    let owned = text.to_string();
+    std::thread::spawn(move || {
+        copy_via_desktop_clipboard_cmd(&owned);
+    });
+}
+
+fn draw_frame(guard: &mut TerminalGuard, state: &mut AppState) -> io::Result<()> {
+    let margin_guard = if state.active_modal.is_none() {
+        guard.terminal.size().ok().and_then(|size| {
+            let area = Rect::new(0, 0, size.width, size.height);
+            if area.width < render::MIN_TERMINAL_WIDTH
+                || area.height < render::MIN_TERMINAL_HEIGHT
+            {
+                return None;
+            }
+            let grid = layout::PageGrid::compute(area);
+            let x_start = grid.content_x + grid.content_width;
+            let width = grid.scrollbar_x.saturating_sub(x_start);
+            if width == 0 || area.height <= 1 {
+                None
+            } else {
+                Some(RightMarginGuard {
+                    x_start,
+                    width,
+                    y_start: 0,
+                    y_end: area.height.saturating_sub(1),
+                    bg: theme::BG_CANVAS,
+                })
+            }
+        })
+    } else {
+        None
+    };
+    guard
+        .terminal
+        .backend_mut()
+        .set_right_margin_guard(margin_guard);
+    guard.terminal.draw(|f| render::draw(f, state))?;
+    Ok(())
 }
 
 /// Encode text as a standard OSC 52 terminal clipboard escape sequence.
@@ -137,7 +422,7 @@ pub fn restore_terminal() {
 }
 
 pub(crate) struct TerminalGuard {
-    pub(crate) terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    pub(crate) terminal: Terminal<HardenedBackend<io::Stdout>>,
 }
 
 impl TerminalGuard {
@@ -154,7 +439,7 @@ impl TerminalGuard {
         let _ = stdout.write_all(PUSH_TERMINAL_TITLE);
         let _ = stdout.flush();
         TITLE_PUSHED.store(true, Ordering::SeqCst);
-        let backend = CrosstermBackend::new(stdout);
+        let backend = HardenedBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
     }
@@ -387,9 +672,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let mut last_terminal_title: Option<String> = None;
 
     // Initial draw & terminal title
-    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+    draw_frame(&mut guard, &mut state)?;
     state.dirty = false;
-    sync_terminal_title(&state, &mut last_terminal_title);
+    sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -433,7 +718,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                         Ok(items) => state.set_models_modal_items(items),
                         Err(err) => state.set_models_modal_error(err),
                     }
-                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    draw_frame(&mut guard, &mut state)?;
                     state.dirty = false;
                 }
             }
@@ -441,7 +726,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                 if let Some(pending) = maybe_q {
                     pending_question_responder = Some(pending.responder);
                     state.open_question(pending.call_id, pending.questions);
-                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    draw_frame(&mut guard, &mut state)?;
                     state.dirty = false;
                 }
             }
@@ -545,7 +830,10 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                     .await;
                             }
                             AppAction::CopyClipboard(text) => {
-                                let _ = write_osc52_clipboard(&text);
+                                write_clipboard_via_guard(&mut guard, &text);
+                            }
+                            AppAction::Redraw => {
+                                guard.terminal.clear()?;
                             }
                             AppAction::Quit => {
                                 if let Some(resp_tx) = pending_question_responder.take() {
@@ -559,24 +847,24 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                             }
                         }
                         // Draw immediately on user input for crisp <50ms responsiveness.
-                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        draw_frame(&mut guard, &mut state)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::Paste(text))) => {
                         state.handle_paste(&text);
-                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        draw_frame(&mut guard, &mut state)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         if let AppAction::CopyClipboard(text) = state.handle_mouse_event(mouse) {
-                            let _ = write_osc52_clipboard(&text);
+                            write_clipboard_via_guard(&mut guard, &text);
                         }
-                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        draw_frame(&mut guard, &mut state)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         state.dirty = true;
-                        guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                        draw_frame(&mut guard, &mut state)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::FocusGained)) => {
@@ -589,12 +877,12 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             _ = render_tick.tick() => {
                 state.expire_toast();
                 if state.dirty {
-                    guard.terminal.draw(|f| render::draw(f, &mut state))?;
+                    draw_frame(&mut guard, &mut state)?;
                     state.dirty = false;
                 }
             }
         }
-        sync_terminal_title(&state, &mut last_terminal_title);
+        sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
     }
 
     drop(guard);
@@ -624,6 +912,72 @@ mod tests {
         assert_eq!(
             encode_osc0_title("safe\x07\x1b]52;c;bad\n\rtitle"),
             "\x1b]0;safe]52;c;badtitle\x07"
+        );
+    }
+
+    #[test]
+    fn hardened_backend_resyncs_cursor_after_non_ascii_and_scrubs_right_margin() {
+        let mut out = Vec::<u8>::new();
+        {
+            let mut backend = HardenedBackend::new(&mut out);
+            backend.set_right_margin_guard(Some(RightMarginGuard {
+                x_start: 20,
+                width: 2,
+                y_start: 0,
+                y_end: 10,
+                bg: theme::BG_CANVAS,
+            }));
+
+            let mut c_bar = Cell::new("▎");
+            c_bar.set_bg(theme::BG_SURFACE);
+            let mut c_a = Cell::new("a");
+            c_a.set_bg(theme::BG_SURFACE);
+            let mut c_b = Cell::new("b");
+            c_b.set_bg(theme::BG_SURFACE);
+            let mut c_c = Cell::new("c");
+            c_c.set_bg(theme::BG_SURFACE);
+
+            // Row 1 starts with non-ASCII "▎" followed by ASCII "abc".
+            // Row 2 has only printable ASCII "abc".
+            let updates = [
+                (3u16, 1u16, &c_bar),
+                (4, 1, &c_a),
+                (5, 1, &c_b),
+                (6, 1, &c_c),
+                (3, 2, &c_a),
+                (4, 2, &c_b),
+                (5, 2, &c_c),
+            ];
+            backend.draw(updates.into_iter()).unwrap();
+            backend.flush().unwrap();
+        }
+
+        let stream = String::from_utf8(out).expect("valid utf-8 ANSI output");
+        assert!(stream.starts_with("\x1b[?2026h"), "missing sync begin: {stream:?}");
+        assert!(stream.ends_with("\x1b[?2026l"), "missing sync end: {stream:?}");
+
+        // After non-ASCII "▎" at (3, 1) -> 1-based MoveTo(2;5H) must appear before 'a',
+        // while subsequent ASCII cells 'b' and 'c' stream directly without MoveTo.
+        assert!(
+            stream.contains("▎\x1b[2;5Habc"),
+            "expected explicit MoveTo after non-ASCII glyph and streaming ASCII after: {stream:?}"
+        );
+
+        // Row 2 is pure ASCII so no mid-run MoveTo between 'a', 'b', 'c'.
+        assert!(
+            stream.contains("\x1b[3;4H") && stream.contains("abc"),
+            "expected row 2 ASCII run: {stream:?}"
+        );
+
+        // Right-margin scrub at x=20 (1-based col 21) should run for row 1 (1-based row 2),
+        // and NOT for pure-ASCII row 2 (1-based row 3).
+        assert!(
+            stream.contains("\x1b[2;21H  "),
+            "expected right-margin scrub for non-ASCII row 1: {stream:?}"
+        );
+        assert!(
+            !stream.contains("\x1b[3;21H"),
+            "did not expect right-margin scrub for pure-ASCII row 2: {stream:?}"
         );
     }
 }
