@@ -1,4 +1,5 @@
 pub mod app;
+pub mod follow;
 pub mod layout;
 pub mod render;
 pub mod sessions;

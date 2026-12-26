@@ -49,22 +49,24 @@ flowchart TD
 
 | Module Path | Responsibility | Forbidden Dependencies |
 | :--- | :--- | :--- |
-| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; handle offline `--list-sessions` / `--delete-session` flags and the `agent sessions` subcommand (`--list` or dedicated offline TUI returning `Quit` or `Resume { workspace, session_id }`); prune stale idle sessions; load config, discover skills, resolve model/context length & `--resume` session before alternate screen; wire `AgentToolbox`, launch TUI, and print post-exit resume hint. | Must not initialize threads or Tokio before worker dispatch. |
-| `src/config.rs` | Merge CLI flags (including `CliCommand::Sessions` with global flags), env vars, optional TOML file, and defaults (including `[session]` and `--resume`/`--no-save` validation); expand `~/`; validate bounds and paths. | No TUI, no HTTP, no syscalls. |
+| `src/main.rs` | Intercept hidden sandbox worker entrypoint (`__sandbox_worker`) **before** starting Tokio; handle offline `--list-sessions` / `--delete-session` flags and the `agent sessions` subcommand (`--list`, `--follow <id>`, or dedicated offline TUI returning `Quit`, `Follow`, or `Resume { workspace, session_id }`); prune stale idle sessions; load config, discover skills, resolve model/context length & `--resume` session before alternate screen; dispatch either `run_headless` (`--non-interactive`) or `run_tui`, and print post-exit output/resume hint. | Must not initialize threads or Tokio before worker dispatch. |
+| `src/config.rs` | Merge CLI flags (including `CliCommand::Sessions` with `--follow`, `--non-interactive`, `-p`/`--prompt`, `--broker-socket`, `--worker-id`), env vars (`AGENT_*`), optional TOML file (including `[session]` and `[broker]`), and defaults; expand `~/`; validate bounds, flag conflicts, and paths. | No TUI, no HTTP, no syscalls. |
 | `src/llm.rs` | `LlmClient` trait + `OpenAiClient` (`reqwest`) for `GET /v1/models` (`ModelInfo` including `max_model_len` and `supports_vision`) and streaming `POST /v1/chat/completions` (`MessageContent::Text` / multipart `ContentPart::ImageUrl`), `SseFramer`, 3-state `ThinkTagSplitter`, `ToolCallAssembler`. | No TUI, no sandbox. |
-| `src/agent.rs` | Conversation history, turn state machine (`run_submission`, `run_shell_command`, `continue_turn`, `switch_session`, `switch_model`), unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `skill`), buffered `!` shell command context coalescing, synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, single-writer per-tool session checkpointing (emitting `SessionChanged { session_id, persisted: true }` on first durable flush), and unified mid-batch cancellation commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
-| `src/broker/` (`mod.rs`, `herdr.rs`) | Pluggable `AgentBroker` trait, `NoopBroker`, non-blocking latest-wins coalescing `BrokerHandle`, `ResumeCommandSpec` (non-secret CLI flag preservation + dynamic `--model`/`--resume`), environment auto-detection (`detect_broker`), and `HerdrBroker` direct Unix domain socket NDJSON implementation (`pane.report_agent`, `pane.report_agent_session`, `pane.release_agent`). | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
-| `src/session.rs` | `SessionStore` & `SessionWriter` traits, `NoopSessionStore`, and `JsonlSessionStore`: lazy per-session directory creation (`0700`/`0600`), exclusive non-blocking `flock`, append-only `events.jsonl` (`SESSION_SCHEMA_VERSION = 1`, including `TitleChanged` and `UserShellCommand`), atomic `meta.json` sidecar, SHA-256 content-addressed image `blobs/`, cross-workspace `list_all_sessions` (with disk size & missing-workspace detection), lock-safe `rename_session`, `plan_prune_sessions`, crash/interruption reload repair, compaction replay, vision-gated blob hydration/stripping, and retention pruning. | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
+| `src/agent.rs` | Conversation history, turn state machine (`run_submission`, `run_shell_command`, `continue_turn`, `switch_session`, `switch_model`), unified `AgentToolbox` dispatch (`bash`, `read_file`, `read_image`, `edit_file`, `write_file`, `glob`, `grep`, `webfetch`, `explore`, `question`, `status_update`, `skill`), non-interactive idle stop-nudge loop, buffered `!` shell command context coalescing, synthetic `role: "user"` image follow-ups, auto/manual compaction, loop guards, single-writer per-tool session checkpointing (emitting `SessionChanged { session_id, persisted: true }` on first durable flush), and unified mid-batch cancellation commits. | No direct `reqwest`, `ratatui`, or `nix` calls. |
+| `src/headless.rs` | Non-interactive orchestrator (`run_headless`) for one-shot CLI runs and persistent control-plane broker workers: `BrokerQuestionPrompter`, busy-prompt rejection, `cancel`/`shutdown`/OS-signal handling, passive observer broker coexistence, and exit-code/stdout mapping. | No `ratatui`, no `crossterm`, no TTY. |
+| `src/broker/` (`mod.rs`, `herdr.rs`, `control.rs`) | Passive observer `AgentBroker` trait, `NoopBroker`, non-blocking latest-wins coalescing `BrokerHandle`, `ResumeCommandSpec`, `HerdrBroker` Unix socket NDJSON reporter, **and** bidirectional control-plane `ControlBrokerClient` (`control.rs`: persistent Unix socket NDJSON, fail-fast initial connect, exponential-backoff reconnect, and idempotent replay of active `question` & unacked `status_update`/`turn_error`). | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
+| `src/session.rs` | `SessionStore` & `SessionWriter` traits, `NoopSessionStore`, `JsonlSessionStore`, and lock-free `SessionLogFollower`: lazy per-session directory creation (`0700`/`0600`), exclusive non-blocking `flock`, append-only `events.jsonl` (`SESSION_SCHEMA_VERSION = 1`, including `ToolStatusUpdateFinished`, `TitleChanged`, and `UserShellCommand`), atomic `meta.json` sidecar, SHA-256 content-addressed image `blobs/`, cross-workspace `list_all_sessions` & `find_session_dir`, lock-safe `rename_session`, `plan_prune_sessions`, partial-line-buffered incremental tailing, crash/interruption reload repair, compaction replay, vision-gated blob hydration/stripping, and retention pruning. | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
 | `src/compaction.rs` | Pure read-only tool output deduplication, rolling image retention pruning (`prune_images_in_history`), compaction image stripping (`strip_images_for_compaction`), strict-alternation compaction prompt framing (`append_compaction_instruction`), empty-summary diagnostics (`diagnose_empty_compaction_summary`), streaming repetition detector, consecutive tool-call loop detector, and deterministic compaction history builder. | No I/O, no TUI, no syscalls. |
 | `src/fs_tools.rs` | Workspace-jailed `read_file` & `read_image` (also read-only `/skills/<id>/...`), `edit_file` (`similar` unified diffs), `write_file`, `.gitignore`-aware `glob` (`ignore` + `globset`), and `grep` (`regex`). | No TUI, no HTTP, no sandbox syscalls. |
 | `src/images.rs` | Magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), decompression-bomb pixel guard, pure-Rust auto-resizing & re-encoding (`image`) with zero-decode fast path, bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No filesystem/network I/O, no TUI, no syscalls. |
 | `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, optional external proxy, and vision-gated raster image fetching. | No TUI, no sandbox syscalls. |
 | `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, rolling image pruning, and loop guards. | No TUI, no direct syscalls. |
 | `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema (supporting optional self-contained Markdown `context`, optional `options` for multiple-choice vs open-ended free text, optional `placeholder`, and `multiple`), argument validation, and concise structured answer formatting. | No TUI, no HTTP, no sandbox. |
+| `src/status.rs` | Non-interactive turn-ending `status_update` tool schema (`StatusKind`: `completed` \| `blocked` \| `failed`, `StatusUpdateArgs`, `StatusUpdate`), validation, and `DEFAULT_IDLE_NUDGE_LIMIT`. | No TUI, no HTTP, no sandbox. |
 | `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
 | `src/markdown.rs` & `src/theme.rs` | Shared minimalist dark true-color palette (`theme.rs`) and pure Markdown-to-`ratatui::Line` conversion (`pulldown-cmark` + `syntect`) with incomplete-fence stabilization, minimalist tables, and `BlockRenderCache`. | No async runtime, no I/O, no terminal control. |
-| `src/tui/` (`mod.rs`, `app.rs`, `layout.rs`, `render.rs`, `sessions.rs`) | `AppState`, `ActiveModal` (`Help`, `Skills`, `Sessions`, `Models`), `SlashPopupState` (floating `/` autocomplete popup for built-ins + discovered skills), `QuestionPromptState`, dedicated offline cross-workspace session manager (`SessionsApp` / `draw_sessions` / `run_sessions_tui` with `/` search, `w` scope, `s` sort, `r` inline rename, `Space`/`a`/`d` multi-select bulk delete, `p` orphan/retention prune, `Enter` direct resume), CSS-inspired box-model tokens & responsive grid (`layout.rs`), virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question panels, full-fidelity `restore_session` replay, slash commands (`/model`, `/sessions`, `/continue`, `/clear`, etc.), `SIGTERM`/`SIGHUP` + RAII terminal restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
+| `src/tui/` (`mod.rs`, `app.rs`, `follow.rs`, `layout.rs`, `render.rs`, `sessions.rs`) | `AppState`, `ActiveModal` (`Help`, `Skills`, `Sessions`, `Models`), `SlashPopupState` (floating `/` autocomplete popup for built-ins + discovered skills), `QuestionPromptState`, lock-free read-only live session follower (`follow.rs`, `FrameLayout::compute_read_only`, `AppState::apply_session_record`), dedicated offline cross-workspace session manager (`SessionsApp` / `draw_sessions` / `run_sessions_tui` with `/` search, `w` scope, `s` sort, `r` inline rename, `f` read-only follow, `Space`/`a`/`d` multi-select bulk delete, `p` orphan/retention prune, `Enter` direct resume), CSS-inspired box-model tokens & responsive grid (`layout.rs`), virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question/`status_update` panels, full-fidelity `restore_session` replay, slash commands (`/model`, `/sessions`, `/continue`, `/clear`, etc.), `SIGTERM`/`SIGHUP` + RAII terminal restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
 
 ---
 
@@ -341,13 +343,36 @@ To integrate cleanly with terminal workspace managers and future agent container
   - Sends `pane.release_agent` (bounded by `400ms`) on explicit user quit (`AppAction::Quit`), while skipping release on `SIGTERM`/`SIGHUP` so a Herdr server restart preserves its stored session-restore command.
 - **Extensibility:** Adding another host broker or container backend requires only implementing `AgentBroker` in a new submodule under `src/broker/` and registering its environment probe in `detect_broker_with_env`.
 
+### 8.5 Non-Interactive Mode, Control-Plane Broker & Read-Only Session Follower (`src/headless.rs`, `src/broker/control.rs`, `src/tui/follow.rs`)
+
+- **Passive Observer vs Control-Plane Separation:** `HerdrBroker` (`HERDR_ENV=1`) remains a passive lifecycle observer and never activates the non-interactive worker loop or `question` tool. Active control-plane orchestration is opted into explicitly via `--broker-socket <PATH>`, `AGENT_BROKER_SOCKET`, or `[broker].socket` (only active under `--non-interactive`).
+- **Control-Plane NDJSON Wire Protocol (`src/broker/control.rs`, `CONTROL_PROTOCOL_VERSION = 1`, max 1 MiB/line over persistent Unix socket):**
+  - **Worker -> Broker (`WorkerMessage`, tagged by `"type"`):**
+    - `hello`: `{ protocol_version, worker_id, pid, workspace, model, session_id?, state, seq }` (sent immediately on initial connect and every reconnect).
+    - `state`: `{ seq, state: "idle" | "working" | "blocked", session_id? }`.
+    - `question`: `{ seq, id, questions: [QuestionItem] }` (blocks until answered/dismissed/cancelled; re-sent idempotently on reconnect).
+    - `status_update`: `{ seq, id, status: "completed" | "blocked" | "failed", message, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded by a new `prompt`).
+    - `turn_error`: `{ seq, id, error, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded).
+    - `command_error`: `{ request_id?, code: "busy" | "invalid_command" | "no_active_question", message }`.
+  - **Broker -> Worker (`BrokerCommand`, tagged by `"type"`):**
+    - `prompt`: `{ id?, prompt }` (rejected immediately with `busy` if not `idle`).
+    - `question_answer`: `{ id, answers?, dismissed? }` (resolves matching active `question`, or returns `no_active_question`).
+    - `cancel`: `{ id? }` (cancels active turn/tool/question via `CancellationToken` and returns to `idle`).
+    - `ack`: `{ id }` (clears buffered `status_update` / `turn_error` redelivery state).
+    - `shutdown`: `{ id? }` (aborts any active turn, flushes JSONL session cleanly, exits `0`).
+- **Headless Turn State Machine (`src/headless.rs`, `src/agent.rs`, `src/status.rs`):**
+  - Exposes `status_update` exclusively in `--non-interactive` mode (always turn-ending, persisted as `SessionRecord::ToolStatusUpdateFinished`) and exposes `question` only when a control-plane broker is attached (`BrokerQuestionPrompter`).
+  - Plain-text responses without tool calls trigger a consecutive idle stop-nudge (capped at `DEFAULT_IDLE_NUDGE_LIMIT = 5`, reset on any tool call or new turn), failing with `TurnError` upon exhaustion.
+- **Lock-Free Read-Only Session Log Follower (`src/session.rs` `SessionLogFollower`, `src/tui/follow.rs`):**
+  - Opens `<session_dir>/events.jsonl` read-only without acquiring `.lock`, probes `SessionLock::is_locked` for live `[active]`/`[idle]` status, buffers partial trailing lines until `\n`, and projects new `SessionRecord`s onto `AppState` rendered with `FrameLayout::compute_read_only` (zero coupling to `src/headless.rs` or `src/agent.rs`).
+
 ---
 
 ## 9. Configuration & Tool Schemas
 
 ### 9.1 Precedence Order
 
-1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--git-name`, `--git-email`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--git-name`, `--git-email`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`, `--non-interactive`, `-p` / `--prompt`, `--broker-socket`, `--worker-id`, `sessions --follow`)
 2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
 3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
@@ -404,6 +429,10 @@ enabled = true                          # Default: true (set false or pass --no-
 max_sessions_per_workspace = 50         # Max idle sessions retained per workspace (0 = unlimited)
 max_age_days = 30                       # Max age in days for idle sessions (0 = unlimited)
 
+[broker]
+# socket = "/run/user/1000/my-broker.sock" # Optional control-plane Unix socket (used only with --non-interactive)
+# worker_id = "repo-worker-1"              # Optional worker identifier announced in `hello`
+
 [ui]
 reasoning_expanded = false              # Initial expand/collapse state for reasoning blocks
 ```
@@ -425,6 +454,8 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
 | `AGENT_SESSION_SAVE` | `session.enabled` | `true`/`1` or `false`/`0` (`--no-save` / `--resume` override) |
 | `AGENT_SESSIONS_DIR` | `session.dir` | Session storage root override (`~/` supported) |
+| `AGENT_BROKER_SOCKET` | `broker.socket` | Control-plane broker Unix socket path (consumed only in `--non-interactive` mode) |
+| `AGENT_BROKER_WORKER_ID` | `broker.worker_id` | Control-plane worker identifier (defaults to `agent-<pid>`) |
 | `HERDR_ENV` | Herdr broker detection | Must equal `1` (together with `HERDR_PANE_ID` & `HERDR_SOCKET_PATH`) to enable `HerdrBroker` |
 | `HERDR_PANE_ID` | Herdr target pane ID | Injected by Herdr into managed panes (e.g. `w1:p1`) |
 | `HERDR_SOCKET_PATH` | Herdr Unix socket path | Local NDJSON API socket injected by Herdr |
@@ -442,5 +473,6 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `bash` | `src/sandbox/` | Yes (`/work` RW; RO in `explore`) | Fresh unprivileged Linux container per call |
 | `webfetch` | `src/webfetch.rs` | No | Host read-only HTTP/HTTPS -> Markdown (and validated raster images when vision is enabled) with SSRF + allowlist + proxy |
 | `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `read_image` (if vision enabled), `glob`, `grep`, RO `bash`, `report_findings` |
-| `question` | `src/question.rs` | No | Interactive TUI multiple-choice (`options`) or open-ended free-text prompt with optional self-contained Markdown `context` and `placeholder` (TUI sessions only) |
+| `question` | `src/question.rs` | No | Multiple-choice (`options`) or open-ended free-text prompt with optional self-contained Markdown `context` and `placeholder` (interactive TUI sessions and control-plane broker non-interactive workers) |
+| `status_update` | `src/status.rs` | No | Turn-ending structured outcome (`completed` \| `blocked` \| `failed` + concise Markdown `message`) exposed only in `--non-interactive` mode |
 | `skill` | `src/skills.rs` | No | On-demand `<skill_content>` loader (registered when >= 1 skill discovered) |

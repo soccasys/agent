@@ -1,0 +1,184 @@
+//! Lock-free read-only live TUI follower for saved or active session logs (`events.jsonl`).
+//!
+//! Reuses [`AppState`] and [`crate::tui::render::draw`] in read-only mode (hiding the composer
+//! and question panels) and polls [`SessionLogFollower`] incrementally without touching `.lock`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures_util::StreamExt;
+
+use crate::session::SessionLogFollower;
+use crate::tui::app::{AppAction, AppState, FollowHeaderState, NoticeKind};
+use crate::tui::render::draw;
+use crate::tui::{TerminalGuard, install_panic_hook, write_osc52_clipboard, write_terminal_title};
+
+const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Pure key/mouse handler for the read-only session follower (`true` => quit).
+pub fn handle_follow_key(state: &mut AppState, key: KeyEvent) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('q'), KeyModifiers::NONE)
+        | (KeyCode::Esc, _)
+        | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return true,
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => state.scroll_up(1),
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => state.scroll_down(1),
+        (KeyCode::PageUp, _) => {
+            let page = state.last_viewport_height.saturating_sub(2).max(1);
+            state.scroll_up(page);
+        }
+        (KeyCode::PageDown, _) => {
+            let page = state.last_viewport_height.saturating_sub(2).max(1);
+            state.scroll_down(page);
+        }
+        (KeyCode::Home, _) | (KeyCode::Char('g'), KeyModifiers::NONE) => state.scroll_to_top(),
+        (KeyCode::End, _) | (KeyCode::Char('G'), _) => state.scroll_to_bottom(),
+        (KeyCode::Char('t'), KeyModifiers::NONE) | (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+            state.toggle_reasoning_blocks();
+        }
+        (KeyCode::Char('o'), KeyModifiers::NONE) | (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
+            state.toggle_tool_blocks();
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Apply one incremental poll batch from [`SessionLogFollower`] onto a read-only [`AppState`].
+pub fn apply_follow_poll(state: &mut AppState, follower: &mut SessionLogFollower) {
+    match follower.poll() {
+        Ok(batch) => {
+            let active_changed = state
+                .read_only_follow
+                .as_ref()
+                .map(|f| f.active != batch.active)
+                .unwrap_or(true);
+            if active_changed {
+                state.read_only_follow = Some(FollowHeaderState {
+                    active: batch.active,
+                });
+                state.dirty = true;
+            }
+            for rec in batch.records {
+                state.apply_session_record(rec);
+            }
+            for warn in batch.warnings {
+                state.push_notice(NoticeKind::Warning, warn);
+            }
+        }
+        Err(err) => {
+            state.set_toast(format!("Follow read error: {err}"));
+        }
+    }
+}
+
+/// Build an initialized read-only [`AppState`] for following a session directory.
+pub fn new_follow_app_state(
+    session_id: String,
+    workspace_display: String,
+    reasoning_expanded_default: bool,
+    active: bool,
+) -> AppState {
+    let mut state = AppState::new(
+        String::new(),
+        String::new(),
+        false,
+        workspace_display,
+        reasoning_expanded_default,
+    );
+    state.current_session_id = Some(session_id);
+    state.read_only_follow = Some(FollowHeaderState { active });
+    state
+}
+
+/// Run the live read-only TUI follower on `session_dir` until the user quits (`q`/`Esc`/`Ctrl+C`).
+pub async fn run_follow_tui(
+    session_dir: PathBuf,
+    session_id: String,
+    workspace_display: String,
+    reasoning_expanded_default: bool,
+) -> anyhow::Result<()> {
+    let mut follower = SessionLogFollower::open(session_dir)?;
+    let initial_active = follower.is_active();
+    let mut state = new_follow_app_state(
+        session_id.clone(),
+        workspace_display,
+        reasoning_expanded_default,
+        initial_active,
+    );
+    apply_follow_poll(&mut state, &mut follower);
+
+    install_panic_hook();
+    let mut guard = TerminalGuard::enter()?;
+    let _ = write_terminal_title(&format!("agent follow · {session_id}"));
+    guard.terminal.draw(|f| draw(f, &mut state))?;
+    state.dirty = false;
+
+    let mut term_events = EventStream::new();
+    let mut poll_tick = tokio::time::interval(FOLLOW_POLL_INTERVAL);
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    loop {
+        tokio::select! {
+            _ = async {
+                match &mut sigterm {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
+            _ = async {
+                match &mut sighup {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
+            maybe_term = term_events.next() => {
+                match maybe_term {
+                    Some(Ok(Event::Key(key))) => {
+                        if handle_follow_key(&mut state, key) {
+                            break;
+                        }
+                        if state.dirty {
+                            guard.terminal.draw(|f| draw(f, &mut state))?;
+                            state.dirty = false;
+                        }
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let AppAction::CopyClipboard(copied) = state.handle_mouse_event(mouse) {
+                            let _ = write_osc52_clipboard(&copied);
+                        }
+                        if state.dirty {
+                            guard.terminal.draw(|f| draw(f, &mut state))?;
+                            state.dirty = false;
+                        }
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        guard.terminal.draw(|f| draw(f, &mut state))?;
+                        state.dirty = false;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+            _ = poll_tick.tick() => {
+                state.expire_toast();
+                apply_follow_poll(&mut state, &mut follower);
+                if state.dirty {
+                    guard.terminal.draw(|f| draw(f, &mut state))?;
+                    state.dirty = false;
+                }
+            }
+        }
+    }
+
+    drop(guard);
+    Ok(())
+}

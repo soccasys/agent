@@ -1,3 +1,4 @@
+pub mod control;
 pub mod herdr;
 
 use std::path::Path;

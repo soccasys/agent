@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use thiserror::Error;
 use crate::llm::{ChatMessage, ContentPart, MessageContent, Role, ToolCall};
 use crate::question::QuestionAnswer;
 use crate::sandbox::ToolRunStatus;
+use crate::status::StatusKind;
 
 /// Current on-disk schema version for `events.jsonl` and `meta.json`.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -186,6 +187,13 @@ pub enum SessionRecord {
         call_id: String,
         id: String,
         name: String,
+        llm_message: ChatMessage,
+    },
+    /// Turn-ending `status_update` tool call persisted in non-interactive sessions.
+    ToolStatusUpdateFinished {
+        call_id: String,
+        status: StatusKind,
+        message: String,
         llm_message: ChatMessage,
     },
     /// Synthetic tool result written when a batch is interrupted or cancelled via Esc/Ctrl+C.
@@ -426,6 +434,10 @@ pub enum TranscriptSnapshot {
     Notice {
         kind: SessionNoticeKind,
         text: String,
+    },
+    StatusUpdate {
+        status: StatusKind,
+        message: String,
     },
 }
 
@@ -704,6 +716,16 @@ impl JsonlSessionStore {
     pub fn session_dir(&self, workspace: &Path, session_id: &str) -> Result<PathBuf, SessionError> {
         validate_session_id(session_id)?;
         Ok(self.workspace_bucket(workspace).join(session_id))
+    }
+
+    /// Locate a session directory by ID across the preferred workspace first and then all other
+    /// workspace buckets, without acquiring any advisory lock (for read-only session following).
+    pub fn find_session_dir(
+        &self,
+        preferred_workspace: &Path,
+        session_id: &str,
+    ) -> Result<PathBuf, SessionError> {
+        self.locate_session_dir(preferred_workspace, session_id)
     }
 
     /// Locate a session directory by ID: checks the current workspace bucket first, then scans
@@ -1506,6 +1528,18 @@ fn load_and_repair_session(
                 }
                 maybe_commit_complete_batch(&mut pending_batch, &mut messages);
             }
+            SessionRecord::ToolStatusUpdateFinished {
+                call_id,
+                status,
+                message,
+                llm_message,
+            } => {
+                transcript.push(TranscriptSnapshot::StatusUpdate { status, message });
+                if let Some(batch) = &mut pending_batch {
+                    batch.completed_results.insert(call_id, llm_message);
+                }
+                maybe_commit_complete_batch(&mut pending_batch, &mut messages);
+            }
             SessionRecord::ToolResultSynthetic {
                 call_id,
                 tool_name,
@@ -1719,6 +1753,108 @@ fn load_and_repair_session(
         stripped_images,
         warnings,
     })
+}
+
+/// Result of a single incremental read-only poll against an active or idle session's `events.jsonl`.
+#[derive(Debug, Clone)]
+pub struct FollowBatch {
+    pub records: Vec<SessionRecord>,
+    /// Whether the session's advisory `.lock` is currently held by a live agent process.
+    pub active: bool,
+    /// Non-fatal decode warnings for malformed complete lines.
+    pub warnings: Vec<String>,
+}
+
+/// Incremental, lock-free read-only follower for `<session_dir>/events.jsonl`.
+///
+/// Buffers incomplete trailing bytes until `\n` arrives so concurrent appends from an active
+/// headless or interactive `agent` process never trigger spurious parse errors.
+pub struct SessionLogFollower {
+    session_dir: PathBuf,
+    events_path: PathBuf,
+    byte_offset: u64,
+    pending_bytes: Vec<u8>,
+}
+
+impl SessionLogFollower {
+    pub fn open(session_dir: PathBuf) -> Result<Self, SessionError> {
+        let events_path = session_dir.join(EVENTS_FILE);
+        if !events_path.is_file() {
+            let id = session_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("<unknown>")
+                .to_string();
+            return Err(SessionError::NotFound(id));
+        }
+        Ok(Self {
+            session_dir,
+            events_path,
+            byte_offset: 0,
+            pending_bytes: Vec::new(),
+        })
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    pub fn is_active(&self) -> bool {
+        SessionLock::is_locked(&self.session_dir)
+    }
+
+    /// Read any newly flushed complete JSONL lines since the last poll without locking `.lock`.
+    pub fn poll(&mut self) -> Result<FollowBatch, SessionError> {
+        let mut file = File::open(&self.events_path).map_err(|source| SessionError::Io {
+            path: self.events_path.clone(),
+            source,
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|source| SessionError::Io {
+                path: self.events_path.clone(),
+                source,
+            })?
+            .len();
+
+        let mut records = Vec::new();
+        let mut warnings = Vec::new();
+
+        if file_len > self.byte_offset {
+            file.seek(SeekFrom::Start(self.byte_offset))
+                .map_err(|source| SessionError::Io {
+                    path: self.events_path.clone(),
+                    source,
+                })?;
+            let mut chunk = Vec::new();
+            file.read_to_end(&mut chunk).map_err(|source| SessionError::Io {
+                path: self.events_path.clone(),
+                source,
+            })?;
+            self.byte_offset = self.byte_offset.saturating_add(chunk.len() as u64);
+            self.pending_bytes.extend_from_slice(&chunk);
+
+            // Consume only complete `\n`-terminated lines; keep any partial trailing bytes buffered.
+            while let Some(nl_pos) = self.pending_bytes.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.pending_bytes.drain(..=nl_pos).collect();
+                let line_str = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<SessionRecord>(trimmed) {
+                    Ok(rec) => records.push(rec),
+                    Err(err) => warnings.push(format!("Skipped malformed session record: {err}")),
+                }
+            }
+        }
+
+        Ok(FollowBatch {
+            records,
+            active: self.is_active(),
+            warnings,
+        })
+    }
 }
 
 fn interrupted_tool_snapshot(tc: &ToolCall) -> TranscriptSnapshot {
@@ -2915,5 +3051,85 @@ mod tests {
         let (loaded_after, _w3) = store.open_session(&ws, &id, "sys", false).unwrap();
         assert_eq!(loaded_after.last_prompt_tokens, 0);
         assert!(loaded_after.last_usage.is_none());
+    }
+
+    #[test]
+    fn session_log_follower_reads_incrementally_buffers_partial_lines_and_replays_status_update() {
+        let root = TempDir::new().unwrap();
+        let ws_dir = TempDir::new().unwrap();
+        let ws = std::fs::canonicalize(ws_dir.path()).unwrap();
+        let store = JsonlSessionStore::with_root(root.path().to_path_buf(), 50, Some(30));
+
+        let mut writer = store.create_session(&ws, "qwen3").unwrap();
+        let id = writer.session_id().unwrap().to_string();
+        writer
+            .append(&SessionRecord::UserPrompt {
+                display_text: "Fix bug".into(),
+                llm_prompt: "Fix bug".into(),
+                preloaded_skill: None,
+                timestamp: 1_700_000_000,
+            })
+            .unwrap();
+
+        let session_dir = store.find_session_dir(&ws, &id).unwrap();
+        let mut follower = SessionLogFollower::open(session_dir.clone()).unwrap();
+
+        // While writer holds advisory lock, follower reads without blocking and sees active=true.
+        let batch1 = follower.poll().unwrap();
+        assert!(batch1.active);
+        assert!(batch1.warnings.is_empty());
+        assert_eq!(batch1.records.len(), 2); // Header + UserPrompt
+
+        // Simulate a partial concurrent write (no trailing newline yet): must buffer cleanly.
+        let status_rec = SessionRecord::ToolStatusUpdateFinished {
+            call_id: "su-1".into(),
+            status: StatusKind::Completed,
+            message: "Bug fixed and tested.".into(),
+            llm_message: ChatMessage::tool_result("su-1", "Status update (completed) recorded."),
+        };
+        let full_line = format!("{}\n", serde_json::to_string(&status_rec).unwrap());
+        let split_at = full_line.len() / 2;
+        let events_path = session_dir.join(EVENTS_FILE);
+        {
+            let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+            f.write_all(&full_line.as_bytes()[..split_at]).unwrap();
+            f.flush().unwrap();
+        }
+        let partial_batch = follower.poll().unwrap();
+        assert!(partial_batch.records.is_empty());
+        assert!(partial_batch.warnings.is_empty());
+
+        // Complete the trailing line -> follower emits the parsed ToolStatusUpdateFinished record.
+        {
+            let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+            f.write_all(&full_line.as_bytes()[split_at..]).unwrap();
+            f.flush().unwrap();
+        }
+        let batch2 = follower.poll().unwrap();
+        assert!(batch2.active);
+        assert_eq!(batch2.records.len(), 1);
+        assert!(matches!(
+            &batch2.records[0],
+            SessionRecord::ToolStatusUpdateFinished {
+                status: StatusKind::Completed,
+                message,
+                ..
+            } if message == "Bug fixed and tested."
+        ));
+
+        // Dropping writer releases `.lock` -> follower observes active=false and resume replays cleanly.
+        drop(writer);
+        let batch3 = follower.poll().unwrap();
+        assert!(!batch3.active);
+        assert!(batch3.records.is_empty());
+
+        let (loaded, _w2) = store.open_session(&ws, &id, "sys", false).unwrap();
+        assert!(loaded.transcript.iter().any(|b| matches!(
+            b,
+            TranscriptSnapshot::StatusUpdate {
+                status: StatusKind::Completed,
+                message,
+            } if message == "Bug fixed and tested."
+        )));
     }
 }

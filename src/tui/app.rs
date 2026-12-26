@@ -17,8 +17,11 @@ use crate::markdown::{
 };
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
-use crate::session::{LoadedSession, SessionNoticeKind, SessionSummary, TranscriptSnapshot};
+use crate::session::{
+    LoadedSession, SessionNoticeKind, SessionRecord, SessionSummary, TranscriptSnapshot,
+};
 use crate::skills::{SkillRegistry, format_skill_content};
+use crate::status::StatusKind;
 use crate::theme;
 use crate::tui::layout::{
     self, CARD_PAD_RIGHT, RAIL_INDENT, TEXT_RAIL_OFFSET,
@@ -171,6 +174,12 @@ pub enum TranscriptBlock {
     Notice {
         kind: NoticeKind,
         text: String,
+        version: u64,
+        cache: BlockRenderCache,
+    },
+    StatusUpdate {
+        status: StatusKind,
+        message: String,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -734,6 +743,47 @@ impl TranscriptBlock {
                     Style::default().fg(color),
                     Style::default().fg(color),
                 )
+            }),
+            TranscriptBlock::StatusUpdate {
+                status,
+                message,
+                version,
+                cache,
+            } => cache.get_or_render(w, false, *version, |width, _| {
+                let width = width as usize;
+                let bg = theme::BG_SURFACE;
+                let (accent, badge) = match status {
+                    StatusKind::Completed => (theme::ACCENT_GREEN, "● status_update · completed"),
+                    StatusKind::Blocked => (theme::ACCENT_YELLOW, "● status_update · blocked"),
+                    StatusKind::Failed => (theme::ACCENT_RED, "● status_update · failed"),
+                };
+                let bar = Style::default().fg(accent).bg(bg);
+                let mut lines = vec![
+                    pad_surface_line(vec![Span::styled("┃", bar)], width, bg),
+                    pad_surface_line(
+                        vec![
+                            Span::styled("┃ ", bar),
+                            Span::styled(
+                                badge,
+                                Style::default()
+                                    .fg(accent)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ],
+                        width,
+                        bg,
+                    ),
+                ];
+                let md_width = width.saturating_sub(TEXT_RAIL_OFFSET + CARD_PAD_RIGHT).max(4);
+                let rendered = render_markdown_on_surface(message, md_width, bg);
+                for mut line in rendered {
+                    let mut spans = vec![Span::styled("┃ ", bar)];
+                    spans.append(&mut line.spans);
+                    lines.push(pad_surface_line(spans, width, bg));
+                }
+                lines.push(pad_surface_line(vec![Span::styled("┃", bar)], width, bg));
+                lines
             }),
         }
     }
@@ -1939,6 +1989,13 @@ pub fn filtered_model_indices(items: &[ModelInfo], filter: &str) -> Vec<usize> {
     prefix
 }
 
+/// Read-only live session log follower metadata displayed in the status bar when `AppState`
+/// runs in follow mode (hiding the composer and question panels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowHeaderState {
+    pub active: bool,
+}
+
 pub struct AppState {
     pub model: String,
     pub base_url: String,
@@ -1979,6 +2036,7 @@ pub struct AppState {
     pub telemetry: Option<TurnTelemetry>,
     step_tps_updated_this_turn: bool,
     pub toast: Option<(String, Instant)>,
+    pub read_only_follow: Option<FollowHeaderState>,
     pub dirty: bool,
 }
 
@@ -2045,6 +2103,7 @@ impl AppState {
             telemetry: None,
             step_tps_updated_this_turn: false,
             toast: None,
+            read_only_follow: None,
             dirty: true,
         };
         for warning in skills.warnings() {
@@ -2392,6 +2451,14 @@ impl AppState {
                     version: 1,
                     cache: BlockRenderCache::default(),
                 },
+                TranscriptSnapshot::StatusUpdate { status, message } => {
+                    TranscriptBlock::StatusUpdate {
+                        status: *status,
+                        message: message.clone(),
+                        version: 1,
+                        cache: BlockRenderCache::default(),
+                    }
+                }
             };
             self.blocks.push(block);
         }
@@ -2443,6 +2510,301 @@ impl AppState {
             format!("Resumed session {}.", loaded.id)
         };
         self.push_notice(NoticeKind::Info, summary_notice);
+        self.dirty = true;
+    }
+
+    /// Incrementally project a single persisted [`SessionRecord`] onto this visual transcript
+    /// (used by the lock-free read-only session log follower without duplicating rendering logic).
+    pub fn apply_session_record(&mut self, record: SessionRecord) {
+        let reasoning_collapsed = !self.reasoning_expanded_default;
+        let tool_collapsed = !self.tool_output_expanded_default;
+
+        match record {
+            SessionRecord::Header {
+                session_id,
+                workspace,
+                model,
+                ..
+            } => {
+                self.current_session_id = Some(session_id);
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                if !workspace.as_os_str().is_empty() {
+                    self.workspace_display = workspace.display().to_string();
+                }
+            }
+            SessionRecord::UserPrompt {
+                display_text,
+                preloaded_skill,
+                ..
+            } => {
+                self.blocks.push(TranscriptBlock::User {
+                    text: display_text,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+                if let Some((id, name)) = preloaded_skill {
+                    self.blocks.push(TranscriptBlock::SkillLoaded {
+                        id,
+                        name,
+                        version: 1,
+                        cache: BlockRenderCache::default(),
+                    });
+                }
+            }
+            SessionRecord::AssistantReasoning { text, elapsed_ms } => {
+                self.blocks.push(TranscriptBlock::Reasoning {
+                    text,
+                    started_at: Instant::now(),
+                    elapsed: Some(Duration::from_millis(elapsed_ms)),
+                    collapsed: reasoning_collapsed,
+                    active: false,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::AssistantToolBatch { content, .. } => {
+                if let Some(text) = content
+                    && !text.is_empty()
+                {
+                    self.blocks.push(TranscriptBlock::AssistantMarkdown {
+                        text,
+                        streaming: false,
+                        footer: None,
+                        version: 1,
+                        cache: BlockRenderCache::default(),
+                    });
+                }
+            }
+            SessionRecord::ToolBashFinished {
+                call_id,
+                command,
+                status,
+                exit_code,
+                duration_ms,
+                output_preview,
+                truncated,
+                ..
+            } => {
+                self.blocks.push(TranscriptBlock::ToolCall {
+                    call_id,
+                    command,
+                    status: Some(status),
+                    exit_code,
+                    duration: Some(Duration::from_millis(duration_ms)),
+                    output: output_preview,
+                    truncated,
+                    collapsed: tool_collapsed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolActivityFinished {
+                tool_name,
+                summary,
+                diff_preview,
+                is_error,
+                ..
+            } => {
+                self.blocks.push(TranscriptBlock::ToolActivity {
+                    tool_name,
+                    summary,
+                    diff_preview,
+                    is_error,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolExploreFinished {
+                call_id,
+                mission,
+                steps,
+                duration_ms,
+                context_tokens,
+                tokens_per_sec,
+                is_error,
+                preview,
+                ..
+            } => {
+                self.blocks.push(TranscriptBlock::ExploreCard {
+                    call_id,
+                    mission,
+                    live_status: None,
+                    steps: Some(steps),
+                    duration: Some(Duration::from_millis(duration_ms)),
+                    context_tokens,
+                    max_context_tokens: self.max_context_tokens,
+                    tokens_per_sec,
+                    is_error,
+                    preview,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolQuestionFinished {
+                answers, dismissed, ..
+            } => {
+                self.blocks.push(TranscriptBlock::QuestionSummary {
+                    answers,
+                    dismissed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolSkillFinished { id, name, .. } => {
+                self.blocks.push(TranscriptBlock::SkillLoaded {
+                    id,
+                    name,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolStatusUpdateFinished {
+                status, message, ..
+            } => {
+                self.blocks.push(TranscriptBlock::StatusUpdate {
+                    status,
+                    message,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolResultSynthetic {
+                tool_name, reason, ..
+            } => {
+                self.blocks.push(TranscriptBlock::ToolActivity {
+                    tool_name: tool_name.clone(),
+                    summary: format!("{tool_name} ({reason})"),
+                    diff_preview: None,
+                    is_error: true,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::ToolBatchImages { .. }
+            | SessionRecord::TurnEnded { .. }
+            | SessionRecord::TitleChanged { .. } => {}
+            SessionRecord::AssistantFinal { content } => {
+                self.blocks.push(TranscriptBlock::AssistantMarkdown {
+                    text: content,
+                    streaming: false,
+                    footer: None,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            SessionRecord::StepUsage {
+                prompt_tokens,
+                completion_tokens,
+                tokens_per_sec,
+                model,
+            } => {
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                let carried_tps = tokens_per_sec
+                    .or_else(|| self.telemetry.as_ref().and_then(|t| t.tokens_per_sec));
+                self.telemetry = Some(TurnTelemetry {
+                    prompt_tokens,
+                    completion_tokens,
+                    elapsed: Duration::ZERO,
+                    tokens_per_sec: carried_tps,
+                });
+            }
+            SessionRecord::TurnUsage {
+                prompt_tokens,
+                completion_tokens,
+                elapsed_ms,
+                tokens_per_sec,
+                step_tokens_per_sec,
+                model,
+            } => {
+                if !model.is_empty() {
+                    self.model = model.clone();
+                }
+                let tps = tokens_per_sec
+                    .map(|v| format!(" · {v:.1} tok/s"))
+                    .unwrap_or_default();
+                let meta = format!(
+                    "{model} · {:.1}s{tps}",
+                    Duration::from_millis(elapsed_ms).as_secs_f64()
+                );
+                if let Some(TranscriptBlock::AssistantMarkdown {
+                    footer, version, ..
+                }) = self
+                    .blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|b| matches!(b, TranscriptBlock::AssistantMarkdown { .. }))
+                {
+                    *footer = Some(meta);
+                    *version += 1;
+                }
+                let bar_tps = step_tokens_per_sec
+                    .or(tokens_per_sec)
+                    .or_else(|| self.telemetry.as_ref().and_then(|t| t.tokens_per_sec));
+                self.telemetry = Some(TurnTelemetry {
+                    prompt_tokens,
+                    completion_tokens,
+                    elapsed: Duration::from_millis(elapsed_ms),
+                    tokens_per_sec: bar_tps,
+                });
+            }
+            SessionRecord::Compacted {
+                before_messages,
+                summary_chars,
+                automatic,
+                ..
+            } => {
+                self.telemetry = None;
+                let kind_label = if automatic {
+                    "Auto-compacted"
+                } else {
+                    "Compacted"
+                };
+                self.push_notice(
+                    NoticeKind::Info,
+                    format!(
+                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
+                    ),
+                );
+            }
+            SessionRecord::LoopGuardWarning { message, .. } => {
+                self.push_notice(NoticeKind::Warning, message);
+            }
+            SessionRecord::Notice { kind, text } => {
+                let ui_kind = match kind {
+                    SessionNoticeKind::Info => NoticeKind::Info,
+                    SessionNoticeKind::Warning => NoticeKind::Warning,
+                    SessionNoticeKind::Error => NoticeKind::Error,
+                };
+                self.push_notice(ui_kind, text);
+            }
+            SessionRecord::UserShellCommand {
+                call_id,
+                command,
+                status,
+                exit_code,
+                duration_ms,
+                output_preview,
+                truncated,
+                ..
+            } => {
+                self.blocks.push(TranscriptBlock::ToolCall {
+                    call_id,
+                    command,
+                    status: Some(status),
+                    exit_code,
+                    duration: Some(Duration::from_millis(duration_ms)),
+                    output: output_preview,
+                    truncated,
+                    collapsed: tool_collapsed,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+        }
         self.dirty = true;
     }
 
@@ -4125,6 +4487,15 @@ impl AppState {
                 self.blocks.push(TranscriptBlock::SkillLoaded {
                     id,
                     name,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
+            }
+            AgentEvent::StatusUpdated(update) => {
+                self.finalize_active_streaming_blocks();
+                self.blocks.push(TranscriptBlock::StatusUpdate {
+                    status: update.status,
+                    message: update.message,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });

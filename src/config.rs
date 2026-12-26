@@ -67,6 +67,10 @@ pub enum CliCommand {
         /// Print saved sessions to stdout offline and exit instead of opening the TUI
         #[arg(long)]
         list: bool,
+
+        /// Open a live read-only TUI follower on a saved or active session log
+        #[arg(long, value_name = "SESSION_ID")]
+        follow: Option<String>,
     },
 }
 
@@ -188,6 +192,26 @@ pub struct CliArgs {
     /// Delete an idle saved session by ID for the active workspace and exit
     #[arg(long, value_name = "SESSION_ID")]
     pub delete_session: Option<String>,
+
+    /// Run headless without a TUI (one-shot with prompt, or long-lived worker with --broker-socket)
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Initial prompt for --non-interactive mode (also accepts non-empty piped stdin or positional PROMPT)
+    #[arg(long, short = 'p', value_name = "PROMPT")]
+    pub prompt: Option<String>,
+
+    /// Control-plane broker Unix domain socket path for --non-interactive worker mode
+    #[arg(long = "broker-socket", value_name = "PATH")]
+    pub broker_socket: Option<PathBuf>,
+
+    /// Worker identifier reported in control-plane broker handshake (defaults to agent-<pid>)
+    #[arg(long = "worker-id", value_name = "ID")]
+    pub worker_id: Option<String>,
+
+    /// Optional positional initial prompt for --non-interactive mode
+    #[arg(value_name = "PROMPT")]
+    pub positional_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -206,7 +230,16 @@ struct FileConfig {
     #[serde(default)]
     session: FileSessionConfig,
     #[serde(default)]
+    broker: FileBrokerConfig,
+    #[serde(default)]
     ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBrokerConfig {
+    socket: Option<String>,
+    worker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -293,6 +326,12 @@ pub enum ResumeTarget {
     Id(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlBrokerConfig {
+    pub socket: Option<PathBuf>,
+    pub worker_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub llm: LlmConfig,
@@ -304,6 +343,9 @@ pub struct AppConfig {
     pub resume: Option<ResumeTarget>,
     pub ui: UiConfig,
     pub workspace: PathBuf,
+    pub non_interactive: bool,
+    pub initial_prompt: Option<String>,
+    pub broker: ControlBrokerConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -751,6 +793,76 @@ impl AppConfig {
             None => Some(DEFAULT_MAX_SESSION_AGE_DAYS),
         };
 
+        if let Some(CliCommand::Sessions { list, follow, .. }) = &cli.command {
+            if cli.non_interactive {
+                return Err(ConfigError::Validation(
+                    "--non-interactive cannot be combined with subcommands".to_string(),
+                ));
+            }
+            if *list && follow.is_some() {
+                return Err(ConfigError::Validation(
+                    "--follow cannot be combined with --list".to_string(),
+                ));
+            }
+            if let Some(id) = follow {
+                validate_session_id(id.trim())
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            }
+        }
+
+        if cli.prompt.is_some() && cli.positional_prompt.is_some() {
+            return Err(ConfigError::Validation(
+                "cannot specify both --prompt and a positional prompt".to_string(),
+            ));
+        }
+
+        if !cli.non_interactive {
+            if cli.prompt.is_some() || cli.positional_prompt.is_some() {
+                return Err(ConfigError::Validation(
+                    "initial prompt requires --non-interactive".to_string(),
+                ));
+            }
+            if cli.broker_socket.is_some() {
+                return Err(ConfigError::Validation(
+                    "--broker-socket requires --non-interactive".to_string(),
+                ));
+            }
+            if cli.worker_id.is_some() {
+                return Err(ConfigError::Validation(
+                    "--worker-id requires --non-interactive".to_string(),
+                ));
+            }
+        }
+
+        let initial_prompt = cli
+            .prompt
+            .as_deref()
+            .or(cli.positional_prompt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let (broker_socket, worker_id) = if cli.non_interactive {
+            let socket = cli
+                .broker_socket
+                .as_ref()
+                .map(|p| expand_tilde(p, home))
+                .or_else(|| {
+                    non_empty_env(env, "AGENT_BROKER_SOCKET")
+                        .map(|p| expand_tilde(Path::new(&p), home))
+                })
+                .or_else(|| {
+                    non_empty_opt(&file.broker.socket)
+                        .map(|p| expand_tilde(Path::new(&p), home))
+                });
+            let worker_id = non_empty_opt(&cli.worker_id)
+                .or_else(|| non_empty_env(env, "AGENT_BROKER_WORKER_ID"))
+                .or_else(|| non_empty_opt(&file.broker.worker_id));
+            (socket, worker_id)
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             llm: LlmConfig {
                 base_url,
@@ -806,6 +918,12 @@ impl AppConfig {
             resume,
             ui: UiConfig { reasoning_expanded },
             workspace,
+            non_interactive: cli.non_interactive,
+            initial_prompt,
+            broker: ControlBrokerConfig {
+                socket: broker_socket,
+                worker_id,
+            },
         })
     }
 }
@@ -1294,7 +1412,8 @@ max_age_days = 0
             after.command,
             Some(CliCommand::Sessions {
                 current: true,
-                list: true
+                list: true,
+                follow: None,
             })
         );
         assert_eq!(
@@ -1317,7 +1436,8 @@ max_age_days = 0
             before.command,
             Some(CliCommand::Sessions {
                 current: false,
-                list: false
+                list: false,
+                follow: None,
             })
         );
         assert_eq!(
@@ -1388,5 +1508,122 @@ git_email = "toml@example.com"
             ..Default::default()
         };
         assert!(AppConfig::load_with_env(&cli_bad, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn non_interactive_and_control_broker_config_precedence_and_validation() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[broker]
+socket = "/tmp/toml-broker.sock"
+worker_id = "toml-worker"
+"#,
+        )
+        .unwrap();
+
+        // Interactive mode ignores AGENT_BROKER_SOCKET / [broker] silently.
+        let interactive = CliArgs::try_parse_from([
+            "agent",
+            "--config",
+            cfg_file.to_str().unwrap(),
+            "--workspace",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let loaded_i = AppConfig::load_with_env(&interactive, dir.path(), |k| match k {
+            "AGENT_BROKER_SOCKET" => Some("/tmp/env-broker.sock".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!loaded_i.non_interactive);
+        assert_eq!(loaded_i.broker.socket, None);
+        assert_eq!(loaded_i.broker.worker_id, None);
+
+        // Explicit --prompt or --broker-socket without --non-interactive is rejected.
+        let bad_prompt = CliArgs::try_parse_from(["agent", "--prompt", "hi"]).unwrap();
+        assert!(AppConfig::load_with_env(&bad_prompt, dir.path(), |_| None).is_err());
+        let bad_sock = CliArgs::try_parse_from(["agent", "--broker-socket", "/tmp/a.sock"]).unwrap();
+        assert!(AppConfig::load_with_env(&bad_sock, dir.path(), |_| None).is_err());
+
+        // Non-interactive resolves CLI > ENV > TOML for broker socket and worker ID.
+        let ni_env = CliArgs::try_parse_from([
+            "agent",
+            "--non-interactive",
+            "--config",
+            cfg_file.to_str().unwrap(),
+            "--workspace",
+            dir.path().to_str().unwrap(),
+            "run tests",
+        ])
+        .unwrap();
+        let loaded_env = AppConfig::load_with_env(&ni_env, dir.path(), |k| match k {
+            "AGENT_BROKER_SOCKET" => Some("/tmp/env-broker.sock".into()),
+            "AGENT_BROKER_WORKER_ID" => Some("env-worker".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(loaded_env.non_interactive);
+        assert_eq!(loaded_env.initial_prompt.as_deref(), Some("run tests"));
+        assert_eq!(
+            loaded_env.broker.socket,
+            Some(PathBuf::from("/tmp/env-broker.sock"))
+        );
+        assert_eq!(loaded_env.broker.worker_id.as_deref(), Some("env-worker"));
+
+        // CLI overrides ENV and TOML; passing both --prompt and positional fails.
+        let ni_cli = CliArgs::try_parse_from([
+            "agent",
+            "--non-interactive",
+            "--broker-socket",
+            "/tmp/cli.sock",
+            "--worker-id",
+            "cli-worker",
+            "-p",
+            "check repo",
+        ])
+        .unwrap();
+        let loaded_cli = AppConfig::load_with_env(&ni_cli, dir.path(), |k| match k {
+            "AGENT_BROKER_SOCKET" => Some("/tmp/env-broker.sock".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(loaded_cli.initial_prompt.as_deref(), Some("check repo"));
+        assert_eq!(
+            loaded_cli.broker.socket,
+            Some(PathBuf::from("/tmp/cli.sock"))
+        );
+        assert_eq!(loaded_cli.broker.worker_id.as_deref(), Some("cli-worker"));
+
+        let both_prompts = CliArgs::try_parse_from([
+            "agent",
+            "--non-interactive",
+            "-p",
+            "one",
+            "two",
+        ])
+        .unwrap();
+        assert!(AppConfig::load_with_env(&both_prompts, dir.path(), |_| None).is_err());
+
+        // `agent sessions --follow <id>` parses cleanly and conflicts with `--list`.
+        let follow_ok = CliArgs::try_parse_from([
+            "agent",
+            "sessions",
+            "--follow",
+            "20261226-120000-abcdef",
+        ])
+        .unwrap();
+        assert!(AppConfig::load_with_env(&follow_ok, dir.path(), |_| None).is_ok());
+        let follow_list = CliArgs::try_parse_from([
+            "agent",
+            "sessions",
+            "--list",
+            "--follow",
+            "20261226-120000-abcdef",
+        ])
+        .unwrap();
+        assert!(AppConfig::load_with_env(&follow_list, dir.path(), |_| None).is_err());
     }
 }

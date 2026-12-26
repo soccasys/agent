@@ -39,6 +39,10 @@ use crate::session::{
     SessionStore, SessionWriter, TurnOutcome, unix_now_secs,
 };
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
+use crate::status::{
+    DEFAULT_IDLE_NUDGE_LIMIT, StatusUpdate, StatusUpdateArgs, status_update_tool_definition,
+    validate_status_update_args,
+};
 use crate::webfetch::{
     WebFetchArgs, WebFetcher, sanitize_url_for_display, webfetch_tool_definition_with_vision,
 };
@@ -142,6 +146,7 @@ pub enum AgentEvent {
         answers: Vec<QuestionAnswer>,
         dismissed: bool,
     },
+    StatusUpdated(StatusUpdate),
     SkillLoaded {
         id: String,
         name: String,
@@ -206,6 +211,10 @@ pub struct AgentOptions {
     pub vision_enabled: bool,
     pub image_limits: ImageLimits,
     pub max_images_in_context: usize,
+    /// When `true`, exposes `status_update` and nudges the model if it tries to end a turn with plain text.
+    pub non_interactive: bool,
+    /// Consecutive plain-text stop nudges permitted in non-interactive mode before failing the turn.
+    pub idle_nudge_limit: usize,
 }
 
 impl AgentOptions {
@@ -230,6 +239,8 @@ impl AgentOptions {
             vision_enabled: false,
             image_limits: ImageLimits::default(),
             max_images_in_context: DEFAULT_MAX_IMAGES_IN_CONTEXT,
+            non_interactive: false,
+            idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
         }
     }
 }
@@ -998,6 +1009,7 @@ impl Agent {
         let mut total_completion_tokens: u64 = 0;
         let mut total_stream_time = Duration::ZERO;
         let mut auto_compact_failed_this_turn = false;
+        let mut consecutive_idle_nudges: usize = 0;
 
         for iteration in 0usize.. {
             if let Some(limit) = self.options.max_turns
@@ -1398,6 +1410,68 @@ impl Agent {
 
             let tool_calls = tool_asm.finish();
             if tool_calls.is_empty() {
+                if self.options.non_interactive {
+                    consecutive_idle_nudges += 1;
+                    if consecutive_idle_nudges <= self.options.idle_nudge_limit {
+                        let assistant_text = if content.trim().is_empty() {
+                            "(empty response)".to_string()
+                        } else {
+                            content.clone()
+                        };
+                        self.messages
+                            .push(ChatMessage::assistant(Some(assistant_text.clone()), None));
+                        self.persist_record(
+                            &SessionRecord::AssistantFinal {
+                                content: assistant_text,
+                            },
+                            Some(events),
+                        );
+
+                        let ui_warn = format!(
+                            "Model replied without calling `status_update` (nudge {}/{}); prompting to continue or call `status_update`.",
+                            consecutive_idle_nudges, self.options.idle_nudge_limit
+                        );
+                        let llm_nudge = if self.toolbox.prompter.is_some() {
+                            "SYSTEM REMINDER: You are running in non-interactive mode and cannot finish a turn with plain text. Either continue working with tools, ask the user via the `question` tool if you need input to proceed, or call `status_update` (`{\"status\": \"completed\" | \"blocked\" | \"failed\", \"message\": \"...\"}`) to conclude this turn."
+                        } else {
+                            "SYSTEM REMINDER: You are running in non-interactive mode and cannot finish a turn with plain text. Either continue working with tools or call `status_update` (`{\"status\": \"completed\" | \"blocked\" | \"failed\", \"message\": \"...\"}`) to conclude this turn."
+                        };
+                        let llm_warn = ChatMessage::user(llm_nudge);
+                        self.persist_record(
+                            &SessionRecord::LoopGuardWarning {
+                                message: ui_warn.clone(),
+                                injected_user_message: Some(llm_warn.clone()),
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::LoopGuardWarning(ui_warn)).await;
+                        self.messages.push(llm_warn);
+                        continue;
+                    }
+
+                    let err_msg = format!(
+                        "Model stopped without calling `status_update` after {} consecutive nudge(s).",
+                        self.options.idle_nudge_limit
+                    );
+                    self.persist_record(
+                        &SessionRecord::Notice {
+                            kind: SessionNoticeKind::Error,
+                            text: err_msg.clone(),
+                        },
+                        Some(events),
+                    );
+                    self.persist_record(
+                        &SessionRecord::TurnEnded {
+                            outcome: TurnOutcome::Error,
+                            timestamp: unix_now_secs(),
+                        },
+                        Some(events),
+                    );
+                    let _ = events.send(AgentEvent::TurnError(err_msg)).await;
+                    let _ = events.send(AgentEvent::TurnFinished).await;
+                    return;
+                }
+
                 self.messages
                     .push(ChatMessage::assistant(Some(content.clone()), None));
                 self.persist_record(&SessionRecord::AssistantFinal { content }, Some(events));
@@ -1432,6 +1506,9 @@ impl Agent {
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
             }
+
+            // Any real tool call batch resets the consecutive plain-text stop nudge counter.
+            consecutive_idle_nudges = 0;
 
             if !step_usage_persisted {
                 self.persist_record(
@@ -1488,6 +1565,7 @@ impl Agent {
             let mut staged_results = Vec::with_capacity(tool_calls.len());
             let mut staged_images: Vec<ImageAttachment> = Vec::new();
             let mut batch_cancelled = false;
+            let mut reported_status: Option<StatusUpdate> = None;
 
             for tc in &tool_calls {
                 if batch_cancelled || cancel.is_cancelled() {
@@ -1517,6 +1595,15 @@ impl Agent {
                         if let Some(att) = image {
                             staged_images.push(*att);
                         }
+                    }
+                    ToolStepOutcome::StatusUpdate {
+                        message,
+                        record,
+                        update,
+                    } => {
+                        self.persist_record(&record, Some(events));
+                        staged_results.push(message);
+                        reported_status = Some(update);
                     }
                     ToolStepOutcome::Cancelled { partial_record } => {
                         batch_cancelled = true;
@@ -1570,6 +1657,40 @@ impl Agent {
                     Some(events),
                 );
                 let _ = events.send(AgentEvent::TurnCancelled).await;
+                let _ = events.send(AgentEvent::TurnFinished).await;
+                return;
+            }
+
+            if let Some(update) = reported_status {
+                let elapsed = turn_started.elapsed();
+                let tps = compute_tokens_per_sec(total_completion_tokens, total_stream_time);
+                self.persist_record(
+                    &SessionRecord::TurnUsage {
+                        prompt_tokens: last_step_prompt_tokens,
+                        completion_tokens: last_step_completion_tokens,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        tokens_per_sec: tps,
+                        step_tokens_per_sec: last_step_tps,
+                        model: self.options.model.clone(),
+                    },
+                    Some(events),
+                );
+                self.persist_record(
+                    &SessionRecord::TurnEnded {
+                        outcome: TurnOutcome::Completed,
+                        timestamp: unix_now_secs(),
+                    },
+                    Some(events),
+                );
+                let _ = events.send(AgentEvent::StatusUpdated(update)).await;
+                emit_usage(
+                    events,
+                    last_step_prompt_tokens,
+                    last_step_completion_tokens,
+                    elapsed,
+                    tps,
+                )
+                .await;
                 let _ = events.send(AgentEvent::TurnFinished).await;
                 return;
             }
@@ -1638,6 +1759,7 @@ impl Agent {
             "webfetch" => self.execute_webfetch(tc, cancel, events).await,
             "explore" => self.execute_explore(tc, cancel, events).await,
             "question" => self.execute_question_tool(tc, cancel, events).await,
+            "status_update" => self.execute_status_update_tool(tc),
             "skill" => self.execute_skill_tool(tc, events).await,
             other => {
                 let names: Vec<&str> = self
@@ -2232,6 +2354,60 @@ impl Agent {
         }
     }
 
+    fn execute_status_update_tool(&self, tc: &ToolCall) -> ToolStepOutcome {
+        if !self.options.non_interactive {
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "unavailable",
+                "Error: 'status_update' tool is only available in non-interactive mode.".into(),
+            );
+        }
+
+        let parsed: StatusUpdateArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(args) => args,
+            Err(err) => {
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
+                    format!(
+                        "Error: invalid JSON arguments for 'status_update' tool: {err}. Expected {{\"status\": \"completed\"|\"blocked\"|\"failed\", \"message\": \"...\"}}."
+                    ),
+                );
+            }
+        };
+
+        if let Err(err) = validate_status_update_args(&parsed) {
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "invalid parameters",
+                format!("Error: invalid 'status_update' tool parameters: {err}"),
+            );
+        }
+
+        let llm_message = ChatMessage::tool_result(
+            tc.id.clone(),
+            format!(
+                "Status update ({}) recorded. Turn complete.",
+                parsed.status.as_str()
+            ),
+        );
+        let update = StatusUpdate {
+            id: tc.id.clone(),
+            status: parsed.status,
+            message: parsed.message.clone(),
+        };
+        ToolStepOutcome::StatusUpdate {
+            record: SessionRecord::ToolStatusUpdateFinished {
+                call_id: tc.id.clone(),
+                status: parsed.status,
+                message: parsed.message,
+                llm_message: llm_message.clone(),
+            },
+            message: llm_message,
+            update,
+        }
+    }
+
     async fn execute_skill_tool(
         &self,
         tc: &ToolCall,
@@ -2429,6 +2605,11 @@ enum ToolStepOutcome {
         image: Option<Box<ImageAttachment>>,
         record: SessionRecord,
     },
+    StatusUpdate {
+        message: ChatMessage,
+        record: SessionRecord,
+        update: StatusUpdate,
+    },
     Cancelled {
         partial_record: Option<SessionRecord>,
     },
@@ -2605,8 +2786,23 @@ fn build_tools_and_prompt(
     if toolbox.prompter.is_some() {
         tool_defs.push(question_tool_definition());
     }
+    if options.non_interactive {
+        tool_defs.push(status_update_tool_definition());
+    }
 
     let mut effective_system_prompt = options.system_prompt.clone();
+    if options.non_interactive {
+        let question_guidance = if toolbox.prompter.is_some() {
+            "When you need user input or a decision mid-turn to continue working, call the `question` tool (it suspends and relays through the broker). Reserve `status_update` with `status: \"blocked\"` for situations where you cannot proceed and must hand control back to the caller."
+        } else {
+            "No interactive user or broker is attached, so `question` is unavailable. Proceed with reasonable defaults when safe, or call `status_update` with `status: \"blocked\"` if critical input or host prerequisites are missing."
+        };
+        effective_system_prompt.push_str(&format!(
+            "\n\nNon-interactive mode:\n\
+             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a concise, self-contained Markdown `message`.\n\
+             - {question_guidance}"
+        ));
+    }
     if options.vision_enabled && !effective_system_prompt.contains("read_image") {
         let web_note = if toolbox.webfetch.is_some() {
             " `webfetch` can also fetch remote PNG/JPEG/WebP/GIF image URLs for visual inspection."

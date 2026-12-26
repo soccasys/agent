@@ -1899,6 +1899,94 @@ fn models_modal_supports_startup_selection_filtering_refresh_and_mid_session_swi
 }
 
 #[test]
+fn read_only_session_follower_renders_live_records_status_update_and_hides_composer() {
+    use agent::llm::ChatMessage;
+    use agent::session::{JsonlSessionStore, SessionLogFollower, SessionRecord, SessionStore};
+    use agent::status::StatusKind;
+    use agent::tui::follow::{apply_follow_poll, handle_follow_key, new_follow_app_state};
+
+    let root = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(ws_dir.path()).unwrap();
+    let store = JsonlSessionStore::with_root(root.path().to_path_buf(), 50, Some(30));
+
+    let mut writer = store.create_session(&ws, "qwen3-coder").unwrap();
+    let sid = writer.session_id().unwrap().to_string();
+    writer
+        .append(&SessionRecord::UserPrompt {
+            display_text: "Investigate flaky test".into(),
+            llm_prompt: "Investigate flaky test".into(),
+            preloaded_skill: None,
+            timestamp: 1_700_000_000,
+        })
+        .unwrap();
+    writer
+        .append(&SessionRecord::ToolStatusUpdateFinished {
+            call_id: "su-1".into(),
+            status: StatusKind::Completed,
+            message: "Root cause fixed in **worker.rs**.".into(),
+            llm_message: ChatMessage::tool_result("su-1", "Status update (completed) recorded."),
+        })
+        .unwrap();
+
+    let session_dir = store.find_session_dir(&ws, &sid).unwrap();
+    let mut follower = SessionLogFollower::open(session_dir).unwrap();
+    let mut state = new_follow_app_state(sid.clone(), ws.display().to_string(), false, true);
+    apply_follow_poll(&mut state, &mut follower);
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let rendered = buffer_text(&terminal);
+
+    assert!(rendered.contains("FOLLOW [active]"), "screen:\n{rendered}");
+    assert!(rendered.contains("Investigate flaky test"), "screen:\n{rendered}");
+    assert!(rendered.contains("status_update · completed"), "screen:\n{rendered}");
+    assert!(rendered.contains("Root cause fixed in worker.rs."), "screen:\n{rendered}");
+    // Composer placeholder and `/help` prompt must not appear in read-only follow mode.
+    assert!(!rendered.contains("/help commands"), "screen:\n{rendered}");
+
+    // Dropping writer marks session idle on next poll.
+    drop(writer);
+    apply_follow_poll(&mut state, &mut follower);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let idle_rendered = buffer_text(&terminal);
+    assert!(idle_rendered.contains("FOLLOW [idle]"), "screen:\n{idle_rendered}");
+
+    // `q` exits follower cleanly.
+    assert!(handle_follow_key(&mut state, key(KeyCode::Char('q'), KeyModifiers::NONE)));
+
+    // `agent sessions` `f` key emits Follow even on an active session.
+    let mut sess_app = SessionsApp::new(
+        vec![SessionSummary {
+            id: sid.clone(),
+            workspace: ws.clone(),
+            model: "qwen3-coder".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            turn_count: 1,
+            title: "Active worker".into(),
+            interrupted: false,
+            active: true,
+            size_bytes: 512,
+            workspace_exists: true,
+        }],
+        ws.clone(),
+        None,
+        false,
+        50,
+        Some(30),
+    );
+    assert_eq!(
+        sess_app.handle_key_event(key(KeyCode::Char('f'), KeyModifiers::NONE)),
+        SessionsAction::Follow {
+            workspace: ws,
+            session_id: sid,
+        }
+    );
+}
+
+#[test]
 fn slash_completion_popup_filters_completes_navigates_and_dismisses_cleanly() {
     let skills = Arc::new(SkillRegistry::from_skills(vec![Skill {
         id: "grill-me".into(),

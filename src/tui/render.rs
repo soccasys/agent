@@ -43,13 +43,17 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut AppState) {
         needed.min(max_h) as u16
     });
 
-    let composer_visual_lines = if state.composer.is_empty() {
-        1
+    let layout = if state.read_only_follow.is_some() {
+        FrameLayout::compute_read_only(area)
     } else {
-        state.composer.visual_line_count(content_w)
+        let composer_visual_lines = if state.composer.is_empty() {
+            1
+        } else {
+            state.composer.visual_line_count(content_w)
+        };
+        FrameLayout::compute(area, composer_visual_lines, question_panel_height)
     };
-    let layout = FrameLayout::compute(area, composer_visual_lines, question_panel_height);
-    let show_underlying_cursor = state.active_modal.is_none();
+    let show_underlying_cursor = state.active_modal.is_none() && state.read_only_follow.is_none();
 
     draw_transcript(frame, layout.grid, layout.transcript_band, state);
     if let (Some(q), Some(panel)) = (&mut state.active_question, layout.question_panel) {
@@ -264,6 +268,20 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
 /// window, loaded skills) and disappears automatically as soon as the user submits a prompt.
 fn draw_empty_state(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width < 12 || area.height < 2 {
+        return;
+    }
+
+    if let Some(follow) = &state.read_only_follow {
+        let status_label = if follow.active {
+            "Following active session — waiting for records…"
+        } else {
+            "Following idle session — no transcript records yet."
+        };
+        let msg = Paragraph::new(Line::from(Span::styled(
+            format!("  {status_label}"),
+            Style::default().fg(theme::FG_MUTED).bg(theme::BG_CANVAS),
+        )));
+        frame.render_widget(msg, area);
         return;
     }
 
@@ -1183,7 +1201,21 @@ fn draw_status_bar(frame: &mut Frame<'_>, grid: PageGrid, area: Rect, state: &Ap
         area,
     );
 
-    let left_text = shorten_home_path(&state.workspace_display);
+    let left_text = if let Some(follow) = &state.read_only_follow {
+        let badge = if follow.active { "● FOLLOW [active]" } else { "○ FOLLOW [idle]" };
+        let sid = state.current_session_id.as_deref().unwrap_or("");
+        let model = if state.model.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", state.model)
+        };
+        format!(
+            "{badge} · {sid}{model} · {}",
+            shorten_home_path(&state.workspace_display)
+        )
+    } else {
+        shorten_home_path(&state.workspace_display)
+    };
     let mut right_spans: Vec<Span<'static>> = Vec::new();
 
     if let Some((toast, _)) = &state.toast {
@@ -1221,17 +1253,42 @@ fn draw_status_bar(frame: &mut Frame<'_>, grid: PageGrid, area: Rect, state: &Ap
         ));
     }
 
-    right_spans.push(Span::styled(
-        "/help",
-        Style::default()
-            .fg(theme::FG_PRIMARY)
-            .bg(theme::BG_STATUS)
-            .add_modifier(Modifier::BOLD),
-    ));
-    right_spans.push(Span::styled(
-        " commands",
-        Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
-    ));
+    if state.read_only_follow.is_some() {
+        right_spans.push(Span::styled(
+            "t/o",
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(theme::BG_STATUS)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(
+            " fold · ",
+            Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
+        ));
+        right_spans.push(Span::styled(
+            "q",
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(theme::BG_STATUS)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(
+            " quit",
+            Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
+        ));
+    } else {
+        right_spans.push(Span::styled(
+            "/help",
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(theme::BG_STATUS)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(
+            " commands",
+            Style::default().fg(theme::FG_MUTED).bg(theme::BG_STATUS),
+        ));
+    }
 
     // Align status bar inner content cleanly with the shared page content column.
     let inner = grid.content_rect(area.y, 1);

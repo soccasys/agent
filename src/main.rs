@@ -1,12 +1,18 @@
+use std::io::{IsTerminal, Read};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use tokio_util::sync::CancellationToken;
 
 use agent::agent::AgentOptions;
+use agent::broker::control::{
+    ControlBrokerClient, UnixControlConfig, WorkerIdentity, WorkerState,
+};
 use agent::broker::{ResumeCommandSpec, detect_broker};
 use agent::config::{AppConfig, CliArgs, CliCommand, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
+use agent::headless::{HeadlessLaunchConfig, run_headless};
 use agent::llm::{ModelResolution, OpenAiClient, resolve_or_list_models};
 use agent::sandbox::SandboxHost;
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
@@ -14,6 +20,8 @@ use agent::session::{
     JsonlSessionStore, NoopSessionStore, SessionStore, format_bytes_compact, format_utc_compact,
 };
 use agent::skills::SkillRegistry;
+use agent::status::DEFAULT_IDLE_NUDGE_LIMIT;
+use agent::tui::follow::run_follow_tui;
 use agent::tui::sessions::{SessionsTuiOutcome, run_sessions_tui};
 use agent::tui::{TuiLaunchConfig, run_tui};
 use agent::webfetch::{HostWebFetcher, WebFetcher};
@@ -81,10 +89,29 @@ fn main() -> anyhow::Result<()> {
         .context("failed to initialize tokio runtime")?;
 
     // Handle `agent sessions` subcommand completely offline unless the user chooses to resume a session.
-    if let Some(CliCommand::Sessions { current, list }) = &cli.command {
+    if let Some(CliCommand::Sessions {
+        current,
+        list,
+        follow,
+    }) = &cli.command
+    {
         let current = *current;
         let list = *list;
+        let follow = follow.clone();
         let store = JsonlSessionStore::new(&cfg.session);
+        if let Some(follow_id) = follow {
+            let id = follow_id.trim().to_string();
+            let session_dir = store
+                .find_session_dir(&cfg.workspace, &id)
+                .with_context(|| format!("failed to locate session '{id}'"))?;
+            rt.block_on(run_follow_tui(
+                session_dir,
+                id,
+                cfg.workspace.display().to_string(),
+                cfg.ui.reasoning_expanded,
+            ))?;
+            return Ok(());
+        }
         if list {
             let sessions = if current {
                 store
@@ -145,6 +172,22 @@ fn main() -> anyhow::Result<()> {
         ))?;
         match outcome {
             SessionsTuiOutcome::Quit => return Ok(()),
+            SessionsTuiOutcome::Follow {
+                workspace,
+                session_id,
+            } => {
+                let follow_store = JsonlSessionStore::new(&cfg.session);
+                let session_dir = follow_store
+                    .find_session_dir(&workspace, &session_id)
+                    .with_context(|| format!("failed to locate session '{session_id}'"))?;
+                rt.block_on(run_follow_tui(
+                    session_dir,
+                    session_id,
+                    workspace.display().to_string(),
+                    cfg.ui.reasoning_expanded,
+                ))?;
+                return Ok(());
+            }
             SessionsTuiOutcome::Resume {
                 workspace,
                 session_id,
@@ -166,6 +209,34 @@ fn main() -> anyhow::Result<()> {
                 cfg.session.enabled = true;
             }
         }
+    }
+
+    // Resolve optional piped stdin prompt in non-interactive mode (empty /dev/null stdin => None).
+    let non_interactive_prompt = if cfg.non_interactive {
+        if let Some(p) = cfg.initial_prompt.take() {
+            Some(p)
+        } else if !std::io::stdin().is_terminal() {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read prompt from stdin")?;
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if cfg.non_interactive && cfg.broker.socket.is_none() && non_interactive_prompt.is_none() {
+        anyhow::bail!(
+            "--non-interactive without --broker-socket (or AGENT_BROKER_SOCKET) requires an initial prompt (--prompt, positional PROMPT, or piped stdin)"
+        );
     }
 
     let final_workspace = cfg.workspace.clone();
@@ -235,7 +306,17 @@ fn main() -> anyhow::Result<()> {
                     info.supports_vision,
                     None,
                 ),
-                ModelResolution::Choose(models) => (String::new(), None, None, Some(models)),
+                ModelResolution::Choose(models) => {
+                    if cfg.non_interactive {
+                        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+                        anyhow::bail!(
+                            "multiple models served by {}; specify one explicitly with --model (available: {})",
+                            cfg.llm.base_url,
+                            ids.join(", ")
+                        );
+                    }
+                    (String::new(), None, None, Some(models))
+                }
             };
 
         let sandbox = SandboxHost::new(cfg.workspace.clone(), cfg.sandbox.clone())
@@ -284,6 +365,8 @@ fn main() -> anyhow::Result<()> {
             vision_enabled,
             image_limits: cfg.agent.image_limits,
             max_images_in_context: cfg.agent.max_images_in_context,
+            non_interactive: cfg.non_interactive,
+            idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
         };
 
         // Resolve and lock any requested `--resume` session before entering the alternate screen
@@ -317,8 +400,92 @@ fn main() -> anyhow::Result<()> {
             (opened, None)
         };
 
+        if cfg.non_interactive {
+            let shutdown_signal = CancellationToken::new();
+            let sig_tok = shutdown_signal.clone();
+            tokio::spawn(async move {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let mut sighup =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        match &mut sigterm {
+                            Some(s) => { s.recv().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                    _ = async {
+                        match &mut sighup {
+                            Some(s) => { s.recv().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+                sig_tok.cancel();
+            });
+
+            let control_broker = if let Some(sock_path) = cfg.broker.socket {
+                let worker_id = cfg
+                    .broker
+                    .worker_id
+                    .unwrap_or_else(|| format!("agent-{}", std::process::id()));
+                let identity = WorkerIdentity {
+                    worker_id,
+                    pid: std::process::id(),
+                    workspace: cfg.workspace.clone(),
+                    model: agent_opts.model.clone(),
+                };
+                let initial_state = if non_interactive_prompt.is_some() {
+                    WorkerState::Working
+                } else {
+                    WorkerState::Idle
+                };
+                let initial_session_id = resumed_session.as_ref().map(|(l, _)| l.id.clone());
+                Some(
+                    ControlBrokerClient::connect_unix(
+                        UnixControlConfig::new(sock_path),
+                        identity,
+                        initial_state,
+                        initial_session_id,
+                        shutdown_signal.clone(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+
+            let outcome = run_headless(HeadlessLaunchConfig {
+                llm: llm_client,
+                bash,
+                ro_bash: Some(ro_sandbox),
+                fs_tools: Some(fs_tools),
+                webfetch,
+                skills,
+                agent_opts,
+                workspace: cfg.workspace,
+                session_store,
+                resumed_session,
+                initial_prompt: non_interactive_prompt,
+                control_broker,
+                passive_broker: broker,
+                resume_spec,
+                log_to_stderr: true,
+                shutdown_signal,
+            })
+            .await?;
+
+            return Ok::<_, anyhow::Error>((
+                outcome.saved_session_id,
+                outcome.final_output,
+                outcome.exit_code,
+            ));
+        }
+
         let workspace_display = cfg.workspace.display().to_string();
-        run_tui(TuiLaunchConfig {
+        let tui_exit = run_tui(TuiLaunchConfig {
             llm: llm_client,
             bash,
             ro_bash: ro_sandbox,
@@ -339,10 +506,15 @@ fn main() -> anyhow::Result<()> {
             broker,
             resume_spec,
         })
-        .await
+        .await?;
+        Ok((tui_exit.saved_session_id, None, 0))
     })?;
 
-    if let Some(id) = exit_summary.saved_session_id {
+    let (saved_session_id, final_output, exit_code) = exit_summary;
+    if let Some(output) = final_output {
+        println!("{output}");
+    }
+    if let Some(id) = saved_session_id {
         if final_workspace != initial_workspace {
             eprintln!(
                 "Resume with: agent --workspace {} --resume {id}",
@@ -351,6 +523,9 @@ fn main() -> anyhow::Result<()> {
         } else {
             eprintln!("Resume with: agent --resume {id}");
         }
+    }
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
 }

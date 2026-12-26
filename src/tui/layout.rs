@@ -239,6 +239,34 @@ impl FrameLayout {
             }
         }
     }
+
+    /// Full-height read-only transcript layout without composer or question panels (used by session log follower).
+    pub fn compute_read_only(frame: Rect) -> Self {
+        let grid = PageGrid::compute(frame);
+        let bottom_gap = if frame.height >= COMPACT_HEIGHT_THRESHOLD {
+            1u16
+        } else {
+            0u16
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),          // Top frame breathing margin
+                Constraint::Min(3),             // Full-height transcript viewport
+                Constraint::Length(bottom_gap), // Breathing room above status bar
+                Constraint::Length(1),          // Status bar
+            ])
+            .split(frame);
+
+        Self {
+            grid,
+            transcript_band: chunks[1],
+            composer_card: None,
+            composer_caption: None,
+            question_panel: None,
+            status_bar: chunks[3],
+        }
+    }
 }
 
 /// Semantic vertical margin (in blank terminal rows) between two consecutive transcript blocks.

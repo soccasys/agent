@@ -139,6 +139,10 @@ pub enum SessionsAction {
         workspace: PathBuf,
         session_id: String,
     },
+    Follow {
+        workspace: PathBuf,
+        session_id: String,
+    },
     Rename {
         workspace: PathBuf,
         session_id: String,
@@ -157,6 +161,10 @@ pub enum SessionsAction {
 pub enum SessionsTuiOutcome {
     Quit,
     Resume {
+        workspace: PathBuf,
+        session_id: String,
+    },
+    Follow {
         workspace: PathBuf,
         session_id: String,
     },
@@ -578,13 +586,23 @@ impl SessionsApp {
                 }
                 SessionsAction::None
             }
+            (KeyCode::Char('f'), KeyModifiers::NONE) => {
+                if let Some(item) = self.current_item() {
+                    SessionsAction::Follow {
+                        workspace: item.workspace.clone(),
+                        session_id: item.id.clone(),
+                    }
+                } else {
+                    SessionsAction::None
+                }
+            }
             (KeyCode::Char('R'), KeyModifiers::SHIFT)
             | (KeyCode::Char('R'), KeyModifiers::NONE)
             | (KeyCode::F(5), _) => SessionsAction::Refresh,
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 if let Some(item) = self.current_item() {
                     if item.active {
-                        self.set_toast("Session is currently open in another agent process");
+                        self.set_toast("Session is currently open in another agent process (press f to follow)");
                         SessionsAction::None
                     } else if !item.workspace_exists {
                         self.set_toast("Cannot resume: workspace directory no longer exists");
@@ -1699,7 +1717,7 @@ fn draw_status_bar(frame: &mut Frame, state: &SessionsApp, grid: PageGrid, band:
 
     let right_full = match &state.mode {
         SessionsMode::Normal => {
-            "Enter resume · Space sel · a all · r rename · d del · p prune · q quit"
+            "Enter resume · f follow · Space sel · a all · r rename · d del · p prune · q quit"
         }
         SessionsMode::Search => "Type to filter · Enter apply · Esc clear",
         SessionsMode::Rename { .. } => "Enter save · Esc cancel",
@@ -1708,7 +1726,7 @@ fn draw_status_bar(frame: &mut Frame, state: &SessionsApp, grid: PageGrid, band:
         }
     };
     let right_short = match &state.mode {
-        SessionsMode::Normal => "Enter resume · r ren · d del · p prune · q quit",
+        SessionsMode::Normal => "Enter resume · f follow · r ren · d del · p prune · q quit",
         SessionsMode::Search => "Enter apply · Esc clear",
         SessionsMode::Rename { .. } => "Enter save · Esc cancel",
         SessionsMode::ConfirmDelete { .. } | SessionsMode::ConfirmPrune { .. } => {
@@ -1933,6 +1951,9 @@ pub async fn run_sessions_tui(
                             SessionsAction::None => {}
                             SessionsAction::Resume { workspace, session_id } => {
                                 break SessionsTuiOutcome::Resume { workspace, session_id };
+                            }
+                            SessionsAction::Follow { workspace, session_id } => {
+                                break SessionsTuiOutcome::Follow { workspace, session_id };
                             }
                             SessionsAction::Rename { workspace, session_id, new_title } => {
                                 match store.rename_session(&workspace, &session_id, &new_title) {
