@@ -15,6 +15,7 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 - **Safe `webfetch` & Read-Only `explore` Subagent:** Read-only HTML-to-Markdown `webfetch` (plus validated raster image fetching when vision is enabled, with SSRF private-IP protection, optional external proxy, and domain allowlist) keeps `bash` offline; `explore` spawns an isolated read-only subagent (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, read-only `bash`, `report_findings`) with live step progress, context usage, and `tok/s` updates on its card.
 - **Resumable Sessions & Dedicated Session Manager TUI:** Persists full-fidelity conversation history and TUI transcripts automatically (zero-dependency append-only JSONL + sidecar image blobs under `$XDG_STATE_HOME/agent/sessions`, invisible to the sandbox; opt out via `--no-save`). Manage sessions across all workspaces offline in a dedicated TUI via `agent sessions` (search, scope/sort, rename titles, multi-select bulk delete, orphan/retention prune, and direct cross-workspace resume), or resume directly via `agent --resume [id]` and the in-TUI `/sessions` modal.
 - **Context Compaction, Image Retention & Loop Protection:** Automatic read-only tool output deduplication, rolling in-context image retention cap (`agent.max_images_in_context`) with image stripping on compaction, auto-compaction (derived from vLLM `max_model_len` or `agent.max_context_tokens`) plus manual `/compact`, streaming repetition detection, and 3× identical tool-call loop breaking.
+- **Host Broker Integration (Herdr):** Pluggable `AgentBroker` abstraction with built-in [Herdr](https://herdr.dev) Unix socket support (`HERDR_ENV=1`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`) reporting `idle`/`working`/`blocked` lifecycle states, automatic session-restore commands once turns are persisted (preserving active `--model` and non-secret launch flags), and clean pane release on explicit quit—with zero overhead outside a supported host broker.
 
 ## Quick Start
 
@@ -178,7 +179,7 @@ max_age_days = 30                       # auto-prune idle sessions older than N 
 reasoning_expanded = false
 ```
 
-Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_VISION`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, `AGENT_SKILLS_DIRS` (colon-separated), `AGENT_SESSION_SAVE`, and `AGENT_SESSIONS_DIR`.
+Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KEY` (falls back to `OPENAI_API_KEY`), `AGENT_MODEL`, `AGENT_VISION`, `AGENT_ALLOW_NETWORK`, `AGENT_MAX_TURNS`, `AGENT_WEBFETCH_PROXY`, `AGENT_SKILLS_DIRS` (colon-separated), `AGENT_SESSION_SAVE`, and `AGENT_SESSIONS_DIR`. When launched inside a Herdr-managed pane (`HERDR_ENV=1`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`), `agent` automatically reports lifecycle state and session-restore commands over the local Herdr Unix socket.
 
 ### TUI Keybindings & Slash Commands
 
@@ -214,6 +215,9 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── config.rs                # Layered config (CLI > env > TOML > defaults) & validation
 │   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
 │   ├── agent.rs                 # Agentic turn loop, tool dispatch, compaction, loop guards
+│   ├── broker/
+│   │   ├── mod.rs               # Pluggable AgentBroker trait, BrokerHandle coalescer, ResumeCommandSpec, auto-detection
+│   │   └── herdr.rs             # Herdr Unix domain socket NDJSON backend (state, session restore, release)
 │   ├── compaction.rs            # Read-only tool dedup, streaming/tool-loop detection, compaction helpers
 │   ├── explore.rs               # Read-only `explore` subagent runner (`report_findings` + live progress)
 │   ├── fs_tools.rs              # Workspace-jailed `read_file`, `read_image`, `edit_file` (diffs), `write_file`, `glob`, `grep`

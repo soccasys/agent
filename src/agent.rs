@@ -175,9 +175,10 @@ pub enum AgentEvent {
     ShellCommandFinished,
     /// Emitted after `/sessions` switches into a persisted session (replaces TUI transcript).
     SessionRestored(Box<LoadedSession>),
-    /// Emitted after `/clear` starts a new lazy session ID.
+    /// Emitted after `/clear` starts a new lazy session ID or when a lazy session first flushes to disk.
     SessionChanged {
         session_id: Option<String>,
+        persisted: bool,
     },
     /// Emitted after startup model selection or `/model` completes capability/context resolution.
     ModelSwitched {
@@ -654,14 +655,28 @@ impl Agent {
     }
 
     fn persist_record(&mut self, record: &SessionRecord, events: Option<&mpsc::Sender<AgentEvent>>) {
-        if let Err(err) = self.session_writer.append(record)
-            && !self.session_write_warned
-        {
-            self.session_write_warned = true;
-            if let Some(tx) = events {
-                let _ = tx.try_send(AgentEvent::SessionWarning(format!(
-                    "Session persistence error (continuing in memory): {err}"
-                )));
+        let was_persisted = self.session_writer.has_persisted_turns();
+        match self.session_writer.append(record) {
+            Ok(()) => {
+                if !was_persisted
+                    && self.session_writer.has_persisted_turns()
+                    && let Some(tx) = events
+                {
+                    let _ = tx.try_send(AgentEvent::SessionChanged {
+                        session_id: self.session_writer.session_id().map(String::from),
+                        persisted: true,
+                    });
+                }
+            }
+            Err(err) => {
+                if !self.session_write_warned {
+                    self.session_write_warned = true;
+                    if let Some(tx) = events {
+                        let _ = tx.try_send(AgentEvent::SessionWarning(format!(
+                            "Session persistence error (continuing in memory): {err}"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -4349,5 +4364,62 @@ mod tests {
             preps,
             vec![None, Some("read_file".into()), Some("grep".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_session_emits_session_changed_persisted_once_on_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let sessions_root = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::session::JsonlSessionStore::new(
+            &crate::session::SessionConfig {
+                enabled: true,
+                dir: sessions_root.path().to_path_buf(),
+                max_sessions_per_workspace: 50,
+                max_age_days: Some(30),
+            },
+        ));
+        let writer = store.create_session(&ws, "test-model").unwrap();
+        let expected_id = writer.session_id().unwrap().to_string();
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![Ok(StreamDelta::Content("First reply.".into()))],
+            vec![Ok(StreamDelta::Content("Second reply.".into()))],
+        ]));
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            test_opts(4),
+        );
+        agent.attach_session(store, ws, writer);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("hello".into(), CancellationToken::new(), &tx)
+            .await;
+        agent
+            .run_turn("again".into(), CancellationToken::new(), &tx)
+            .await;
+
+        let mut session_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::SessionChanged {
+                session_id,
+                persisted,
+            } = ev
+            {
+                session_events.push((session_id, persisted));
+            }
+        }
+        assert_eq!(session_events, vec![(Some(expected_id), true)]);
     }
 }

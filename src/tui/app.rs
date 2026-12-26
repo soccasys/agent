@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::{AgentEvent, PromptSubmission};
+use crate::broker::{BrokerAgentState, BrokerSessionInfo, BrokerSnapshot, ResumeCommandSpec};
 use crate::llm::ModelInfo;
 use crate::markdown::{
     BlockRenderCache, pad_surface_line, render_markdown_with_rail, wrap_plain_text_padded,
@@ -1822,6 +1823,8 @@ pub struct AppState {
     pub vision_enabled: bool,
     pub workspace_display: String,
     pub current_session_id: Option<String>,
+    /// True once the active session is durably persisted on disk and safely resumable via `--resume`.
+    pub session_persisted: bool,
     pub session_persistence_enabled: bool,
     last_prompt_submission: Option<PromptSubmission>,
     pub status: AgentUiStatus,
@@ -1889,6 +1892,7 @@ impl AppState {
             vision_enabled: false,
             workspace_display,
             current_session_id: None,
+            session_persisted: false,
             session_persistence_enabled: false,
             last_prompt_submission: None,
             status: AgentUiStatus::Idle,
@@ -2153,6 +2157,7 @@ impl AppState {
         self.idle_title_marker = IdleTitleMarker::None;
         self.pending_turn_outcome = PendingTurnOutcome::Completed;
         self.current_session_id = Some(loaded.id.clone());
+        self.session_persisted = true;
         self.scroll_offset = 0;
         self.follow_bottom = true;
 
@@ -2381,6 +2386,65 @@ impl AppState {
     pub fn acknowledge_terminal_title(&mut self) {
         if self.status == AgentUiStatus::Idle && self.idle_title_marker != IdleTitleMarker::None {
             self.idle_title_marker = IdleTitleMarker::None;
+        }
+    }
+
+    /// Derive a domain-neutral host broker lifecycle snapshot from the current TUI state.
+    pub fn broker_snapshot(&self, resume_spec: &ResumeCommandSpec) -> BrokerSnapshot {
+        let (state, message) = match &self.status {
+            AgentUiStatus::Idle => {
+                if matches!(
+                    self.active_modal,
+                    Some(ActiveModal::Models { required: true, .. })
+                ) {
+                    (BrokerAgentState::Blocked, Some("Select a model".to_string()))
+                } else {
+                    (BrokerAgentState::Idle, None)
+                }
+            }
+            AgentUiStatus::AwaitingQuestion => {
+                let msg = self.active_question.as_ref().map(|q| {
+                    let item = q.current_item();
+                    let header = item.header.trim();
+                    let prompt = item.question.trim();
+                    if !header.is_empty() && !prompt.is_empty() {
+                        format!("{header}: {prompt}")
+                    } else if !prompt.is_empty() {
+                        prompt.to_string()
+                    } else if !header.is_empty() {
+                        header.to_string()
+                    } else {
+                        "Awaiting answer".to_string()
+                    }
+                });
+                (BrokerAgentState::Blocked, msg)
+            }
+            AgentUiStatus::Thinking
+            | AgentUiStatus::Streaming
+            | AgentUiStatus::PreparingTool(_)
+            | AgentUiStatus::RunningBash(_)
+            | AgentUiStatus::FetchingWeb(_)
+            | AgentUiStatus::Exploring(_)
+            | AgentUiStatus::Compacting
+            | AgentUiStatus::SwitchingModel(_) => (BrokerAgentState::Working, None),
+        };
+
+        let active_model = (!self.model.trim().is_empty()).then_some(self.model.as_str());
+        let relaunch_argv = resume_spec.build_relaunch_argv(active_model);
+        let session = if self.session_persisted {
+            self.current_session_id.as_ref().map(|id| BrokerSessionInfo {
+                session_id: id.clone(),
+                resume_argv: resume_spec.build_resume_argv(id, active_model),
+            })
+        } else {
+            None
+        };
+
+        BrokerSnapshot {
+            state,
+            message,
+            session,
+            relaunch_argv,
         }
     }
 
@@ -4163,8 +4227,12 @@ impl AppState {
                 self.restore_session(&loaded);
                 self.set_toast(format!("Resumed session {id}"));
             }
-            AgentEvent::SessionChanged { session_id } => {
+            AgentEvent::SessionChanged {
+                session_id,
+                persisted,
+            } => {
                 self.current_session_id = session_id;
+                self.session_persisted = persisted;
             }
             AgentEvent::ModelSwitched {
                 model,
@@ -4333,4 +4401,113 @@ fn slice_by_display_cols(line: &str, col_start: usize, col_end_inclusive: usize)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::question::QuestionOption;
+
+    #[test]
+    fn broker_snapshot_maps_states_modals_questions_and_lazy_session_persistence() {
+        let spec = ResumeCommandSpec::default();
+        let mut state = AppState::new(
+            "qwen3".into(),
+            "http://127.0.0.1:8000/v1".into(),
+            false,
+            "/tmp/repo".into(),
+            false,
+        );
+        state.current_session_id = Some("20261226-120000-abcdef".into());
+        state.session_persisted = false;
+
+        // Fresh unpersisted Idle session -> Idle, no session restore info yet.
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Idle);
+        assert_eq!(s.message, None);
+        assert_eq!(s.session, None);
+        assert_eq!(s.relaunch_argv, vec!["agent", "--model", "qwen3"]);
+
+        // Mandatory startup model picker -> Blocked("Select a model").
+        state.open_models_modal(Vec::new(), true, false);
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Blocked);
+        assert_eq!(s.message.as_deref(), Some("Select a model"));
+
+        // Optional mid-session `/model` modal -> stays Idle.
+        state.open_models_modal(Vec::new(), false, false);
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Idle);
+        assert_eq!(s.message, None);
+        state.active_modal = None;
+
+        // Turn starts and lazy session persists -> Working + resume_argv.
+        state.apply_agent_event(AgentEvent::TurnStarted);
+        state.apply_agent_event(AgentEvent::SessionChanged {
+            session_id: Some("20261226-120000-abcdef".into()),
+            persisted: true,
+        });
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Working);
+        assert_eq!(s.message, None);
+        let sess = s.session.expect("persisted session should be reported");
+        assert_eq!(sess.session_id, "20261226-120000-abcdef");
+        assert_eq!(
+            sess.resume_argv,
+            vec!["agent", "--model", "qwen3", "--resume", "20261226-120000-abcdef"]
+        );
+
+        // Interactive question -> Blocked with header + prompt.
+        state.open_question(
+            "q1".into(),
+            vec![QuestionItem {
+                header: "Transport".into(),
+                question: "Use Unix domain socket?".into(),
+                multiple: false,
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: "Direct IPC".into(),
+                }],
+            }],
+        );
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Blocked);
+        assert_eq!(
+            s.message.as_deref(),
+            Some("Transport: Use Unix domain socket?")
+        );
+
+        // Return to Idle & switch model -> resume_argv updates to new model.
+        state.active_question = None;
+        state.apply_agent_event(AgentEvent::TurnFinished);
+        state.apply_agent_event(AgentEvent::ModelSwitched {
+            model: "qwen3-vl".into(),
+            max_context_tokens: Some(131_072),
+            vision_enabled: true,
+            stripped_images: 0,
+            initial: false,
+        });
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Idle);
+        assert_eq!(
+            s.session.unwrap().resume_argv,
+            vec![
+                "agent",
+                "--model",
+                "qwen3-vl",
+                "--resume",
+                "20261226-120000-abcdef"
+            ]
+        );
+
+        // `/clear` resets to unpersisted session -> session becomes None.
+        state.apply_agent_event(AgentEvent::SessionChanged {
+            session_id: Some("20261226-130000-999999".into()),
+            persisted: false,
+        });
+        let s = state.broker_snapshot(&spec);
+        assert_eq!(s.state, BrokerAgentState::Idle);
+        assert_eq!(s.session, None);
+        assert_eq!(s.relaunch_argv, vec!["agent", "--model", "qwen3-vl"]);
+    }
 }

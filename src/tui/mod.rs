@@ -37,6 +37,9 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{
     Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand,
 };
+use crate::broker::{
+    AgentBroker, BrokerHandle, DEFAULT_BROKER_SHUTDOWN_TIMEOUT, ResumeCommandSpec,
+};
 use crate::config::ResumeTarget;
 use crate::fs_tools::WorkspaceFsTools;
 use crate::llm::{LlmClient, ModelInfo};
@@ -516,6 +519,8 @@ pub struct TuiLaunchConfig {
     pub reasoning_expanded: bool,
     pub session_store: Arc<dyn SessionStore>,
     pub resumed_session: Option<(LoadedSession, Box<dyn SessionWriter>)>,
+    pub broker: Option<Arc<dyn AgentBroker>>,
+    pub resume_spec: ResumeCommandSpec,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -563,6 +568,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
         {
             Ok(writer) => {
                 state.current_session_id = writer.session_id().map(String::from);
+                state.session_persisted = writer.has_persisted_turns();
                 fresh_writer_for_agent = Some(writer);
             }
             Err(err) => {
@@ -640,6 +646,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                     let _ = ev_tx
                         .send(AgentEvent::SessionChanged {
                             session_id: agent.session_id().map(String::from),
+                            persisted: agent.persisted_session_id().is_some(),
                         })
                         .await;
                 }
@@ -670,11 +677,18 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut last_terminal_title: Option<String> = None;
+    let resume_spec = launch.resume_spec;
+    let mut broker = launch
+        .broker
+        .map(BrokerHandle::spawn)
+        .unwrap_or_else(BrokerHandle::noop);
+    let mut should_release_broker = false;
 
-    // Initial draw & terminal title
+    // Initial draw, terminal title & host broker state report
     draw_frame(&mut guard, &mut state)?;
     state.dirty = false;
     sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
+    broker.publish(state.broker_snapshot(&resume_spec));
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -836,6 +850,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                 guard.terminal.clear()?;
                             }
                             AppAction::Quit => {
+                                should_release_broker = true;
                                 if let Some(resp_tx) = pending_question_responder.take() {
                                     let _ = resp_tx.send(QuestionResponse::Cancelled);
                                 }
@@ -883,6 +898,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             }
         }
         sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
+        broker.publish(state.broker_snapshot(&resume_spec));
     }
 
     drop(guard);
@@ -890,6 +906,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
         Ok(Ok(id)) => id,
         _ => None,
     };
+    broker
+        .shutdown(should_release_broker, DEFAULT_BROKER_SHUTDOWN_TIMEOUT)
+        .await;
     Ok(TuiExitSummary { saved_session_id })
 }
 

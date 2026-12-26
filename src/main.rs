@@ -4,6 +4,7 @@ use anyhow::Context;
 use clap::Parser;
 
 use agent::agent::AgentOptions;
+use agent::broker::{ResumeCommandSpec, detect_broker};
 use agent::config::{AppConfig, CliArgs, CliCommand, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
 use agent::llm::{ModelResolution, OpenAiClient, resolve_or_list_models};
@@ -25,6 +26,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let cli = CliArgs::parse();
+    let launch_cwd = std::env::current_dir().unwrap_or_default();
     let mut cfg = AppConfig::load(&cli).context("failed to load configuration")?;
     let initial_workspace = cfg.workspace.clone();
 
@@ -79,7 +81,9 @@ fn main() -> anyhow::Result<()> {
         .context("failed to initialize tokio runtime")?;
 
     // Handle `agent sessions` subcommand completely offline unless the user chooses to resume a session.
-    if let Some(CliCommand::Sessions { current, list }) = cli.command {
+    if let Some(CliCommand::Sessions { current, list }) = &cli.command {
+        let current = *current;
+        let list = *list;
         let store = JsonlSessionStore::new(&cfg.session);
         if list {
             let sessions = if current {
@@ -165,6 +169,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let final_workspace = cfg.workspace.clone();
+    let resume_spec = ResumeCommandSpec::from_launch(&cli, &launch_cwd, &final_workspace);
+    let broker = detect_broker();
     if cfg.sandbox.git_name.is_none() || cfg.sandbox.git_email.is_none() {
         let (detected_name, detected_email) =
             agent::sandbox::detect_host_git_identity(&cfg.workspace);
@@ -330,6 +336,8 @@ fn main() -> anyhow::Result<()> {
             reasoning_expanded: cfg.ui.reasoning_expanded,
             session_store,
             resumed_session,
+            broker,
+            resume_spec,
         })
         .await
     })?;

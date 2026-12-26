@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod broker;
 pub mod compaction;
 pub mod config;
 pub mod explore;
