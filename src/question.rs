@@ -78,9 +78,11 @@ pub fn question_tool_definition() -> ToolDefinition {
                 "design trade-offs, or interview sessions such as `/grill-me`), always use this tool ",
                 "rather than ending your turn with plain-text questions so the host UI and broker know ",
                 "you are blocked waiting for a reply. ",
-                "Make each question self-contained: put all relevant background, findings, snippets, or ",
-                "trade-offs as Markdown in `context` instead of repeating them in separate prose before ",
-                "the tool call. ",
+                "Make each question self-contained: put all relevant background, findings, analysis, ",
+                "tables, code snippets, or trade-offs as rich Markdown in `context` instead of repeating ",
+                "them in separate prose before the tool call (`context` is rendered as scrollable ",
+                "Markdown and may be as detailed or multi-paragraph as needed, while `header` and ",
+                "`question` stay concise). ",
                 "When `options` is provided, a 'Type your own answer' free-form choice is added ",
                 "automatically—do not include one manually. Set `multiple: true` to allow selecting ",
                 "more than one choice, and put a recommended option first with '(Recommended)'."
@@ -104,11 +106,11 @@ pub fn question_tool_definition() -> ToolDefinition {
                                 },
                                 "context": {
                                     "type": "string",
-                                    "description": "Optional self-contained Markdown context (background, findings, trade-offs, snippets) shown directly above the question. Put framing here rather than in prose before the tool call."
+                                    "description": "Optional self-contained rich Markdown context shown directly above the question (rendered with headings, lists, tables, and fenced code blocks in a scrollable panel—may be as detailed or multi-paragraph as needed). Put all framing, findings, comparisons, and snippets here rather than in prose before the tool call."
                                 },
                                 "question": {
                                     "type": "string",
-                                    "description": "The concrete question being asked."
+                                    "description": "The concise, concrete question being asked."
                                 },
                                 "multiple": {
                                     "type": "boolean",
