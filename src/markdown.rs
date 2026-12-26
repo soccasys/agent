@@ -107,6 +107,29 @@ pub fn render_markdown(input: &str, width: u16, streaming: bool) -> Vec<Line<'st
     render_markdown_with_rail(input, width, 0, streaming)
 }
 
+/// Render Markdown text onto an elevated card surface background (`bg`), ensuring every rendered
+/// line is padded to `width` columns and spans without an explicit card background adopt `bg`.
+pub fn render_markdown_on_surface(input: &str, width: usize, bg: Color) -> Vec<Line<'static>> {
+    let width = width.max(10);
+    let rendered = render_markdown(input, width as u16, false);
+    rendered
+        .into_iter()
+        .map(|line| {
+            let spans: Vec<Span<'static>> = line
+                .spans
+                .into_iter()
+                .map(|mut span| {
+                    if span.style.bg.is_none() || span.style.bg == Some(theme::BG_CANVAS) {
+                        span.style = span.style.bg(bg);
+                    }
+                    span
+                })
+                .collect();
+            pad_surface_line(spans, width, bg)
+        })
+        .collect()
+}
+
 /// Render Markdown text inside a `width`-column container using a shared left/right text rail
 /// (`rail_indent` columns for prose, headings, lists, tables, and rules), while full-bleed fenced
 /// code blocks span `0..width` with their `▎` accent bar in the left gutter so code aligns on the
@@ -1163,5 +1186,23 @@ mod tests {
         assert!(!rendered.chars().any(char::is_control));
         assert!(rendered.contains("PASS    foo"));
         assert_eq!(lines[0].width(), 30);
+    }
+
+    #[test]
+    fn render_markdown_on_surface_paints_surface_bg_and_pads_to_width() {
+        let md = "Found two paths:\n- `src/auth/jwt.rs`\n- **cookie** sessions";
+        let lines = render_markdown_on_surface(md, 48, theme::BG_SURFACE);
+        assert!(lines.len() >= 3);
+        let text: String = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Found two paths:"));
+        assert!(text.contains("src/auth/jwt.rs"));
+        assert!(text.contains("cookie"));
+        for line in &lines {
+            assert_eq!(line.width(), 48);
+            for span in &line.spans {
+                assert_ne!(span.style.bg, None);
+                assert_ne!(span.style.bg, Some(theme::BG_CANVAS));
+            }
+        }
     }
 }

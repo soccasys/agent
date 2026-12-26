@@ -2950,6 +2950,7 @@ mod tests {
         let prompter = Arc::new(MockPrompter {
             response: QuestionResponse::Answered(vec![QuestionAnswer {
                 header: "Database".into(),
+                context: None,
                 question: "Which database?".into(),
                 selected: vec!["SQLite".into()],
             }]),

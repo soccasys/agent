@@ -14,11 +14,19 @@ pub struct QuestionArgs {
 pub struct QuestionItem {
     /// Very short tab label (recommended max 30 chars).
     pub header: String,
+    /// Optional self-contained Markdown context (findings, trade-offs, snippets) shown above the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     /// Complete question presented to the user.
     pub question: String,
-    /// Available structured choices. A free-form "Type your own answer" choice is appended automatically.
+    /// Optional structured choices. Omit or pass empty for open-ended free-text questions.
+    /// When non-empty, a free-form "Type your own answer" choice is appended automatically.
+    #[serde(default)]
     pub options: Vec<QuestionOption>,
-    /// When true, allow selecting more than one choice.
+    /// Optional hint displayed in the free-text box for open-ended questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// When true (and `options` is non-empty), allow selecting more than one choice.
     #[serde(default)]
     pub multiple: bool,
 }
@@ -34,6 +42,9 @@ pub struct QuestionOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswer {
     pub header: String,
+    /// Optional self-contained Markdown context preserved for transcript rendering and session replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     pub question: String,
     pub selected: Vec<String>,
 }
@@ -61,11 +72,18 @@ pub fn question_tool_definition() -> ToolDefinition {
         function: ToolFunctionDef {
             name: "question".to_string(),
             description: concat!(
-                "Ask the user one or more structured clarifying questions in the TUI when you need ",
-                "preferences, requirements, or decisions before proceeding. ",
-                "A 'Type your own answer' free-form option is added automatically—do not include one manually. ",
-                "Set `multiple: true` to allow selecting more than one choice. ",
-                "If recommending a specific option, put it first and append '(Recommended)' to its label."
+                "Ask the user one or more clarifying questions—either multiple-choice (with `options`) ",
+                "or open-ended free text (omit `options` or pass `[]`). ",
+                "Whenever you need user input before continuing (including preferences, requirements, ",
+                "design trade-offs, or interview sessions such as `/grill-me`), always use this tool ",
+                "rather than ending your turn with plain-text questions so the host UI and broker know ",
+                "you are blocked waiting for a reply. ",
+                "Make each question self-contained: put all relevant background, findings, snippets, or ",
+                "trade-offs as Markdown in `context` instead of repeating them in separate prose before ",
+                "the tool call. ",
+                "When `options` is provided, a 'Type your own answer' free-form choice is added ",
+                "automatically—do not include one manually. Set `multiple: true` to allow selecting ",
+                "more than one choice, and put a recommended option first with '(Recommended)'."
             )
             .to_string(),
             parameters: json!({
@@ -78,24 +96,31 @@ pub fn question_tool_definition() -> ToolDefinition {
                         "description": "Questions to ask the user.",
                         "items": {
                             "type": "object",
-                            "required": ["header", "question", "options"],
+                            "required": ["header", "question"],
                             "properties": {
                                 "header": {
                                     "type": "string",
                                     "description": "Very short label (max 30 chars)."
                                 },
+                                "context": {
+                                    "type": "string",
+                                    "description": "Optional self-contained Markdown context (background, findings, trade-offs, snippets) shown directly above the question. Put framing here rather than in prose before the tool call."
+                                },
                                 "question": {
                                     "type": "string",
-                                    "description": "Complete question text."
+                                    "description": "The concrete question being asked."
                                 },
                                 "multiple": {
                                     "type": "boolean",
-                                    "description": "Allow selecting multiple choices (default: false)."
+                                    "description": "Allow selecting multiple choices when `options` is non-empty (default: false)."
+                                },
+                                "placeholder": {
+                                    "type": "string",
+                                    "description": "Optional hint text shown in the free-text input box for open-ended questions."
                                 },
                                 "options": {
                                     "type": "array",
-                                    "minItems": 1,
-                                    "description": "Available choices.",
+                                    "description": "Optional structured choices. Omit or pass [] for an open-ended free-text question.",
                                     "items": {
                                         "type": "object",
                                         "required": ["label", "description"],
@@ -127,11 +152,6 @@ pub fn validate_question_args(args: &QuestionArgs) -> Result<(), String> {
     for (idx, q) in args.questions.iter().enumerate() {
         if q.question.trim().is_empty() {
             return Err(format!("question[{idx}].question must not be empty"));
-        }
-        if q.options.is_empty() {
-            return Err(format!(
-                "question[{idx}].options must contain at least one choice"
-            ));
         }
         for (oi, opt) in q.options.iter().enumerate() {
             if opt.label.trim().is_empty() {
@@ -175,25 +195,52 @@ mod tests {
         let valid = QuestionArgs {
             questions: vec![QuestionItem {
                 header: "Auth".into(),
+                context: Some("Found `jwt.rs` and `session.rs`.".into()),
                 question: "Which auth mode?".into(),
                 options: vec![QuestionOption {
                     label: "JWT (Recommended)".into(),
                     description: "Stateless tokens".into(),
                 }],
+                placeholder: None,
                 multiple: false,
             }],
         };
         assert!(validate_question_args(&valid).is_ok());
+
+        // Open-ended question with omitted `options` deserializes and validates cleanly.
+        let open_ended: QuestionArgs = serde_json::from_str(
+            r#"{"questions":[{"header":"SLA","context":"Current p99 is **120ms**.","question":"What is your target latency?","placeholder":"e.g. <50ms p99"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_question_args(&open_ended).is_ok());
+        assert!(open_ended.questions[0].options.is_empty());
+        assert_eq!(
+            open_ended.questions[0].context.as_deref(),
+            Some("Current p99 is **120ms**.")
+        );
+        assert_eq!(
+            open_ended.questions[0].placeholder.as_deref(),
+            Some("e.g. <50ms p99")
+        );
 
         let invalid = QuestionArgs { questions: vec![] };
         assert!(validate_question_args(&invalid).is_err());
 
         let formatted = format_answers_for_llm(&QuestionResponse::Answered(vec![QuestionAnswer {
             header: "Auth".into(),
+            context: Some("Should not be echoed back to LLM".into()),
             question: "Which auth mode?".into(),
             selected: vec!["JWT (Recommended)".into()],
         }]));
         assert!(formatted.contains("[Auth]"));
         assert!(formatted.contains("JWT (Recommended)"));
+        assert!(!formatted.contains("Should not be echoed"));
+
+        // Legacy QuestionAnswer JSON without `context` still deserializes cleanly.
+        let legacy: QuestionAnswer = serde_json::from_str(
+            r#"{"header":"Auth","question":"Which auth mode?","selected":["JWT"]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.context, None);
     }
 }

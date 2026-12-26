@@ -290,6 +290,7 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
     let questions = vec![
         QuestionItem {
             header: "Storage".into(),
+            context: None,
             question: "Which storage backend should we use?".into(),
             options: vec![
                 QuestionOption {
@@ -301,10 +302,12 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
                     description: "Client-server SQL database".into(),
                 },
             ],
+            placeholder: None,
             multiple: false,
         },
         QuestionItem {
             header: "Features".into(),
+            context: None,
             question: "Select optional features to include:".into(),
             options: vec![
                 QuestionOption {
@@ -316,6 +319,7 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
                     description: "OpenTelemetry spans".into(),
                 },
             ],
+            placeholder: None,
             multiple: true,
         },
     ];
@@ -352,11 +356,13 @@ fn interactive_question_panel_supports_batch_multiselect_custom_and_dismiss() {
         AppAction::SubmitQuestion(QuestionResponse::Answered(vec![
             QuestionAnswer {
                 header: "Storage".into(),
+                context: None,
                 question: "Which storage backend should we use?".into(),
                 selected: vec!["SQLite (Recommended)".into()],
             },
             QuestionAnswer {
                 header: "Features".into(),
+                context: None,
                 question: "Select optional features to include:".into(),
                 selected: vec!["Metrics".into(), "Audit Log".into()],
             },
@@ -901,6 +907,7 @@ fn modal_input_precedence_with_busy_turn_ctrl_c_and_incoming_question() {
         "call_q".into(),
         vec![QuestionItem {
             header: "Confirm".into(),
+            context: None,
             question: "Proceed?".into(),
             options: vec![
                 QuestionOption {
@@ -912,6 +919,7 @@ fn modal_input_precedence_with_busy_turn_ctrl_c_and_incoming_question() {
                     description: "Stop".into(),
                 },
             ],
+            placeholder: None,
             multiple: false,
         }],
     );
@@ -944,6 +952,7 @@ fn modal_input_precedence_with_busy_turn_ctrl_c_and_incoming_question() {
         state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
         AppAction::SubmitQuestion(QuestionResponse::Answered(vec![QuestionAnswer {
             header: "Confirm".into(),
+            context: None,
             question: "Proceed?".into(),
             selected: vec!["Yes".into()],
         }]))
@@ -1154,7 +1163,9 @@ fn terminal_title_tracks_working_question_done_error_cancel_and_acknowledgement(
         "q1".into(),
         vec![QuestionItem {
             header: "Mode".into(),
+            context: None,
             question: "Pick one".into(),
+            placeholder: None,
             multiple: false,
             options: vec![QuestionOption {
                 label: "Fast".into(),
@@ -2424,6 +2435,7 @@ fn question_custom_answer_soft_wraps_scrolls_and_supports_cursor_editing() {
         "q1".into(),
         vec![QuestionItem {
             header: "Approach".into(),
+            context: None,
             question: "How should we proceed?".into(),
             options: vec![
                 QuestionOption {
@@ -2435,6 +2447,7 @@ fn question_custom_answer_soft_wraps_scrolls_and_supports_cursor_editing() {
                     description: "Clean up all callers".into(),
                 },
             ],
+            placeholder: None,
             multiple: false,
         }],
     );
@@ -2546,11 +2559,13 @@ fn ctrl_l_emits_redraw_action_in_all_modes() {
         "q1".into(),
         vec![QuestionItem {
             header: "Check".into(),
+            context: None,
             question: "Proceed?".into(),
             options: vec![QuestionOption {
                 label: "Yes".into(),
                 description: String::new(),
             }],
+            placeholder: None,
             multiple: false,
         }],
     );
@@ -2558,5 +2573,183 @@ fn ctrl_l_emits_redraw_action_in_all_modes() {
     assert_eq!(
         state.handle_key_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL)),
         AppAction::Redraw
+    );
+}
+
+#[test]
+fn open_ended_question_with_markdown_context_supports_multiline_scroll_and_summary_preservation() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://localhost:8000/v1".into(),
+        false,
+        "/work".into(),
+        false,
+    );
+
+    // Build a rich Markdown context tall enough to overflow the 65% question panel cap on 22 rows.
+    let mut ctx = String::from("### Current Architecture\n\nFound existing handlers in `src/api/`:\n");
+    for i in 1..=14 {
+        ctx.push_str(&format!("- Endpoint **v{i}** uses `handler_{i}.rs`\n"));
+    }
+    ctx.push_str("\nTOP_CONTEXT_END");
+
+    state.open_question(
+        "q_open".into(),
+        vec![
+            QuestionItem {
+                header: "SLA".into(),
+                context: Some(ctx.clone()),
+                question: "What throughput and latency targets do you need?".into(),
+                options: Vec::new(),
+                placeholder: Some("e.g. <50ms p99 at 5k req/s".into()),
+                multiple: false,
+            },
+            QuestionItem {
+                header: "Deploy".into(),
+                context: Some("Deploy target impacts binary packaging.".into()),
+                question: "Which target environment?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Single Linux VM".into(),
+                        description: "Systemd service".into(),
+                    },
+                    QuestionOption {
+                        label: "Kubernetes".into(),
+                        description: "Containerized pods".into(),
+                    },
+                ],
+                placeholder: None,
+                multiple: false,
+            },
+        ],
+    );
+
+    // Open-ended question opens directly in typing mode and starts scrolled to top of Markdown context.
+    {
+        let q = state.active_question.as_ref().unwrap();
+        assert!(q.is_open_ended());
+        assert!(q.typing_custom);
+        assert!(q.manual_scroll);
+    }
+
+    let mut terminal = Terminal::new(TestBackend::new(76, 22)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let initial = buffer_text(&terminal);
+    assert!(
+        initial.contains("Current Architecture"),
+        "long Markdown context should start at top so user can read it first: {initial}"
+    );
+    assert!(
+        initial.contains("(free text)"),
+        "open-ended header indicator missing: {initial}"
+    );
+    assert!(
+        initial.contains("PgUp/PgDn scroll"),
+        "overflow scroll hint missing: {initial}"
+    );
+
+    // PageDown scrolls inside the overflowing question panel to reveal the question & placeholder.
+    state.handle_key_event(key(KeyCode::PageDown, KeyModifiers::NONE));
+    state.handle_key_event(key(KeyCode::PageDown, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let scrolled = buffer_text(&terminal);
+    assert!(
+        scrolled.contains("What throughput and latency targets do you need?"),
+        "question prompt should be visible after PageDown: {scrolled}"
+    );
+    assert!(
+        scrolled.contains("e.g. <50ms p99 at 5k req/s"),
+        "open-ended placeholder missing: {scrolled}"
+    );
+
+    // Mouse wheel up over the question panel scrolls back up into context without snapping away.
+    let panel = state.active_question.as_ref().unwrap().panel_rect;
+    state.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: panel.x + 4,
+        row: panel.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    let scroll_after_wheel = state.active_question.as_ref().unwrap().body_scroll;
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert_eq!(
+        state.active_question.as_ref().unwrap().body_scroll,
+        scroll_after_wheel,
+        "manual scroll must not snap back before typing"
+    );
+
+    // Typing resumes auto-follow to the answer input; Shift+Enter and paste preserve newlines.
+    state.handle_paste("p99 < 40ms");
+    state.handle_key_event(key(KeyCode::Enter, KeyModifiers::SHIFT));
+    state.handle_paste("sustained 10k req/s\nwith graceful backpressure");
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let typed = buffer_text(&terminal);
+    assert!(typed.contains("p99 < 40ms"), "first line missing: {typed}");
+    assert!(typed.contains("sustained 10k req/s"), "second line missing: {typed}");
+    assert!(
+        typed.contains("with graceful backpressure"),
+        "pasted third line missing: {typed}"
+    );
+
+    // Tab switches to the choice-based second tab (leaving typing_custom false), BackTab returns to free text.
+    state.handle_key_event(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(!state.active_question.as_ref().unwrap().is_open_ended());
+    assert!(!state.active_question.as_ref().unwrap().typing_custom);
+    state.handle_key_event(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert!(state.active_question.as_ref().unwrap().is_open_ended());
+    assert!(state.active_question.as_ref().unwrap().typing_custom);
+
+    // Enter submits the open-ended answer and advances automatically to tab 2; Enter selects choice 1.
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert_eq!(state.active_question.as_ref().unwrap().current, 1);
+    let action = state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE));
+    let answers = match action {
+        AppAction::SubmitQuestion(QuestionResponse::Answered(answers)) => answers,
+        other => panic!("expected SubmitQuestion(Answered), got {other:?}"),
+    };
+    assert_eq!(answers.len(), 2);
+    assert_eq!(
+        answers[0].selected,
+        vec!["p99 < 40ms\nsustained 10k req/s\nwith graceful backpressure"]
+    );
+    assert!(
+        answers[0]
+            .context
+            .as_deref()
+            .is_some_and(|c| c.contains("Current Architecture"))
+    );
+    assert_eq!(answers[1].selected, vec!["Single Linux VM"]);
+
+    // Applying QuestionAnswered renders preserved Markdown context inside QuestionSummary.
+    state.apply_agent_event(AgentEvent::QuestionAnswered {
+        answers,
+        dismissed: false,
+    });
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let summary = buffer_text(&terminal);
+    assert!(
+        summary.contains("Deploy target impacts binary packaging."),
+        "QuestionSummary must preserve Markdown context in transcript: {summary}"
+    );
+    assert!(summary.contains("Single Linux VM"));
+
+    // Verify Esc directly dismisses an open-ended question without needing a second keypress.
+    state.open_question(
+        "q_esc".into(),
+        vec![QuestionItem {
+            header: "Notes".into(),
+            context: None,
+            question: "Anything else?".into(),
+            options: Vec::new(),
+            placeholder: None,
+            multiple: false,
+        }],
+    );
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::SubmitQuestion(QuestionResponse::Dismissed)
     );
 }

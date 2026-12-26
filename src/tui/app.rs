@@ -12,7 +12,8 @@ use crate::agent::{AgentEvent, PromptSubmission};
 use crate::broker::{BrokerAgentState, BrokerSessionInfo, BrokerSnapshot, ResumeCommandSpec};
 use crate::llm::ModelInfo;
 use crate::markdown::{
-    BlockRenderCache, pad_surface_line, render_markdown_with_rail, wrap_plain_text_padded,
+    BlockRenderCache, pad_surface_line, render_markdown_on_surface, render_markdown_with_rail,
+    wrap_plain_text_padded,
 };
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
@@ -457,6 +458,20 @@ impl TranscriptBlock {
                 } else {
                     for (i, ans) in answers.iter().enumerate() {
                         if i > 0 {
+                            lines.push(pad_surface_line(
+                                vec![Span::styled("▎", bar)],
+                                width,
+                                bg,
+                            ));
+                        }
+                        if let Some(ctx) = ans.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            let inner_w = width.saturating_sub(2 + CARD_PAD_RIGHT).max(10);
+                            for md_line in render_markdown_on_surface(ctx, inner_w, bg) {
+                                let mut row = Vec::with_capacity(md_line.spans.len() + 1);
+                                row.push(Span::styled("▎ ", bar));
+                                row.extend(md_line.spans);
+                                lines.push(pad_surface_line(row, width, bg));
+                            }
                             lines.push(pad_surface_line(
                                 vec![Span::styled("▎", bar)],
                                 width,
@@ -1442,16 +1457,24 @@ pub struct QuestionPromptState {
     pub last_custom_widths: (usize, usize),
     /// Sticky vertical scroll offset for the question panel body when capped at max height.
     pub body_scroll: usize,
+    /// When true, preserve `body_scroll` while reading long Markdown context instead of snapping to cursor.
+    pub manual_scroll: bool,
+    /// Last rendered outer panel rectangle (used for mouse-wheel hit testing).
+    pub panel_rect: Rect,
+    /// Last rendered inner scrollable body height in terminal rows.
+    pub last_body_height: usize,
+    /// Last rendered total scrollable body lines.
+    pub last_total_lines: usize,
     /// Whether the user has completed/answered each question in the batch.
     pub answered: Vec<bool>,
-    /// Whether keyboard focus is currently inside the "Type your own answer" text field.
+    /// Whether keyboard focus is currently inside the free-form / custom answer text field.
     pub typing_custom: bool,
 }
 
 impl QuestionPromptState {
     pub fn new(call_id: String, questions: Vec<QuestionItem>) -> Self {
         let n = questions.len();
-        Self {
+        let mut state = Self {
             call_id,
             questions,
             current: 0,
@@ -1461,13 +1484,55 @@ impl QuestionPromptState {
             custom_cursors: vec![0; n],
             last_custom_widths: (60, 68),
             body_scroll: 0,
+            manual_scroll: false,
+            panel_rect: Rect::default(),
+            last_body_height: 1,
+            last_total_lines: 1,
             answered: vec![false; n],
             typing_custom: false,
-        }
+        };
+        state.sync_focus_for_current();
+        state
     }
 
     pub fn current_item(&self) -> &QuestionItem {
         &self.questions[self.current]
+    }
+
+    /// True when the active question has no preset choices and opens directly for free-text input.
+    pub fn is_open_ended(&self) -> bool {
+        self.questions
+            .get(self.current)
+            .is_some_and(|q| q.options.is_empty())
+    }
+
+    fn sync_focus_for_current(&mut self) {
+        self.body_scroll = 0;
+        self.manual_scroll = self
+            .questions
+            .get(self.current)
+            .and_then(|q| q.context.as_deref())
+            .is_some_and(|c| !c.trim().is_empty());
+        if self.is_open_ended() {
+            self.typing_custom = true;
+            self.custom_cursors[self.current] = self.custom_text[self.current].len();
+        } else {
+            self.typing_custom = false;
+        }
+    }
+
+    pub fn has_overflow(&self) -> bool {
+        self.last_total_lines > self.last_body_height
+    }
+
+    pub fn scroll_body(&mut self, delta: isize) {
+        let max_scroll = self.last_total_lines.saturating_sub(self.last_body_height);
+        if delta < 0 {
+            self.body_scroll = self.body_scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.body_scroll = (self.body_scroll.saturating_add(delta as usize)).min(max_scroll);
+        }
+        self.manual_scroll = true;
     }
 
     /// Return the current custom answer cursor byte offset, safely clamped to a char boundary.
@@ -1482,6 +1547,7 @@ impl QuestionPromptState {
 
     fn enter_typing_custom(&mut self) {
         self.typing_custom = true;
+        self.manual_scroll = false;
         self.custom_cursors[self.current] = self.custom_text[self.current].len();
     }
 
@@ -1496,32 +1562,67 @@ impl QuestionPromptState {
 
     pub fn handle_paste(&mut self, text: &str) {
         if self.typing_custom {
-            let single_line: String = text
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let cleaned: String = normalized
                 .chars()
                 .filter_map(|c| match c {
-                    '\r' | '\n' | '\t' => Some(' '),
+                    '\n' => Some('\n'),
+                    '\t' => Some(' '),
                     c if c.is_control() => None,
                     c => Some(c),
                 })
                 .collect();
             let pos = self.custom_cursor();
-            self.custom_text[self.current].insert_str(pos, &single_line);
-            self.custom_cursors[self.current] = pos + single_line.len();
+            self.custom_text[self.current].insert_str(pos, &cleaned);
+            self.custom_cursors[self.current] = pos + cleaned.len();
+            self.manual_scroll = false;
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<QuestionResponse> {
         if self.typing_custom {
+            let open_ended = self.is_open_ended();
             match (key.code, key.modifiers) {
                 (KeyCode::Esc, _) => {
+                    if open_ended {
+                        return Some(QuestionResponse::Dismissed);
+                    }
                     self.typing_custom = false;
+                    self.manual_scroll = false;
+                }
+                (KeyCode::Tab, KeyModifiers::NONE) if self.questions.len() > 1 => {
+                    self.current = (self.current + 1) % self.questions.len();
+                    self.sync_focus_for_current();
+                }
+                (KeyCode::BackTab, _) if self.questions.len() > 1 => {
+                    self.current = if self.current == 0 {
+                        self.questions.len() - 1
+                    } else {
+                        self.current - 1
+                    };
+                    self.sync_focus_for_current();
+                }
+                (KeyCode::Enter, mods)
+                    if mods.contains(KeyModifiers::SHIFT) || mods.contains(KeyModifiers::ALT) =>
+                {
+                    let pos = self.custom_cursor();
+                    self.custom_text[self.current].insert(pos, '\n');
+                    self.custom_cursors[self.current] = pos + 1;
+                    self.manual_scroll = false;
+                }
+                (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                    let pos = self.custom_cursor();
+                    self.custom_text[self.current].insert(pos, '\n');
+                    self.custom_cursors[self.current] = pos + 1;
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Enter, _) => {
                     let typed = self.custom_text[self.current].trim().to_string();
-                    self.typing_custom = false;
+                    self.manual_scroll = false;
                     if !typed.is_empty() {
+                        self.typing_custom = false;
                         let custom_idx = self.custom_row_index();
-                        if self.current_item().multiple {
+                        if self.current_item().multiple && !open_ended {
                             if !self.selected[self.current].contains(&custom_idx) {
                                 self.selected[self.current].push(custom_idx);
                             }
@@ -1532,6 +1633,8 @@ impl QuestionPromptState {
                             self.answered[self.current] = true;
                             return self.advance_or_submit();
                         }
+                    } else if !open_ended {
+                        self.typing_custom = false;
                     }
                 }
                 (KeyCode::Backspace, _) => {
@@ -1542,6 +1645,7 @@ impl QuestionPromptState {
                         text.drain(prev..pos);
                         self.custom_cursors[self.current] = prev;
                     }
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Delete, _) => {
                     let pos = self.custom_cursor();
@@ -1551,6 +1655,7 @@ impl QuestionPromptState {
                         text.drain(pos..next);
                         self.custom_cursors[self.current] = pos;
                     }
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Left, _) => {
                     let pos = self.custom_cursor();
@@ -1558,6 +1663,7 @@ impl QuestionPromptState {
                         self.custom_cursors[self.current] =
                             prev_char_boundary(&self.custom_text[self.current], pos);
                     }
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Right, _) => {
                     let pos = self.custom_cursor();
@@ -1565,12 +1671,15 @@ impl QuestionPromptState {
                     if pos < text.len() {
                         self.custom_cursors[self.current] = next_char_boundary(text, pos);
                     }
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Home, _) => {
                     self.custom_cursors[self.current] = 0;
+                    self.manual_scroll = false;
                 }
                 (KeyCode::End, _) => {
                     self.custom_cursors[self.current] = self.custom_text[self.current].len();
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Up, _) => {
                     let pos = self.custom_cursor();
@@ -1582,6 +1691,7 @@ impl QuestionPromptState {
                         cont_w,
                         -1,
                     );
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Down, _) => {
                     let pos = self.custom_cursor();
@@ -1593,11 +1703,13 @@ impl QuestionPromptState {
                         cont_w,
                         1,
                     );
+                    self.manual_scroll = false;
                 }
                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                     let pos = self.custom_cursor();
                     self.custom_text[self.current].insert(pos, c);
                     self.custom_cursors[self.current] = pos + c.len_utf8();
+                    self.manual_scroll = false;
                 }
                 _ => {}
             }
@@ -1613,14 +1725,16 @@ impl QuestionPromptState {
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
                 let c = &mut self.cursors[self.current];
                 *c = if *c == 0 { total - 1 } else { *c - 1 };
+                self.manual_scroll = false;
             }
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
                 let c = &mut self.cursors[self.current];
                 *c = (*c + 1) % total;
+                self.manual_scroll = false;
             }
             (KeyCode::Tab, KeyModifiers::NONE) | (KeyCode::Right, _) if self.questions.len() > 1 => {
                 self.current = (self.current + 1) % self.questions.len();
-                self.body_scroll = 0;
+                self.sync_focus_for_current();
             }
             (KeyCode::BackTab, _) | (KeyCode::Left, _) if self.questions.len() > 1 => {
                 self.current = if self.current == 0 {
@@ -1628,12 +1742,13 @@ impl QuestionPromptState {
                 } else {
                     self.current - 1
                 };
-                self.body_scroll = 0;
+                self.sync_focus_for_current();
             }
             (KeyCode::Char(ch @ '1'..='9'), KeyModifiers::NONE) => {
                 let idx = (ch as usize) - ('1' as usize);
                 if idx < total {
                     self.cursors[self.current] = idx;
+                    self.manual_scroll = false;
                     if idx == custom_idx {
                         self.enter_typing_custom();
                     } else if is_multi {
@@ -1647,6 +1762,7 @@ impl QuestionPromptState {
             }
             (KeyCode::Char(' '), KeyModifiers::NONE) => {
                 let cursor = self.cursors[self.current];
+                self.manual_scroll = false;
                 if cursor == custom_idx {
                     self.enter_typing_custom();
                 } else if is_multi {
@@ -1655,6 +1771,7 @@ impl QuestionPromptState {
             }
             (KeyCode::Enter, _) => {
                 let cursor = self.cursors[self.current];
+                self.manual_scroll = false;
                 if cursor == custom_idx {
                     self.enter_typing_custom();
                     return None;
@@ -1683,7 +1800,7 @@ impl QuestionPromptState {
             .find(|&idx| !self.answered[idx])
         {
             self.current = next;
-            self.body_scroll = 0;
+            self.sync_focus_for_current();
             return None;
         }
         Some(QuestionResponse::Answered(self.build_answers()))
@@ -1708,6 +1825,12 @@ impl QuestionPromptState {
                 }
                 QuestionAnswer {
                     header: item.header.clone(),
+                    context: item
+                        .context
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
                     question: item.question.clone(),
                     selected: labels,
                 }
@@ -2598,13 +2721,25 @@ impl AppState {
         if let Some(q) = &mut self.active_question {
             match (key.code, key.modifiers) {
                 (KeyCode::PageUp, _) => {
-                    let step = self.last_viewport_height.saturating_sub(2).max(5);
-                    self.scroll_up(step);
+                    if q.has_overflow() {
+                        let step = q.last_body_height.saturating_sub(2).max(3) as isize;
+                        q.scroll_body(-step);
+                        self.dirty = true;
+                    } else {
+                        let step = self.last_viewport_height.saturating_sub(2).max(5);
+                        self.scroll_up(step);
+                    }
                     return AppAction::None;
                 }
                 (KeyCode::PageDown, _) => {
-                    let step = self.last_viewport_height.saturating_sub(2).max(5);
-                    self.scroll_down(step);
+                    if q.has_overflow() {
+                        let step = q.last_body_height.saturating_sub(2).max(3) as isize;
+                        q.scroll_body(step);
+                        self.dirty = true;
+                    } else {
+                        let step = self.last_viewport_height.saturating_sub(2).max(5);
+                        self.scroll_down(step);
+                    }
                     return AppAction::None;
                 }
                 _ => {
@@ -3390,6 +3525,24 @@ impl AppState {
                 _ => {}
             }
             return AppAction::None;
+        }
+        if let Some(q) = &mut self.active_question
+            && q.has_overflow()
+            && q.panel_rect.contains((mouse.column, mouse.row).into())
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    q.scroll_body(-3);
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                MouseEventKind::ScrollDown => {
+                    q.scroll_body(3);
+                    self.dirty = true;
+                    return AppAction::None;
+                }
+                _ => {}
+            }
         }
         let rect = self.transcript_rect;
         match mouse.kind {
@@ -4457,12 +4610,14 @@ mod tests {
             vec!["agent", "--model", "qwen3", "--resume", "20261226-120000-abcdef"]
         );
 
-        // Interactive question -> Blocked with header + prompt.
+        // Interactive question -> Blocked with header + prompt (concise even when Markdown context is present).
         state.open_question(
             "q1".into(),
             vec![QuestionItem {
                 header: "Transport".into(),
+                context: Some("Found `HERDR_SOCKET_PATH` in env.\n- Direct Unix socket\n- Subprocess CLI".into()),
                 question: "Use Unix domain socket?".into(),
+                placeholder: None,
                 multiple: false,
                 options: vec![QuestionOption {
                     label: "Yes".into(),

@@ -60,7 +60,7 @@ flowchart TD
 | `src/images.rs` | Magic-byte validation & header dimension parsing (PNG, JPEG, WebP, GIF), decompression-bomb pixel guard, pure-Rust auto-resizing & re-encoding (`image`) with zero-decode fast path, bounded base64 `data:` URI encoding (`ImageAttachment`), and `read_image` tool schema. | No filesystem/network I/O, no TUI, no syscalls. |
 | `src/webfetch.rs` | `WebFetcher` trait + `HostWebFetcher` (`reqwest` + `html2text`) with manual redirect-hop SSRF IP blocking, domain allowlist, optional external proxy, and vision-gated raster image fetching. | No TUI, no sandbox syscalls. |
 | `src/explore.rs` | Read-only `explore` subagent runner (`read_file`, `read_image` when vision is enabled, `glob`, `grep`, RO `bash`, `report_findings`) with live progress callbacks, compaction, rolling image pruning, and loop guards. | No TUI, no direct syscalls. |
-| `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema, argument validation, and structured answer formatting. | No TUI, no HTTP, no sandbox. |
+| `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema (supporting optional self-contained Markdown `context`, optional `options` for multiple-choice vs open-ended free text, optional `placeholder`, and `multiple`), argument validation, and concise structured answer formatting. | No TUI, no HTTP, no sandbox. |
 | `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
 | `src/markdown.rs` & `src/theme.rs` | Shared minimalist dark true-color palette (`theme.rs`) and pure Markdown-to-`ratatui::Line` conversion (`pulldown-cmark` + `syntect`) with incomplete-fence stabilization, minimalist tables, and `BlockRenderCache`. | No async runtime, no I/O, no terminal control. |
@@ -442,5 +442,5 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `bash` | `src/sandbox/` | Yes (`/work` RW; RO in `explore`) | Fresh unprivileged Linux container per call |
 | `webfetch` | `src/webfetch.rs` | No | Host read-only HTTP/HTTPS -> Markdown (and validated raster images when vision is enabled) with SSRF + allowlist + proxy |
 | `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `read_image` (if vision enabled), `glob`, `grep`, RO `bash`, `report_findings` |
-| `question` | `src/question.rs` | No | Interactive TUI single/multi-select + custom answer prompt (TUI sessions only) |
+| `question` | `src/question.rs` | No | Interactive TUI multiple-choice (`options`) or open-ended free-text prompt with optional self-contained Markdown `context` and `placeholder` (TUI sessions only) |
 | `skill` | `src/skills.rs` | No | On-demand `<skill_content>` loader (registered when >= 1 skill discovered) |

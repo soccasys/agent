@@ -8,7 +8,7 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::llm::ModelInfo;
-use crate::markdown::{pad_surface_line, wrap_plain_text};
+use crate::markdown::{pad_surface_line, render_markdown_on_surface, wrap_plain_text};
 use crate::session::{SessionSummary, format_utc_compact};
 use crate::theme;
 use crate::tui::app::{
@@ -678,6 +678,14 @@ fn custom_answer_wrap_geometry(
 
 fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> usize {
     let item = q.current_item();
+    let context_lines = item
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ctx| render_markdown_on_surface(ctx, content_w, theme::BG_SURFACE).len() + 1)
+        .unwrap_or(0);
+
     let q_lines = wrap_plain_text(
         &item.question,
         content_w,
@@ -706,7 +714,17 @@ fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> 
     let custom_idx = q.custom_row_index();
     let is_custom_cur = q.cursors[q.current] == custom_idx;
     let custom_val = &q.custom_text[q.current];
-    let custom_lines = if q.typing_custom {
+    let custom_lines = if item.options.is_empty() {
+        let text_w = content_w.saturating_sub(2).max(1);
+        if custom_val.is_empty() {
+            1
+        } else {
+            wrap_editable_text(custom_val, q.custom_cursor(), text_w, text_w)
+                .lines
+                .len()
+                .max(1)
+        }
+    } else if q.typing_custom {
         let (_, _, _, _, first_w, cont_w) =
             custom_answer_wrap_geometry(custom_idx, is_custom_cur, true, content_w);
         wrap_editable_text(custom_val, q.custom_cursor(), first_w, cont_w)
@@ -724,9 +742,9 @@ fn estimate_question_panel_height(q: &QuestionPromptState, content_w: usize) -> 
         1
     };
 
-    // pad-top (1) + header/tabs (1) + blank (1) + question + blank (1) + options
-    // + custom answer rows + blank (1) + footer (1) + pad-bottom (1)
-    1 + 1 + 1 + q_lines + 1 + option_lines + custom_lines + 1 + 1 + 1
+    // pad-top (1) + header/tabs (1) + blank (1) + context + question + blank (1) + options
+    // + custom/free-text answer rows + blank (1) + footer (1) + pad-bottom (1)
+    1 + 1 + 1 + context_lines + q_lines + 1 + option_lines + custom_lines + 1 + 1 + 1
 }
 
 /// Elevated borderless question panel matching the symmetric card box model (`padding: 1 2`).
@@ -739,6 +757,7 @@ fn draw_question_panel(
 ) {
     let bg = theme::BG_SURFACE;
     let highlight_bg = ratatui::style::Color::Rgb(34, 38, 52);
+    q.panel_rect = panel;
 
     frame.render_widget(Block::default().style(Style::default().bg(bg)), panel);
     let buf = frame.buffer_mut();
@@ -756,8 +775,23 @@ fn draw_question_panel(
     }
 
     let item_multiple = q.current_item().multiple;
+    let item_context = q
+        .current_item()
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let item_question = q.current_item().question.clone();
+    let item_placeholder = q
+        .current_item()
+        .placeholder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let item_options = q.current_item().options.clone();
+    let is_open_ended = item_options.is_empty();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let width = inner_w as usize;
 
@@ -792,14 +826,25 @@ fn draw_question_panel(
         };
         tab_spans.push(Span::styled(format!("{check}{}", qi.header), style));
     }
-    if item_multiple {
+    if !is_open_ended && item_multiple {
         tab_spans.push(Span::styled(
             "  (multi-select)",
+            Style::default().fg(theme::FG_DIM).bg(bg),
+        ));
+    } else if is_open_ended {
+        tab_spans.push(Span::styled(
+            "  (free text)",
             Style::default().fg(theme::FG_DIM).bg(bg),
         ));
     }
     lines.push(pad_surface_line(tab_spans, width, bg));
     lines.push(pad_surface_line(vec![], width, bg));
+
+    // 1b. Optional self-contained Markdown context
+    if let Some(ctx) = &item_context {
+        lines.extend(render_markdown_on_surface(ctx, width, bg));
+        lines.push(pad_surface_line(vec![], width, bg));
+    }
 
     // 2. Question prompt text
     lines.extend(wrap_plain_text(
@@ -814,7 +859,7 @@ fn draw_question_panel(
     ));
     lines.push(pad_surface_line(vec![], width, bg));
 
-    // 3. Preset options + descriptions
+    // 3. Preset options + descriptions (skipped for open-ended questions)
     let cursor = q.cursors[q.current];
     let selected = &q.selected[q.current];
     let mut option_ranges: Vec<(usize, usize)> = Vec::with_capacity(item_options.len());
@@ -880,10 +925,10 @@ fn draw_question_panel(
         option_ranges.push((opt_start, lines.len()));
     }
 
-    // 4. Built-in "Type your own answer" row (soft-wrapped when text exceeds panel width)
+    // 4. Open-ended free-text input OR built-in "Type your own answer" row
     let custom_idx = q.custom_row_index();
     let is_custom_cur = cursor == custom_idx;
-    let custom_bg = if is_custom_cur || q.typing_custom {
+    let custom_bg = if is_open_ended || is_custom_cur || q.typing_custom {
         highlight_bg
     } else {
         bg
@@ -892,7 +937,52 @@ fn draw_question_panel(
     let custom_val = q.custom_text[q.current].clone();
     let mut cursor_pos_opt: Option<(usize, usize)> = None;
 
-    if q.typing_custom {
+    if is_open_ended {
+        let prefix_w = 2usize; // "▸ " / "  "
+        let text_w = width.saturating_sub(prefix_w).max(1);
+        q.last_custom_widths = (text_w, text_w);
+        if custom_val.is_empty() {
+            let placeholder = item_placeholder
+                .as_deref()
+                .unwrap_or("Type your answer…");
+            lines.push(pad_surface_line(
+                vec![
+                    Span::styled("▸ ", Style::default().fg(theme::ACCENT_HEADING).bg(custom_bg)),
+                    Span::styled(
+                        truncate_display(placeholder, text_w),
+                        Style::default()
+                            .fg(theme::FG_DIM)
+                            .bg(custom_bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ],
+                width,
+                custom_bg,
+            ));
+            cursor_pos_opt = Some((custom_line_start, prefix_w));
+        } else {
+            let wrapped = wrap_editable_text(&custom_val, q.custom_cursor(), text_w, text_w);
+            let text_style = Style::default().fg(theme::FG_BRIGHT).bg(custom_bg);
+            for (i, wline) in wrapped.lines.iter().enumerate() {
+                let prefix = if i == 0 { "▸ " } else { "  " };
+                lines.push(pad_surface_line(
+                    vec![
+                        Span::styled(
+                            prefix,
+                            Style::default().fg(theme::ACCENT_HEADING).bg(custom_bg),
+                        ),
+                        Span::styled(wline.text.clone(), text_style),
+                    ],
+                    width,
+                    custom_bg,
+                ));
+            }
+            cursor_pos_opt = Some((
+                custom_line_start + wrapped.cursor_row,
+                prefix_w + wrapped.cursor_col,
+            ));
+        }
+    } else if q.typing_custom {
         let (custom_prefix, label, first_prefix_w, cont_prefix_w, first_w, cont_w) =
             custom_answer_wrap_geometry(custom_idx, is_custom_cur, true, width);
         q.last_custom_widths = (first_w, cont_w);
@@ -983,6 +1073,8 @@ fn draw_question_panel(
 
     // Reserve symmetric top/bottom padding (`CARD_PAD_Y`) plus 1 footer row and 1 blank gap above footer.
     let body_h = panel.height.saturating_sub(CARD_PAD_Y * 2 + 2).max(1) as usize;
+    q.last_body_height = body_h;
+    q.last_total_lines = lines.len();
     let body_area = Rect {
         x: inner_x,
         y: panel.y + CARD_PAD_Y,
@@ -991,33 +1083,36 @@ fn draw_question_panel(
     };
 
     // Keep the active cursor row or focused option visible when the panel hits its height cap,
-    // using sticky scrolling so Up/Down cursor movement doesn't jitter the viewport unnecessarily.
+    // unless `manual_scroll` is active so the user can read long Markdown context uninterrupted.
     let max_scroll = lines.len().saturating_sub(body_h);
     let mut scroll = q.body_scroll.min(max_scroll);
     if lines.len() > body_h {
-        if let Some((cursor_row, _)) = cursor_pos_opt {
-            if cursor_row < scroll {
-                scroll = cursor_row;
-            } else if cursor_row >= scroll + body_h {
-                scroll = cursor_row + 1 - body_h;
-            }
-        } else {
-            let (focus_start, focus_end) = if is_custom_cur {
-                (custom_line_start, custom_line_end)
-            } else if let Some(&range) = option_ranges.get(cursor) {
-                range
+        if !q.manual_scroll {
+            if let Some((cursor_row, _)) = cursor_pos_opt {
+                if cursor_row < scroll {
+                    scroll = cursor_row;
+                } else if cursor_row >= scroll + body_h {
+                    scroll = cursor_row + 1 - body_h;
+                }
             } else {
-                (0, 1)
-            };
-            if focus_start < scroll {
-                scroll = focus_start;
-            } else if focus_end > scroll + body_h {
-                scroll = focus_end.saturating_sub(body_h).min(focus_start);
+                let (focus_start, focus_end) = if is_custom_cur {
+                    (custom_line_start, custom_line_end)
+                } else if let Some(&range) = option_ranges.get(cursor) {
+                    range
+                } else {
+                    (0, 1)
+                };
+                if focus_start < scroll {
+                    scroll = focus_start;
+                } else if focus_end > scroll + body_h {
+                    scroll = focus_end.saturating_sub(body_h).min(focus_start);
+                }
             }
         }
         scroll = scroll.min(max_scroll);
     } else {
         scroll = 0;
+        q.manual_scroll = false;
     }
     q.body_scroll = scroll;
     let scroll_y = scroll as u16;
@@ -1040,8 +1135,28 @@ fn draw_question_panel(
     }
 
     // 5. Keybind hint footer inside panel (inset above bottom padding row).
-    let hint = if q.typing_custom {
-        "Enter submit custom answer · Esc back to choices"
+    let hint = if max_scroll > 0 {
+        if is_open_ended {
+            if q.questions.len() > 1 {
+                "PgUp/PgDn scroll · Enter submit · Shift+Enter newline · Tab · Esc"
+            } else {
+                "PgUp/PgDn scroll · Enter submit · Shift+Enter newline · Esc"
+            }
+        } else if q.typing_custom {
+            "PgUp/PgDn scroll · Enter submit · Shift+Enter newline · Esc choices"
+        } else if item_multiple {
+            "PgUp/PgDn scroll · ↑↓ nav · Space toggle · Enter confirm · Tab · Esc"
+        } else {
+            "PgUp/PgDn scroll · ↑↓ nav · Enter select · 1-9 · Tab · Esc"
+        }
+    } else if is_open_ended {
+        if q.questions.len() > 1 {
+            "Enter submit · Shift+Enter newline · Tab switch · Esc dismiss"
+        } else {
+            "Enter submit · Shift+Enter newline · Esc dismiss"
+        }
+    } else if q.typing_custom {
+        "Enter submit custom · Shift+Enter newline · Esc back to choices"
     } else if item_multiple {
         "↑↓ navigate · Space toggle · Enter confirm · 1-9 jump · Tab switch · Esc dismiss"
     } else {
