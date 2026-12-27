@@ -143,6 +143,10 @@ pub enum SessionsAction {
         workspace: PathBuf,
         session_id: String,
     },
+    Learn {
+        workspace: PathBuf,
+        session_id: String,
+    },
     Rename {
         workspace: PathBuf,
         session_id: String,
@@ -165,6 +169,10 @@ pub enum SessionsTuiOutcome {
         session_id: String,
     },
     Follow {
+        workspace: PathBuf,
+        session_id: String,
+    },
+    Learn {
         workspace: PathBuf,
         session_id: String,
     },
@@ -589,6 +597,16 @@ impl SessionsApp {
             (KeyCode::Char('f'), KeyModifiers::NONE) => {
                 if let Some(item) = self.current_item() {
                     SessionsAction::Follow {
+                        workspace: item.workspace.clone(),
+                        session_id: item.id.clone(),
+                    }
+                } else {
+                    SessionsAction::None
+                }
+            }
+            (KeyCode::Char('l'), KeyModifiers::NONE) => {
+                if let Some(item) = self.current_item() {
+                    SessionsAction::Learn {
                         workspace: item.workspace.clone(),
                         session_id: item.id.clone(),
                     }
@@ -1717,7 +1735,7 @@ fn draw_status_bar(frame: &mut Frame, state: &SessionsApp, grid: PageGrid, band:
 
     let right_full = match &state.mode {
         SessionsMode::Normal => {
-            "Enter resume · f follow · Space sel · a all · r rename · d del · p prune · q quit"
+            "Enter resume · f follow · l learn · Space sel · a all · r rename · d del · p prune · q quit"
         }
         SessionsMode::Search => "Type to filter · Enter apply · Esc clear",
         SessionsMode::Rename { .. } => "Enter save · Esc cancel",
@@ -1726,7 +1744,7 @@ fn draw_status_bar(frame: &mut Frame, state: &SessionsApp, grid: PageGrid, band:
         }
     };
     let right_short = match &state.mode {
-        SessionsMode::Normal => "Enter resume · f follow · r ren · d del · p prune · q quit",
+        SessionsMode::Normal => "Enter res · f fol · l learn · r ren · d del · p prune · q quit",
         SessionsMode::Search => "Enter apply · Esc clear",
         SessionsMode::Rename { .. } => "Enter save · Esc cancel",
         SessionsMode::ConfirmDelete { .. } | SessionsMode::ConfirmPrune { .. } => {
@@ -1968,6 +1986,11 @@ pub async fn run_sessions_tui(
                                 state.set_toast(format!("Opening follower for {session_id}…"));
                                 let _ = guard.terminal.draw(|f| draw_sessions(f, &mut state));
                                 break SessionsTuiOutcome::Follow { workspace, session_id };
+                            }
+                            SessionsAction::Learn { workspace, session_id } => {
+                                state.set_toast(format!("Opening learn mode for {session_id}…"));
+                                let _ = guard.terminal.draw(|f| draw_sessions(f, &mut state));
+                                break SessionsTuiOutcome::Learn { workspace, session_id };
                             }
                             SessionsAction::Rename { workspace, session_id, new_title } => {
                                 match store.rename_session(&workspace, &session_id, &new_title) {

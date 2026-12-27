@@ -64,6 +64,7 @@ flowchart TD
 | `src/question.rs` | `QuestionPrompter` trait, `question` tool OpenAI JSON schema (supporting optional self-contained Markdown `context`, optional `options` for multiple-choice vs open-ended free text, optional `placeholder`, and `multiple`), argument validation, and concise structured answer formatting. | No TUI, no HTTP, no sandbox. |
 | `src/status.rs` | Non-interactive turn-ending `status_update` tool schema (`StatusKind`: `completed` \| `blocked` \| `failed`, `StatusUpdateArgs`, `StatusUpdate`), validation, and `DEFAULT_IDLE_NUDGE_LIMIT`. | No TUI, no HTTP, no sandbox. |
 | `src/skills.rs` | `SkillRegistry` discovery (`<id>/SKILL.md` frontmatter parser + companion file enumeration), `<available_skills>` catalog, `skill` tool schema, and `/skills/<id>` read-only sandbox mount pairs. | No TUI, no HTTP, no syscalls. |
+| `src/learn.rs` | Read-only `agent learn` session retrospective: lock-free budgeted `build_session_digest` over `events.jsonl` (skipping reasoning/images, preserving errors/diffs/warnings), `LessonWriter` (`save_lesson` tool schema, strict `[a-z0-9_-]` slug validation, `0700`/`0600` + `O_NOFOLLOW`, YAML frontmatter + unified diff preview, prior-session overwrite guard), and learn-mode system/initial prompt builders. | No TUI (`ratatui`), no HTTP, no sandbox syscalls. |
 | `src/sandbox/mod.rs` & `src/sandbox/worker.rs` | `ToolExecutor` trait, `SandboxHost` bounded runner (`into_readonly()` for RO `/work`), and single-threaded Linux namespace worker (`unshare`, `fork`, `pivot_root`, minimal `/dev`, `execve`). | No TUI, no HTTP. |
 | `src/markdown.rs` & `src/theme.rs` | Shared minimalist dark true-color palette (`theme.rs`) and pure Markdown-to-`ratatui::Line` conversion (`pulldown-cmark` + `syntect`) with incomplete-fence stabilization, minimalist tables, and `BlockRenderCache`. | No async runtime, no I/O, no terminal control. |
 | `src/tui/` (`mod.rs`, `app.rs`, `follow.rs`, `layout.rs`, `render.rs`, `sessions.rs`) | `AppState`, `ActiveModal` (`Help`, `Skills`, `Sessions`, `Models`), `SlashPopupState` (floating `/` autocomplete popup for built-ins + discovered skills), `QuestionPromptState`, lock-free read-only live session follower (`follow.rs`, `FrameLayout::compute_read_only`, `AppState::apply_session_record`), dedicated offline cross-workspace session manager (`SessionsApp` / `draw_sessions` / `run_sessions_tui` with `/` search, `w` scope, `s` sort, `r` inline rename, `f` read-only follow, `Space`/`a`/`d` multi-select bulk delete, `p` orphan/retention prune, `Enter` direct resume), CSS-inspired box-model tokens & responsive grid (`layout.rs`), virtualized `ratatui` viewport with smart auto-follow, mouse drag/double-click text selection, diff/explore/question/`status_update` panels, full-fidelity `restore_session` replay, slash commands (`/model`, `/sessions`, `/continue`, `/clear`, etc.), `SIGTERM`/`SIGHUP` + RAII terminal restoration, and OSC 52 + desktop clipboard delivery. | No direct HTTP or Linux container syscalls. |
@@ -375,7 +376,7 @@ To integrate cleanly with terminal workspace managers and future agent container
 
 ### 9.1 Precedence Order
 
-1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--git-name`, `--git-email`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--list-sessions`, `--delete-session`, `--non-interactive`, `-p` / `--prompt`, `--broker-socket`, `--worker-id`, `sessions --follow`)
+1. **CLI flags** (`--config`, `--base-url`, `--api-key`, `--model`, `--vision`, `--workspace`, `--system-prompt`, `--temperature`, `--max-tokens`, `--max-turns`, `--max-context-tokens`, `--subagent-max-turns`, `--allow-network`, `--ro-bind`, `--extra-path`, `--extra-env`, `--git-name`, `--git-email`, `--webfetch-proxy`, `--webfetch-allow-domain`, `--skills-dir`, `--reasoning-expanded`, `--resume` / `-r`, `--no-save`, `--sessions-dir`, `--lessons-dir`, `--list-sessions`, `--delete-session`, `--non-interactive`, `-p` / `--prompt`, `--broker-socket`, `--worker-id`, `sessions --follow`, `learn [SESSION_ID] [FOCUS_PROMPT] [--focus]`)
 2. **Environment variables** (`AGENT_*`, plus `OPENAI_API_KEY` fallback for `api_key`)
 3. **Optional TOML config file** (`--config <path>` > `AGENT_CONFIG` > `$XDG_CONFIG_HOME/agent/config.toml` > `~/.config/agent/config.toml`)
 4. **Built-in defaults**
@@ -434,6 +435,9 @@ max_age_days = 30                       # Max age in days for idle sessions (0 =
 auto_title = true                       # Background auto-titling after Turn 1, Turn 3 & compaction
 # title_model = ""                      # Optional dedicated model override for auto-titling
 
+[lessons]
+# dir = "~/.local/state/agent/lessons"  # Optional override for `agent learn` staging drafts
+
 [broker]
 # socket = "/run/user/1000/my-broker.sock" # Optional control-plane Unix socket (used only with --non-interactive)
 # worker_id = "repo-worker-1"              # Optional worker identifier announced in `hello`
@@ -461,6 +465,7 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_SESSIONS_DIR` | `session.dir` | Session storage root override (`~/` supported) |
 | `AGENT_AUTO_TITLE` | `session.auto_title` | `true`/`1` or `false`/`0` toggles background auto-titling |
 | `AGENT_TITLE_MODEL` | `session.title_model` | Optional dedicated model override for background title generation |
+| `AGENT_LESSONS_DIR` | `lessons.dir` | Staging directory override for `agent learn` lesson drafts (`~/` supported) |
 | `AGENT_BROKER_SOCKET` | `broker.socket` | Control-plane broker Unix socket path (consumed only in `--non-interactive` mode) |
 | `AGENT_BROKER_WORKER_ID` | `broker.worker_id` | Control-plane worker identifier (defaults to `agent-<pid>`) |
 | `HERDR_ENV` | Herdr broker detection | Must equal `1` (together with `HERDR_PANE_ID` & `HERDR_SOCKET_PATH`) to enable `HerdrBroker` |
@@ -482,4 +487,5 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `explore` | `src/explore.rs` | No | Read-only subagent with `read_file`, `read_image` (if vision enabled), `glob`, `grep`, RO `bash`, `report_findings` |
 | `question` | `src/question.rs` | No | Multiple-choice (`options`) or open-ended free-text prompt with optional self-contained Markdown `context` and `placeholder` (interactive TUI sessions and control-plane broker non-interactive workers) |
 | `status_update` | `src/status.rs` | No | Turn-ending structured outcome (`completed` \| `blocked` \| `failed` + concise Markdown `message`) exposed only in `--non-interactive` mode |
+| `save_lesson` | `src/learn.rs` | No (writes only to `$XDG_STATE_HOME/agent/lessons`) | Staged Markdown skill-draft writer (`new_skill` \| `update_skill`) with frontmatter, unified diff preview, and prior-session overwrite guard (exposed only in `agent learn` mode) |
 | `skill` | `src/skills.rs` | No | On-demand `<skill_content>` loader (registered when >= 1 skill discovered) |

@@ -1140,6 +1140,13 @@ fn parse_tool_activity(tool_name: &str, summary: &str, is_error: bool) -> Parsed
             true,
             &["write ", "write_file "],
         ),
+        "save_lesson" => (
+            "lesson",
+            theme::ACCENT_GREEN,
+            theme::ACCENT_GREEN,
+            true,
+            &["save_lesson ", "lesson "],
+        ),
         other => (other, theme::FG_MUTED, theme::FG_DIM, false, &[]),
     };
 
@@ -1223,7 +1230,7 @@ fn style_tool_meta_spans(
             w,
         );
     }
-    if matches!(tool_name, "edit_file" | "write_file")
+    if matches!(tool_name, "edit_file" | "write_file" | "save_lesson")
         && (meta.contains('+') || meta.contains('-'))
     {
         let mut spans: Vec<Span<'static>> = Vec::new();
@@ -2620,6 +2627,21 @@ impl AppState {
             *confirm_delete = None;
             self.dirty = true;
         }
+    }
+
+    /// Push an auto-submitted initial prompt (such as `agent learn`'s analysis prompt) onto the
+    /// visual transcript and enter `Thinking` state immediately on startup.
+    pub fn enqueue_initial_submission(&mut self, submission: &PromptSubmission) {
+        self.blocks.push(TranscriptBlock::User {
+            text: submission.display_text.clone(),
+            version: 1,
+            cache: BlockRenderCache::default(),
+        });
+        self.status = AgentUiStatus::Thinking;
+        self.idle_title_marker = IdleTitleMarker::None;
+        self.pending_turn_outcome = PendingTurnOutcome::Completed;
+        self.follow_bottom = true;
+        self.dirty = true;
     }
 
     /// Reconstruct full-fidelity visual transcript blocks, telemetry, and resume notices from a

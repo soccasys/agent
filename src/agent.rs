@@ -26,6 +26,7 @@ use crate::images::{
     DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageAttachment, ImageLimits, ReadImageArgs,
     read_image_tool_definition,
 };
+use crate::learn::{LessonWriter, SaveLessonArgs, save_lesson_tool_definition};
 use crate::llm::{
     ChatMessage, ChatRequest, LlmClient, LlmError, ModelInfo, Role, StreamDelta, ToolCall,
     ToolCallAssembler, ToolDefinition, Usage, finalize_model_info, lookup_model_info,
@@ -246,6 +247,8 @@ pub struct AgentOptions {
     pub auto_title: bool,
     /// Optional dedicated model ID for background title generation (defaults to active `model`).
     pub title_model: Option<String>,
+    /// Read-only session retrospective mode (`agent learn`): exposes only `save_lesson`, `question`, and `skill`.
+    pub learn_mode: bool,
 }
 
 impl AgentOptions {
@@ -274,6 +277,7 @@ impl AgentOptions {
             idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
             auto_title: false,
             title_model: None,
+            learn_mode: false,
         }
     }
 }
@@ -310,6 +314,7 @@ pub struct Agent {
     user_turn_count: usize,
     last_auto_title_turn: Option<usize>,
     pending_title_job: Option<TitleGenerationJob>,
+    lesson_writer: Option<Arc<LessonWriter>>,
 }
 
 impl Agent {
@@ -378,7 +383,7 @@ impl Agent {
         toolbox: AgentToolbox,
         options: AgentOptions,
     ) -> Self {
-        let (tool_defs, effective_system_prompt) = build_tools_and_prompt(&toolbox, &options);
+        let (tool_defs, effective_system_prompt) = build_tools_and_prompt(&toolbox, &options, false);
 
         let messages = vec![ChatMessage::system(effective_system_prompt.clone())];
         let noop_store: Arc<dyn SessionStore> = Arc::new(NoopSessionStore);
@@ -408,6 +413,20 @@ impl Agent {
             user_turn_count: 0,
             last_auto_title_turn: None,
             pending_title_job: None,
+            lesson_writer: None,
+        }
+    }
+
+    /// Attach a host-side [`LessonWriter`] for read-only `agent learn` mode and rebuild the
+    /// restricted tool list (`save_lesson`, `question`, and `skill`).
+    pub fn attach_lesson_writer(&mut self, writer: Arc<LessonWriter>) {
+        self.lesson_writer = Some(writer);
+        let (tool_defs, effective_system_prompt) =
+            build_tools_and_prompt(&self.toolbox, &self.options, true);
+        self.tool_defs = tool_defs;
+        self.effective_system_prompt = effective_system_prompt;
+        if let Some(sys) = self.messages.first_mut() {
+            *sys = ChatMessage::system(self.effective_system_prompt.clone());
         }
     }
 
@@ -599,7 +618,7 @@ impl Agent {
         self.options.max_context_tokens = new_max_context;
 
         let (tool_defs, effective_system_prompt) =
-            build_tools_and_prompt(&self.toolbox, &self.options);
+            build_tools_and_prompt(&self.toolbox, &self.options, self.lesson_writer.is_some());
         self.tool_defs = tool_defs;
         self.effective_system_prompt = effective_system_prompt;
         if self.messages.is_empty() {
@@ -1106,6 +1125,16 @@ impl Agent {
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) {
+        if self.options.learn_mode {
+            let _ = events
+                .send(AgentEvent::SessionWarning(
+                    "Direct `!` sandbox commands are disabled in read-only `agent learn` mode."
+                        .into(),
+                ))
+                .await;
+            let _ = events.send(AgentEvent::ShellCommandFinished).await;
+            return;
+        }
         self.next_shell_seq += 1;
         let call_id = format!("shell_{}", self.next_shell_seq);
         let _ = events
@@ -2001,6 +2030,36 @@ impl Agent {
         cancel: CancellationToken,
         events: &mpsc::Sender<AgentEvent>,
     ) -> ToolStepOutcome {
+        if self.options.learn_mode
+            && !matches!(
+                tc.function.name.as_str(),
+                "save_lesson" | "question" | "skill"
+            )
+        {
+            let summary = format!("{} (disabled in learn mode)", tc.function.name);
+            let msg = format!(
+                "Error: tool '{}' is unavailable in read-only `agent learn` mode. Only `save_lesson`, `question`, and `skill` are available.",
+                tc.function.name
+            );
+            let _ = events
+                .send(AgentEvent::ToolActivity {
+                    call_id: tc.id.clone(),
+                    tool_name: tc.function.name.clone(),
+                    summary: summary.clone(),
+                    diff_preview: None,
+                    is_error: true,
+                })
+                .await;
+            return ToolStepOutcome::activity(
+                tc.id.clone(),
+                tc.function.name.clone(),
+                summary,
+                None,
+                true,
+                ChatMessage::tool_result(tc.id.clone(), msg),
+                None,
+            );
+        }
         match tc.function.name.as_str() {
             "bash" => self.execute_bash_tool(tc, cancel, events).await,
             "read_file" => self.execute_fs_read(tc, events).await,
@@ -2013,6 +2072,7 @@ impl Agent {
             "explore" => self.execute_explore(tc, cancel, events).await,
             "question" => self.execute_question_tool(tc, cancel, events).await,
             "status_update" => self.execute_status_update_tool(tc),
+            "save_lesson" => self.execute_save_lesson_tool(tc, events).await,
             "skill" => self.execute_skill_tool(tc, events).await,
             other => {
                 let names: Vec<&str> = self
@@ -2613,6 +2673,51 @@ impl Agent {
         }
     }
 
+    async fn execute_save_lesson_tool(
+        &self,
+        tc: &ToolCall,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> ToolStepOutcome {
+        let Some(writer) = &self.lesson_writer else {
+            return ToolStepOutcome::synthetic_error(
+                tc,
+                "unavailable",
+                "Error: `save_lesson` is only available in `agent learn` mode.".into(),
+            );
+        };
+        let parsed: SaveLessonArgs = match serde_json::from_str(&tc.function.arguments) {
+            Ok(args) => args,
+            Err(err) => {
+                return ToolStepOutcome::synthetic_error(
+                    tc,
+                    "invalid arguments",
+                    format!("Error parsing `save_lesson` arguments: {err}"),
+                );
+            }
+        };
+
+        let out = writer.save(parsed);
+        let _ = events
+            .send(AgentEvent::ToolActivity {
+                call_id: tc.id.clone(),
+                tool_name: "save_lesson".to_string(),
+                summary: out.summary.clone(),
+                diff_preview: out.diff_preview.clone(),
+                is_error: out.is_error,
+            })
+            .await;
+
+        ToolStepOutcome::activity(
+            tc.id.clone(),
+            "save_lesson".to_string(),
+            out.summary,
+            out.diff_preview,
+            out.is_error,
+            ChatMessage::tool_result(tc.id.clone(), out.llm_output),
+            None,
+        )
+    }
+
     fn execute_status_update_tool(&self, tc: &ToolCall) -> ToolStepOutcome {
         if !self.options.non_interactive {
             return ToolStepOutcome::synthetic_error(
@@ -3023,8 +3128,25 @@ fn format_user_shell_context(
 fn build_tools_and_prompt(
     toolbox: &AgentToolbox,
     options: &AgentOptions,
+    has_lesson_writer: bool,
 ) -> (Vec<ToolDefinition>, String) {
     let mut tool_defs = Vec::new();
+    let mut effective_system_prompt = options.system_prompt.clone();
+
+    if options.learn_mode {
+        if has_lesson_writer {
+            tool_defs.push(save_lesson_tool_definition());
+        }
+        if toolbox.prompter.is_some() {
+            tool_defs.push(question_tool_definition());
+        }
+        if !toolbox.skills.is_empty() {
+            tool_defs.push(toolbox.skills.skill_tool_definition());
+            effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
+        }
+        return (tool_defs, effective_system_prompt);
+    }
+
     if toolbox.fs_tools.is_some() {
         tool_defs.push(read_file_tool_definition());
         if options.vision_enabled {
@@ -3049,7 +3171,6 @@ fn build_tools_and_prompt(
         tool_defs.push(status_update_tool_definition());
     }
 
-    let mut effective_system_prompt = options.system_prompt.clone();
     if options.non_interactive {
         let non_interactive_guidance = if toolbox.prompter.is_some() {
             "Non-interactive mode (broker attached):\n\
@@ -5349,6 +5470,132 @@ mod tests {
                 ("Pinned Release Audit".into(), true),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn learn_mode_exposes_only_save_lesson_question_and_skill_and_blocks_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let lessons_dir = dir.path().join("lessons");
+        let writer = Arc::new(LessonWriter::new(
+            lessons_dir.clone(),
+            "20261227-120000-abcdef".into(),
+            dir.path().to_path_buf(),
+        ));
+
+        struct DummyPrompter;
+        #[async_trait]
+        impl QuestionPrompter for DummyPrompter {
+            async fn ask(
+                &self,
+                _call_id: String,
+                _questions: Vec<crate::question::QuestionItem>,
+                _cancel: CancellationToken,
+            ) -> QuestionResponse {
+                QuestionResponse::Dismissed
+            }
+        }
+
+        let skill = crate::skills::Skill {
+            id: "rust-tui".into(),
+            name: "Rust TUI".into(),
+            description: "Ratatui conventions".into(),
+            body: "Use TestBackend.".into(),
+            host_dir: PathBuf::from("/tmp/rust-tui"),
+            files: vec![],
+        };
+
+        // Model first tries a disallowed `bash` call, then calls `save_lesson`, then replies.
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("tc_bash".into()),
+                name: Some("bash".into()),
+                arguments: Some(r#"{"command":"ls"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("tc_lesson".into()),
+                name: Some("save_lesson".into()),
+                arguments: Some(
+                    serde_json::json!({
+                        "slug": "xterm-mouse-modes",
+                        "kind": "update_skill",
+                        "target_skill": "rust-tui",
+                        "suggested_scope": "global",
+                        "name": "XTerm Mouse Modes",
+                        "description": "Use when configuring ratatui/crossterm mouse tracking.",
+                        "obstacles": "Sending ?1003l cleared ?1002h.",
+                        "content": "Enable ?1000h?1002h?1015h?1006h directly."
+                    })
+                    .to_string(),
+                ),
+            })],
+            vec![Ok(StreamDelta::Content("Saved the lesson draft.".into()))],
+        ]));
+
+        let mut opts = AgentOptions::basic(
+            "test-model".into(),
+            "Learn mode system prompt".into(),
+            None,
+            None,
+            None,
+            false,
+        );
+        opts.learn_mode = true;
+
+        let mut agent = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: Some(Arc::new(DummyPrompter)),
+                skills: Arc::new(SkillRegistry::from_skills(vec![skill])),
+            },
+            opts,
+        );
+        agent.attach_lesson_writer(writer);
+
+        let tool_names: Vec<&str> = agent
+            .tool_definitions()
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["save_lesson", "question", "skill"]);
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        agent
+            .run_submission(
+                PromptSubmission::plain("Save the mouse lesson"),
+                CancellationToken::new(),
+                &ev_tx,
+            )
+            .await;
+
+        assert!(lessons_dir.join("xterm-mouse-modes.md").is_file());
+        let mut saw_bash_error = false;
+        let mut saw_lesson_diff = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let AgentEvent::ToolActivity {
+                tool_name,
+                diff_preview,
+                is_error,
+                ..
+            } = ev
+            {
+                if tool_name == "bash" && is_error {
+                    saw_bash_error = true;
+                }
+                if tool_name == "save_lesson" && !is_error && diff_preview.is_some() {
+                    saw_lesson_diff = true;
+                }
+            }
+        }
+        assert!(saw_bash_error, "disallowed bash call must be rejected in learn mode");
+        assert!(saw_lesson_diff, "save_lesson must emit diff_preview ToolActivity");
     }
 
     #[tokio::test]

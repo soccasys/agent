@@ -33,7 +33,7 @@ pub const CANCELLED_TOOL_MESSAGE: &str =
     "[Tool execution cancelled by user before completion]";
 
 const BLOB_URI_PREFIX: &str = "blob://";
-const EVENTS_FILE: &str = "events.jsonl";
+pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 const META_FILE: &str = "meta.json";
 const LOCK_FILE: &str = ".lock";
 const BLOBS_DIR: &str = "blobs";

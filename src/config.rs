@@ -9,6 +9,7 @@ use crate::images::{
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_INPUT_BYTES,
     DEFAULT_MAX_IMAGES_IN_CONTEXT, ImageLimits, MIN_IMAGE_DIMENSION,
 };
+use crate::learn::LessonsConfig;
 use crate::session::{
     DEFAULT_MAX_SESSION_AGE_DAYS, DEFAULT_MAX_SESSIONS_PER_WORKSPACE, SessionConfig,
     validate_session_id,
@@ -71,6 +72,20 @@ pub enum CliCommand {
         /// Open a live read-only TUI follower on a saved or active session log
         #[arg(long, value_name = "SESSION_ID")]
         follow: Option<String>,
+    },
+    /// Analyze a saved session read-only in the TUI and draft reusable skill lessons
+    Learn {
+        /// Session ID to analyze (omit to analyze the latest session for this workspace)
+        #[arg(value_name = "SESSION_ID")]
+        session_id: Option<String>,
+
+        /// Optional focus hint to steer the initial analysis
+        #[arg(value_name = "FOCUS_PROMPT")]
+        focus: Option<String>,
+
+        /// Optional focus hint flag (handy when omitting SESSION_ID)
+        #[arg(long = "focus", short = 'f', value_name = "TEXT")]
+        focus_flag: Option<String>,
     },
 }
 
@@ -185,6 +200,10 @@ pub struct CliArgs {
     #[arg(long = "sessions-dir", global = true)]
     pub sessions_dir: Option<PathBuf>,
 
+    /// Override directory for staging lesson drafts created by `agent learn` (default: $XDG_STATE_HOME/agent/lessons)
+    #[arg(long = "lessons-dir", global = true)]
+    pub lessons_dir: Option<PathBuf>,
+
     /// List saved sessions for the active workspace and exit
     #[arg(long)]
     pub list_sessions: bool,
@@ -230,9 +249,17 @@ struct FileConfig {
     #[serde(default)]
     session: FileSessionConfig,
     #[serde(default)]
+    lessons: FileLessonsConfig,
+    #[serde(default)]
     broker: FileBrokerConfig,
     #[serde(default)]
     ui: FileUiConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLessonsConfig {
+    dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -342,6 +369,7 @@ pub struct AppConfig {
     pub webfetch: WebFetchSettings,
     pub skills: SkillsConfig,
     pub session: SessionConfig,
+    pub lessons: LessonsConfig,
     pub resume: Option<ResumeTarget>,
     pub ui: UiConfig,
     pub workspace: PathBuf,
@@ -799,6 +827,19 @@ impl AppConfig {
         let title_model = non_empty_env(env, "AGENT_TITLE_MODEL")
             .or_else(|| non_empty_opt(&file.session.title_model));
 
+        let lessons_dir = cli
+            .lessons_dir
+            .as_ref()
+            .map(|p| expand_tilde(p, home))
+            .or_else(|| {
+                non_empty_env(env, "AGENT_LESSONS_DIR")
+                    .map(|p| expand_tilde(Path::new(&p), home))
+            })
+            .or_else(|| {
+                non_empty_opt(&file.lessons.dir).map(|p| expand_tilde(Path::new(&p), home))
+            })
+            .unwrap_or_else(|| resolve_default_lessons_dir(env, home));
+
         if let Some(CliCommand::Sessions { list, follow, .. }) = &cli.command {
             if cli.non_interactive {
                 return Err(ConfigError::Validation(
@@ -811,6 +852,33 @@ impl AppConfig {
                 ));
             }
             if let Some(id) = follow {
+                validate_session_id(id.trim())
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            }
+        }
+
+        if let Some(CliCommand::Learn {
+            session_id,
+            focus,
+            focus_flag,
+        }) = &cli.command
+        {
+            if cli.non_interactive {
+                return Err(ConfigError::Validation(
+                    "--non-interactive cannot be combined with subcommands".to_string(),
+                ));
+            }
+            if cli.resume.is_some() {
+                return Err(ConfigError::Validation(
+                    "--resume cannot be combined with `agent learn`".to_string(),
+                ));
+            }
+            if focus.is_some() && focus_flag.is_some() {
+                return Err(ConfigError::Validation(
+                    "cannot specify both positional FOCUS_PROMPT and --focus".to_string(),
+                ));
+            }
+            if let Some(id) = session_id {
                 validate_session_id(id.trim())
                     .map_err(|e| ConfigError::Validation(e.to_string()))?;
             }
@@ -923,6 +991,7 @@ impl AppConfig {
                 auto_title,
                 title_model,
             },
+            lessons: LessonsConfig { dir: lessons_dir },
             resume,
             ui: UiConfig { reasoning_expanded },
             workspace,
@@ -985,6 +1054,19 @@ where
         return h.join(".local").join("state").join("agent").join("sessions");
     }
     std::env::temp_dir().join("agent-sessions")
+}
+
+fn resolve_default_lessons_dir<F>(env: &F, home: Option<&Path>) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = non_empty_env(env, "XDG_STATE_HOME") {
+        return PathBuf::from(xdg).join("agent").join("lessons");
+    }
+    if let Some(h) = home {
+        return h.join(".local").join("state").join("agent").join("lessons");
+    }
+    std::env::temp_dir().join("agent-lessons")
 }
 
 fn resolve_config_path<F>(cli: &CliArgs, env: &F, home: Option<&Path>) -> Option<(PathBuf, bool)>
@@ -1683,5 +1765,96 @@ title_model = "toml-small-model"
             loaded_env.session.title_model.as_deref(),
             Some("env-fast-model")
         );
+    }
+
+    #[test]
+    fn learn_subcommand_and_lessons_dir_precedence_and_validation() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[lessons]
+dir = "/tmp/toml-lessons"
+"#,
+        )
+        .unwrap();
+
+        // Default falls back to $XDG_STATE_HOME/agent/lessons.
+        let cli_def = CliArgs::try_parse_from(["agent", "learn", "20261227-120000-abcdef"]).unwrap();
+        let loaded_def = AppConfig::load_with_env(&cli_def, dir.path(), |k| match k {
+            "XDG_STATE_HOME" => Some("/tmp/xdg-state".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            loaded_def.lessons.dir,
+            PathBuf::from("/tmp/xdg-state/agent/lessons")
+        );
+
+        // Precedence: CLI --lessons-dir > AGENT_LESSONS_DIR > [lessons].dir.
+        let cli_toml = CliArgs::try_parse_from([
+            "agent",
+            "--config",
+            cfg_file.to_str().unwrap(),
+            "learn",
+            "--focus",
+            "mouse capture",
+        ])
+        .unwrap();
+        let loaded_toml = AppConfig::load_with_env(&cli_toml, dir.path(), |_| None).unwrap();
+        assert_eq!(loaded_toml.lessons.dir, PathBuf::from("/tmp/toml-lessons"));
+
+        let loaded_env = AppConfig::load_with_env(&cli_toml, dir.path(), |k| match k {
+            "AGENT_LESSONS_DIR" => Some("/tmp/env-lessons".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(loaded_env.lessons.dir, PathBuf::from("/tmp/env-lessons"));
+
+        let cli_flag = CliArgs::try_parse_from([
+            "agent",
+            "--config",
+            cfg_file.to_str().unwrap(),
+            "--lessons-dir",
+            "/tmp/cli-lessons",
+            "learn",
+            "20261227-120000-abcdef",
+            "focus on diff cards",
+        ])
+        .unwrap();
+        let loaded_cli = AppConfig::load_with_env(&cli_flag, dir.path(), |k| match k {
+            "AGENT_LESSONS_DIR" => Some("/tmp/env-lessons".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(loaded_cli.lessons.dir, PathBuf::from("/tmp/cli-lessons"));
+
+        // Invalid combinations rejected.
+        let bad_non_int =
+            CliArgs::try_parse_from(["agent", "--non-interactive", "learn"]).unwrap();
+        assert!(AppConfig::load_with_env(&bad_non_int, dir.path(), |_| None).is_err());
+
+        let bad_resume = CliArgs::try_parse_from([
+            "agent",
+            "--resume=20261227-120000-abcdef",
+            "learn",
+        ])
+        .unwrap();
+        assert!(AppConfig::load_with_env(&bad_resume, dir.path(), |_| None).is_err());
+
+        let bad_id = CliArgs::try_parse_from(["agent", "learn", "../escape"]).unwrap();
+        assert!(AppConfig::load_with_env(&bad_id, dir.path(), |_| None).is_err());
+
+        let bad_focus = CliArgs::try_parse_from([
+            "agent",
+            "learn",
+            "20261227-120000-abcdef",
+            "pos focus",
+            "--focus",
+            "flag focus",
+        ])
+        .unwrap();
+        assert!(AppConfig::load_with_env(&bad_focus, dir.path(), |_| None).is_err());
     }
 }

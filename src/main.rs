@@ -13,8 +13,12 @@ use agent::broker::{ResumeCommandSpec, detect_broker};
 use agent::config::{AppConfig, CliArgs, CliCommand, ResumeTarget};
 use agent::fs_tools::WorkspaceFsTools;
 use agent::headless::{HeadlessLaunchConfig, run_headless};
+use agent::learn::{
+    LessonWriter, build_learn_initial_prompt, build_learn_system_prompt, build_session_digest,
+    digest_char_budget, list_existing_lesson_slugs,
+};
 use agent::llm::{ModelResolution, OpenAiClient, resolve_or_list_models};
-use agent::sandbox::SandboxHost;
+use agent::sandbox::{BashToolArgs, SandboxError, SandboxHost, ToolExecutionOutput, ToolExecutor};
 use agent::sandbox::worker::{WORKER_ARG, run_worker_and_exit};
 use agent::session::{
     JsonlSessionStore, NoopSessionStore, SessionStore, format_bytes_compact, format_utc_compact,
@@ -191,6 +195,20 @@ fn main() -> anyhow::Result<()> {
                 ))?;
                 return Ok(());
             }
+            SessionsTuiOutcome::Learn {
+                workspace,
+                session_id,
+            } => {
+                let target_ws = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+                rt.block_on(run_learn_mode(
+                    cfg,
+                    target_ws,
+                    Some(session_id),
+                    None,
+                    returned_guard,
+                ))?;
+                return Ok(());
+            }
             SessionsTuiOutcome::Resume {
                 workspace,
                 session_id,
@@ -213,6 +231,31 @@ fn main() -> anyhow::Result<()> {
                 handoff_guard = returned_guard;
             }
         }
+    }
+
+    // Handle `agent learn [SESSION_ID] [FOCUS_PROMPT]` read-only session retrospective mode.
+    if let Some(CliCommand::Learn {
+        session_id,
+        focus,
+        focus_flag,
+    }) = &cli.command
+    {
+        let target_id = session_id.as_deref().map(str::trim).map(String::from);
+        let focus_prompt = focus_flag
+            .as_deref()
+            .or(focus.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let preferred_ws = cfg.workspace.clone();
+        rt.block_on(run_learn_mode(
+            cfg,
+            preferred_ws,
+            target_id,
+            focus_prompt,
+            None,
+        ))?;
+        return Ok(());
     }
 
     // Resolve optional piped stdin prompt in non-interactive mode (empty /dev/null stdin => None).
@@ -376,6 +419,7 @@ fn main() -> anyhow::Result<()> {
             idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
             auto_title,
             title_model: cfg.session.title_model.clone(),
+            learn_mode: false,
         };
 
         // Resolve and lock any requested `--resume` session before entering the alternate screen
@@ -497,10 +541,12 @@ fn main() -> anyhow::Result<()> {
         let tui_exit = run_tui(TuiLaunchConfig {
             llm: llm_client,
             bash,
-            ro_bash: ro_sandbox,
-            fs_tools,
+            ro_bash: Some(ro_sandbox),
+            fs_tools: Some(fs_tools),
             webfetch,
             skills,
+            lesson_writer: None,
+            initial_submission: None,
             agent_opts,
             vision_override: cfg.llm.vision,
             max_context_override: cfg.agent.max_context_tokens,
@@ -537,6 +583,160 @@ fn main() -> anyhow::Result<()> {
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
+    Ok(())
+}
+
+struct NoopToolExecutor;
+
+#[async_trait::async_trait]
+impl ToolExecutor for NoopToolExecutor {
+    async fn execute_bash(
+        &self,
+        _args: BashToolArgs,
+        _cancel: CancellationToken,
+    ) -> Result<ToolExecutionOutput, SandboxError> {
+        Err(SandboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "bash is disabled in read-only `agent learn` mode",
+        )))
+    }
+}
+
+async fn run_learn_mode(
+    cfg: AppConfig,
+    preferred_workspace: std::path::PathBuf,
+    session_id: Option<String>,
+    focus_prompt: Option<String>,
+    terminal_guard: Option<TerminalGuard>,
+) -> anyhow::Result<()> {
+    let store = JsonlSessionStore::new(&cfg.session);
+    let session_dir = match session_id {
+        Some(id) => store
+            .find_session_dir(&preferred_workspace, &id)
+            .with_context(|| format!("failed to locate session '{id}'"))?,
+        None => {
+            let latest = store
+                .list_sessions(&preferred_workspace)
+                .context("failed to list saved sessions for workspace")?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no saved sessions found for {}",
+                        preferred_workspace.display()
+                    )
+                })?;
+            store
+                .find_session_dir(&preferred_workspace, &latest.id)
+                .with_context(|| format!("failed to locate latest session '{}'", latest.id))?
+        }
+    };
+
+    // Initial read-only peek to learn saved model & workspace before model discovery.
+    let probe_digest = build_session_digest(&session_dir, digest_char_budget(cfg.agent.max_context_tokens))
+        .context("failed to read session log for `agent learn`")?;
+    let preferred_model = if cfg.llm.model.is_none() && !probe_digest.model.trim().is_empty() {
+        Some(probe_digest.model.clone())
+    } else {
+        None
+    };
+
+    let llm_client = Arc::new(
+        OpenAiClient::new(cfg.llm.base_url.clone(), cfg.llm.api_key.clone())
+            .context("failed to initialize LLM HTTP client")?,
+    );
+    let resolution = resolve_or_list_models(
+        llm_client.as_ref(),
+        cfg.llm.model.as_deref(),
+        preferred_model.as_deref(),
+        &cfg.llm.base_url,
+        false, // Learn mode does not use vision tools; skip /tokenize vision probe.
+    )
+    .await
+    .context("failed to resolve model from LLM server")?;
+
+    let (initial_model_id, initial_max_model_len, initial_models) = match resolution {
+        ModelResolution::Resolved(info) => (info.id, info.max_model_len, None),
+        ModelResolution::Choose(models) => (String::new(), None, Some(models)),
+    };
+
+    let max_context_tokens = cfg.agent.max_context_tokens.or(initial_max_model_len);
+    let budget = digest_char_budget(max_context_tokens);
+    let digest = if budget != digest_char_budget(cfg.agent.max_context_tokens) {
+        build_session_digest(&session_dir, budget)
+            .context("failed to build budgeted session digest for `agent learn`")?
+    } else {
+        probe_digest
+    };
+
+    let skill_workspace = if digest.workspace.is_dir() {
+        digest.workspace.clone()
+    } else {
+        preferred_workspace.clone()
+    };
+    let skills = Arc::new(SkillRegistry::discover(
+        &skill_workspace,
+        cfg.skills.user_dir.as_deref(),
+        &cfg.skills.extra_dirs,
+    ));
+
+    let existing_slugs = list_existing_lesson_slugs(&cfg.lessons.dir);
+    let learn_system_prompt =
+        build_learn_system_prompt(&skills, &cfg.lessons.dir, &existing_slugs);
+    let initial_submission = build_learn_initial_prompt(&digest, focus_prompt.as_deref());
+    let lesson_writer = Arc::new(LessonWriter::new(
+        cfg.lessons.dir.clone(),
+        digest.session_id.clone(),
+        digest.workspace.clone(),
+    ));
+
+    let agent_opts = AgentOptions {
+        model: initial_model_id,
+        system_prompt: learn_system_prompt,
+        temperature: cfg.llm.temperature,
+        max_tokens: cfg.llm.max_tokens,
+        max_turns: cfg.agent.max_turns,
+        allow_network: false,
+        max_context_tokens,
+        compact_threshold_ratio: cfg.agent.compact_threshold_ratio,
+        subagent_max_turns: None,
+        vision_enabled: false,
+        image_limits: cfg.agent.image_limits,
+        max_images_in_context: cfg.agent.max_images_in_context,
+        non_interactive: false,
+        idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
+        auto_title: false,
+        title_model: None,
+        learn_mode: true,
+    };
+
+    let workspace_display = format!("learn:{}", digest.session_id);
+    let _ = run_tui(TuiLaunchConfig {
+        llm: llm_client,
+        bash: Arc::new(NoopToolExecutor),
+        ro_bash: None,
+        fs_tools: None,
+        webfetch: None,
+        skills,
+        lesson_writer: Some(lesson_writer),
+        initial_submission: Some(initial_submission),
+        agent_opts,
+        vision_override: Some(false),
+        max_context_override: cfg.agent.max_context_tokens,
+        initial_models,
+        pending_resume: None,
+        base_url: cfg.llm.base_url,
+        workspace: skill_workspace,
+        workspace_display,
+        reasoning_expanded: cfg.ui.reasoning_expanded,
+        session_store: Arc::new(NoopSessionStore),
+        resumed_session: None,
+        broker: None,
+        resume_spec: ResumeCommandSpec::default(),
+        terminal_guard,
+    })
+    .await?;
+
     Ok(())
 }
 

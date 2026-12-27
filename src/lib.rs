@@ -6,6 +6,7 @@ pub mod explore;
 pub mod fs_tools;
 pub mod headless;
 pub mod images;
+pub mod learn;
 pub mod llm;
 pub mod markdown;
 pub mod question;

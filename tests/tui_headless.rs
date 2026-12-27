@@ -3250,3 +3250,70 @@ fn slash_title_command_displays_and_updates_session_title() {
     );
     assert_eq!(state.current_session_title, None);
 }
+
+#[test]
+fn learn_mode_shortcut_in_sessions_tui_and_lesson_diff_card_rendering() {
+    use agent::agent::PromptSubmission;
+    use agent::session::SessionSummary;
+    use agent::tui::sessions::{SessionsAction, SessionsApp};
+    use std::path::PathBuf;
+
+    let mut sessions_app = SessionsApp::new(
+        vec![SessionSummary {
+            id: "20261227-120000-abcdef".into(),
+            workspace: PathBuf::from("/tmp/repo"),
+            workspace_exists: true,
+            model: "qwen3".into(),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+            turn_count: 4,
+            title: "Fix xterm mouse".into(),
+            active: true,
+            interrupted: false,
+            size_bytes: 4096,
+        }],
+        PathBuf::from("/tmp/repo"),
+        None,
+        false,
+        50,
+        Some(30),
+    );
+    // `l` launches read-only `Learn` even on an `[active]` session.
+    assert_eq!(
+        sessions_app.handle_key_event(key(KeyCode::Char('l'), KeyModifiers::NONE)),
+        SessionsAction::Learn {
+            workspace: PathBuf::from("/tmp/repo"),
+            session_id: "20261227-120000-abcdef".into(),
+        }
+    );
+
+    // Enqueued initial submission + `save_lesson` diff card render cleanly in the TUI.
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "learn:20261227-120000-abcdef".into(),
+        false,
+    );
+    state.enqueue_initial_submission(&PromptSubmission {
+        display_text: "Analyze session 20261227-120000-abcdef for reusable skill lessons".into(),
+        llm_prompt: "huge digest".into(),
+        preloaded_skill: None,
+    });
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "ls_1".into(),
+        tool_name: "save_lesson".into(),
+        summary: "save_lesson xterm-mouse.md (created, +12 -0)".into(),
+        diff_preview: Some("@@ -1,0 +1,2 @@\n+name: \"XTerm Mouse\"\n+kind: update_skill".into()),
+        is_error: false,
+    });
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let frame = buffer_text(&terminal);
+    assert!(frame.contains("Analyze session 20261227-120000-abcdef"), "{frame}");
+    assert!(frame.contains("lesson"), "{frame}");
+    assert!(frame.contains("xterm-mouse.md"), "{frame}");
+    assert!(frame.contains("+name: \"XTerm Mouse\""), "{frame}");
+}

@@ -44,6 +44,7 @@ use crate::broker::{
 };
 use crate::config::ResumeTarget;
 use crate::fs_tools::WorkspaceFsTools;
+use crate::learn::LessonWriter;
 use crate::llm::{LlmClient, ModelInfo};
 use crate::question::{QuestionItem, QuestionPrompter, QuestionResponse};
 use crate::sandbox::ToolExecutor;
@@ -534,10 +535,12 @@ impl QuestionPrompter for TuiQuestionPrompter {
 pub struct TuiLaunchConfig {
     pub llm: Arc<dyn LlmClient>,
     pub bash: Arc<dyn ToolExecutor>,
-    pub ro_bash: Arc<dyn ToolExecutor>,
-    pub fs_tools: Arc<WorkspaceFsTools>,
+    pub ro_bash: Option<Arc<dyn ToolExecutor>>,
+    pub fs_tools: Option<Arc<WorkspaceFsTools>>,
     pub webfetch: Option<Arc<dyn WebFetcher>>,
     pub skills: Arc<SkillRegistry>,
+    pub lesson_writer: Option<Arc<LessonWriter>>,
+    pub initial_submission: Option<PromptSubmission>,
     pub agent_opts: AgentOptions,
     pub vision_override: Option<bool>,
     pub max_context_override: Option<u64>,
@@ -631,6 +634,8 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let vision_override = launch.vision_override;
     let max_context_override = launch.max_context_override;
     let mut pending_resume = launch.pending_resume;
+    let lesson_writer = launch.lesson_writer;
+    let mut initial_submission = launch.initial_submission;
 
     let agent_handle = tokio::spawn(async move {
         let llm_for_title = Arc::clone(&launch.llm);
@@ -638,8 +643,8 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             launch.llm,
             AgentToolbox {
                 bash: launch.bash,
-                ro_bash: Some(launch.ro_bash),
-                fs_tools: Some(launch.fs_tools),
+                ro_bash: launch.ro_bash,
+                fs_tools: launch.fs_tools,
                 webfetch: launch.webfetch,
                 prompter: Some(prompter),
                 skills: launch.skills,
@@ -647,6 +652,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             launch.agent_opts,
         );
         agent.set_capability_overrides(vision_override, max_context_override);
+        if let Some(lw) = lesson_writer {
+            agent.attach_lesson_writer(lw);
+        }
         if let Some((loaded, writer)) = resumed_for_agent {
             agent.restore_session(&loaded, session_store_agent, workspace_agent, writer);
         } else if let Some(writer) = fresh_writer_for_agent {
@@ -780,6 +788,15 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
         .map(BrokerHandle::spawn)
         .unwrap_or_else(BrokerHandle::noop);
     let mut should_release_broker = false;
+
+    // Auto-submit initial submission (e.g. `agent learn` retrospective analysis) immediately
+    // when the model is already resolved; otherwise defer until startup model selection finishes.
+    if !awaiting_initial_model
+        && let Some(sub) = initial_submission.take()
+    {
+        state.enqueue_initial_submission(&sub);
+        let _ = cmd_tx.send(UiCommand::SubmitPrompt(sub)).await;
+    }
 
     // Initial draw, terminal title & host broker state report
     draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
@@ -953,6 +970,10 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                         initial,
                                     })
                                     .await;
+                                if initial && let Some(sub) = initial_submission.take() {
+                                    state.enqueue_initial_submission(&sub);
+                                    let _ = cmd_tx.send(UiCommand::SubmitPrompt(sub)).await;
+                                }
                             }
                             AppAction::CopyClipboard(text) => {
                                 write_clipboard_via_guard(&mut guard, &text);
@@ -1099,6 +1120,10 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                             initial,
                                         })
                                         .await;
+                                    if initial && let Some(sub) = initial_submission.take() {
+                                        state.enqueue_initial_submission(&sub);
+                                        let _ = cmd_tx.send(UiCommand::SubmitPrompt(sub)).await;
+                                    }
                                 }
                                 AppAction::CopyClipboard(text) => {
                                     write_clipboard_via_guard(&mut guard, &text);
