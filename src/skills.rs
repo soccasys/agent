@@ -268,7 +268,7 @@ pub fn format_skill_content(skill: &Skill) -> String {
     out
 }
 
-fn is_valid_skill_id(id: &str) -> bool {
+pub(crate) fn is_valid_skill_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id

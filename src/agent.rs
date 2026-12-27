@@ -7,10 +7,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
-    COMPACTION_SYSTEM_INSTRUCTION, ToolLoopDetector, append_compaction_instruction,
-    build_compacted_history, deduplicate_read_only_tool_outputs, detect_streaming_repetition,
-    diagnose_empty_compaction_summary, prune_images_in_history, strip_images_for_compaction,
-    strip_images_with_placeholder,
+    COMPACTION_SYSTEM_INSTRUCTION, LoadedSkillRef, ToolLoopDetector,
+    append_compaction_instruction, build_compacted_history, deduplicate_read_only_tool_outputs,
+    detect_streaming_repetition, diagnose_empty_compaction_summary, extract_loaded_skill_ids,
+    prune_images_in_history, strip_images_for_compaction, strip_images_with_placeholder,
+    strip_skill_content_blocks,
 };
 use crate::config::{DEFAULT_COMPACT_THRESHOLD_RATIO, ResumeTarget};
 use crate::explore::{
@@ -819,8 +820,22 @@ impl Agent {
         }
 
         let summary_chars = summary.chars().count();
-        self.messages =
-            build_compacted_history(&self.effective_system_prompt, &summary, active_goal);
+        let loaded_skills: Vec<LoadedSkillRef> = extract_loaded_skill_ids(&self.messages)
+            .into_iter()
+            .filter_map(|id| {
+                let skill = self.toolbox.skills.get(&id)?;
+                Some(LoadedSkillRef {
+                    id: skill.id.clone(),
+                    name: skill.name.clone(),
+                })
+            })
+            .collect();
+        self.messages = build_compacted_history(
+            &self.effective_system_prompt,
+            &summary,
+            active_goal,
+            &loaded_skills,
+        );
         self.pending_shell_context.clear();
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
@@ -997,7 +1012,8 @@ impl Agent {
                 .iter()
                 .rev()
                 .find(|m| m.role == Role::User)
-                .and_then(|m| m.content_text().map(String::from)),
+                .and_then(|m| m.content_text().map(strip_skill_content_blocks))
+                .filter(|s| !s.is_empty()),
         };
         self.loop_detector.reset();
 
@@ -2792,16 +2808,20 @@ fn build_tools_and_prompt(
 
     let mut effective_system_prompt = options.system_prompt.clone();
     if options.non_interactive {
-        let question_guidance = if toolbox.prompter.is_some() {
-            "When you need user input or a decision mid-turn to continue working, call the `question` tool (it suspends and relays through the broker). Reserve `status_update` with `status: \"blocked\"` for situations where you cannot proceed and must hand control back to the caller."
+        let non_interactive_guidance = if toolbox.prompter.is_some() {
+            "Non-interactive mode (broker attached):\n\
+             - The end user CANNOT see your intermediate assistant prose, reasoning, or tool outputs—the ONLY content relayed to the user is what you pass to `question` and `status_update`.\n\
+             - Make every `question` (using `context` for all relevant findings, code snippets, options, and trade-offs) and every `status_update` `message` completely self-contained and understandable on its own; never refer to 'above', 'earlier output', or unshared prose.\n\
+             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, self-contained Markdown `message`.\n\
+             - When you need user input or a decision mid-turn to continue working, call `question` (it suspends and relays through the broker). Reserve `status_update` with `status: \"blocked\"` for situations where you cannot proceed and must hand control back to the caller."
         } else {
-            "No interactive user or broker is attached, so `question` is unavailable. Proceed with reasonable defaults when safe, or call `status_update` with `status: \"blocked\"` if critical input or host prerequisites are missing."
+            "Non-interactive mode (one-shot, no broker):\n\
+             - The caller CANNOT see your intermediate assistant prose, reasoning, or tool outputs—only your final `status_update` `message` is emitted, so make it completely self-contained and understandable on its own.\n\
+             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, self-contained Markdown `message`.\n\
+             - No interactive user or broker is attached, so `question` is unavailable. Proceed with reasonable defaults when safe, or call `status_update` with `status: \"blocked\"` if critical input or host prerequisites are missing."
         };
-        effective_system_prompt.push_str(&format!(
-            "\n\nNon-interactive mode:\n\
-             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a concise, self-contained Markdown `message`.\n\
-             - {question_guidance}"
-        ));
+        effective_system_prompt.push_str("\n\n");
+        effective_system_prompt.push_str(non_interactive_guidance);
     }
     if options.vision_enabled && !effective_system_prompt.contains("read_image") {
         let web_note = if toolbox.webfetch.is_some() {
@@ -4618,5 +4638,246 @@ mod tests {
             }
         }
         assert_eq!(session_events, vec![(Some(expected_id), true)]);
+    }
+
+    #[test]
+    fn non_interactive_system_prompt_warns_about_visibility_and_gates_question_tool() {
+        let llm = Arc::new(ScriptedLlm::new(vec![]));
+        let bash = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+
+        let mut opts = test_opts(4);
+        opts.non_interactive = true;
+
+        // Without a broker/prompter: `question` must NOT be exposed and prompt notes only `status_update` is visible.
+        let one_shot = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::clone(&bash) as Arc<dyn ToolExecutor>,
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts.clone(),
+        );
+        let one_shot_tools: Vec<&str> = one_shot
+            .tool_definitions()
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        assert!(one_shot_tools.contains(&"status_update"));
+        assert!(!one_shot_tools.contains(&"question"));
+        assert!(
+            one_shot
+                .effective_system_prompt()
+                .contains("CANNOT see your intermediate assistant prose")
+        );
+        assert!(
+            one_shot
+                .effective_system_prompt()
+                .contains("`question` is unavailable")
+        );
+
+        // With a broker/prompter: both `question` and `status_update` are exposed and prompt warns
+        // that the user can ONLY see `question` and `status_update` payloads.
+        let prompter = Arc::new(MockPrompter {
+            response: QuestionResponse::Dismissed,
+        });
+        let brokered = Agent::with_toolbox(
+            llm,
+            AgentToolbox {
+                bash,
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: Some(prompter),
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+        let brokered_tools: Vec<&str> = brokered
+            .tool_definitions()
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        assert!(brokered_tools.contains(&"status_update"));
+        assert!(brokered_tools.contains(&"question"));
+        assert!(
+            brokered
+                .effective_system_prompt()
+                .contains("ONLY content relayed to the user is what you pass to `question` and `status_update`")
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_reminds_agent_of_loaded_skills_and_ages_out_unreloaded_skills() {
+        let grill = crate::skills::Skill {
+            id: "grill-me".into(),
+            name: "Grill Me".into(),
+            description: "Pressure test ideas".into(),
+            body: "# Grill Me\nBe direct and sharp.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/grill-me"),
+            files: vec![],
+        };
+        let debug = crate::skills::Skill {
+            id: "debug".into(),
+            name: "Debug".into(),
+            description: "Root-cause debugging".into(),
+            body: "# Debug\nIsolate causes.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/debug"),
+            files: vec![],
+        };
+        let registry = Arc::new(SkillRegistry::from_skills(vec![
+            grill.clone(),
+            debug.clone(),
+        ]));
+
+        // Scripted sequence:
+        // 1. Turn 1 (preloaded /grill-me): model also calls skill("debug") and a failing skill("missing")
+        // 2. Turn 1 answer
+        // 3. Manual /compact #1 -> reminds agent of both `grill-me` and `debug` (not `missing`)
+        // 4. Turn 2 without reloading any skill
+        // 5. Manual /compact #2 -> reminder ages out since no skill was reloaded after compact #1
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_sk_ok".into()),
+                    name: Some("skill".into()),
+                    arguments: Some(r#"{"id":"debug"}"#.into()),
+                }),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 1,
+                    id: Some("call_sk_bad".into()),
+                    name: Some("skill".into()),
+                    arguments: Some(r#"{"id":"missing"}"#.into()),
+                }),
+            ],
+            vec![Ok(StreamDelta::Content("Done analyzing.".into()))],
+            vec![Ok(StreamDelta::Content("Compact #1 summary.".into()))],
+            vec![Ok(StreamDelta::Content("Follow-up done.".into()))],
+            vec![Ok(StreamDelta::Content("Compact #2 summary.".into()))],
+        ]));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: false,
+        });
+        let prompter = Arc::new(MockPrompter {
+            response: QuestionResponse::Dismissed,
+        });
+
+        let mut agent =
+            Agent::with_interactive_skills(llm, tools, prompter, registry, test_opts(5));
+        let (tx, _rx) = mpsc::channel(64);
+
+        let sub = PromptSubmission {
+            display_text: "/grill-me check architecture".into(),
+            llm_prompt: format!(
+                "{}\n\ncheck architecture",
+                format_skill_content(&grill)
+            ),
+            preloaded_skill: Some(("grill-me".into(), "Grill Me".into())),
+        };
+        agent
+            .run_submission(sub, CancellationToken::new(), &tx)
+            .await;
+
+        agent.compact_now(CancellationToken::new(), &tx).await;
+        assert_eq!(agent.messages().len(), 2);
+        let handoff1 = agent.messages()[1].content_text().unwrap().to_string();
+        assert!(handoff1.contains("Compact #1 summary."));
+        assert!(handoff1.contains("## Previously Loaded Skills"));
+        assert!(handoff1.contains("- `grill-me` (Grill Me)"));
+        assert!(handoff1.contains("- `debug` (Debug)"));
+        assert!(!handoff1.contains("missing"));
+        assert!(!handoff1.contains("<skill_content"));
+
+        // Follow-up turn without reloading skills, then a second compaction.
+        agent
+            .run_turn("move to next task".into(), CancellationToken::new(), &tx)
+            .await;
+        agent.compact_now(CancellationToken::new(), &tx).await;
+        let handoff2 = agent.messages()[1].content_text().unwrap().to_string();
+        assert!(handoff2.contains("Compact #2 summary."));
+        assert!(
+            !handoff2.contains("## Previously Loaded Skills"),
+            "skills not reloaded since the prior compaction should age out"
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_turn_auto_compaction_strips_skill_content_from_active_request_and_keeps_reminder()
+    {
+        let debug = crate::skills::Skill {
+            id: "debug".into(),
+            name: "Debug".into(),
+            description: "Root-cause debugging".into(),
+            body: "# Debug\nVery detailed debugging protocol.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/debug"),
+            files: vec![],
+        };
+        let registry = Arc::new(SkillRegistry::from_skills(vec![debug.clone()]));
+
+        // Scripted sequence:
+        // 1. First turn: /debug prompt -> model calls bash with usage exceeding auto-compact threshold,
+        //    then bash gets cancelled mid-turn (simulated via cancel_during_run = true -> interrupted history).
+        // 2. /continue -> triggers step-0 auto-compaction -> summary -> final reply.
+        let llm = Arc::new(RecordingLlm::new(vec![
+            vec![
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 900,
+                    completion_tokens: 50,
+                    total_tokens: 950,
+                })),
+                Ok(StreamDelta::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_b1".into()),
+                    name: Some("bash".into()),
+                    arguments: Some(r#"{"command":"echo hi"}"#.into()),
+                }),
+            ],
+            vec![Ok(StreamDelta::Content("Compacted during continue.".into()))],
+            vec![Ok(StreamDelta::Content("Resumed cleanly.".into()))],
+        ]));
+        let tools = Arc::new(MockExecutor {
+            cancel_during_run: true,
+        });
+        let prompter = Arc::new(MockPrompter {
+            response: QuestionResponse::Dismissed,
+        });
+
+        let mut opts = test_opts(5);
+        opts.max_context_tokens = Some(1000);
+        opts.compact_threshold_ratio = 0.75;
+
+        let mut agent =
+            Agent::with_interactive_skills(llm.clone(), tools, prompter, registry, opts);
+        let (tx, _rx) = mpsc::channel(64);
+
+        let sub = PromptSubmission {
+            display_text: "/debug fix the panic".into(),
+            llm_prompt: format!("{}\n\nfix the panic", format_skill_content(&debug)),
+            preloaded_skill: Some(("debug".into(), "Debug".into())),
+        };
+        agent
+            .run_submission(sub, CancellationToken::new(), &tx)
+            .await;
+        assert!(agent.can_continue());
+
+        agent.continue_turn(CancellationToken::new(), &tx).await;
+
+        let reqs = llm.requests.lock().unwrap();
+        // Request 0: initial turn, Request 1: compaction, Request 2: post-compaction resume.
+        assert_eq!(reqs.len(), 3);
+        let resumed_handoff = reqs[2].messages[1].content_text().unwrap();
+        assert!(resumed_handoff.contains("## Previously Loaded Skills"));
+        assert!(resumed_handoff.contains("- `debug` (Debug)"));
+        assert!(resumed_handoff.contains("## Active Request\n\nfix the panic"));
+        assert!(
+            !resumed_handoff.contains("<skill_content"),
+            "active_goal on /continue must not re-embed raw <skill_content>"
+        );
     }
 }

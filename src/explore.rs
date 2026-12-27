@@ -185,8 +185,12 @@ impl ExploreRunner {
                     .await
                 {
                     Ok(summary) => {
-                        messages =
-                            build_compacted_history(&system_prompt, &summary, Some(&args.mission));
+                        messages = build_compacted_history(
+                            &system_prompt,
+                            &summary,
+                            Some(&args.mission),
+                            &[],
+                        );
                         last_prompt_tokens = 0;
                         last_context_tokens = None;
                         last_step_tps = None;

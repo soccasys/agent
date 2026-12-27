@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::llm::{ChatMessage, ContentPart, MessageContent, Role, ToolCall};
+use crate::skills::is_valid_skill_id;
 
 /// Tool names whose outputs are pure/idempotent snapshots and safe to deduplicate
 /// when superseded by a later identical call.
@@ -277,17 +278,164 @@ pub fn diagnose_empty_compaction_summary(
     }
 }
 
+/// Lightweight metadata for a skill that was loaded prior to context compaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSkillRef {
+    pub id: String,
+    pub name: String,
+}
+
+/// Extract unique skill IDs (in first-loaded chronological order) that were loaded in `messages`
+/// via either:
+/// 1. Successful `skill({ "id": "..." })` tool calls whose paired `Role::Tool` result contains
+///    a `<skill_content` payload (ignoring failed, unknown, or cancelled calls), or
+/// 2. Direct `/<skill-id>` injections in `Role::User` messages containing a
+///    `<skill_content ...>...\nBase directory: /skills/<id>\n...</skill_content>` block.
+pub fn extract_loaded_skill_ids(messages: &[ChatMessage]) -> Vec<String> {
+    let mut tool_results_by_id: HashMap<&str, &str> = HashMap::new();
+    for msg in messages {
+        if msg.role == Role::Tool
+            && let Some(call_id) = msg.tool_call_id.as_deref()
+            && let Some(text) = msg.content_text()
+        {
+            tool_results_by_id.insert(call_id, text);
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut record = |id: String| {
+        if is_valid_skill_id(&id) && seen.insert(id.clone()) {
+            ordered.push(id);
+        }
+    };
+
+    for msg in messages {
+        match msg.role {
+            Role::User => {
+                if let Some(content) = &msg.content {
+                    match content {
+                        MessageContent::Text(text) => {
+                            for id in extract_skill_ids_from_content_blocks(text) {
+                                record(id);
+                            }
+                        }
+                        MessageContent::Parts(parts) => {
+                            for part in parts {
+                                if let ContentPart::Text { text } = part {
+                                    for id in extract_skill_ids_from_content_blocks(text) {
+                                        record(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Role::Assistant => {
+                if let Some(calls) = &msg.tool_calls {
+                    for tc in calls {
+                        if tc.function.name != "skill" {
+                            continue;
+                        }
+                        let Some(result_text) = tool_results_by_id.get(tc.id.as_str()).copied()
+                        else {
+                            continue;
+                        };
+                        if !result_text.contains("<skill_content ") {
+                            continue;
+                        }
+                        let from_block = extract_skill_ids_from_content_blocks(result_text);
+                        if !from_block.is_empty() {
+                            for id in from_block {
+                                record(id);
+                            }
+                        } else if let Ok(args) =
+                            serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                            && let Some(id) = args.get("id").and_then(|v| v.as_str())
+                        {
+                            record(id.to_string());
+                        }
+                    }
+                }
+            }
+            Role::System | Role::Tool => {}
+        }
+    }
+
+    ordered
+}
+
+fn extract_skill_ids_from_content_blocks(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<skill_content ") {
+        let after_open = &rest[start..];
+        let Some(end_rel) = after_open.find("</skill_content>") else {
+            break;
+        };
+        let block = &after_open[..end_rel];
+        // Scan from the end because `format_skill_content` places `Base directory: /skills/<id>`
+        // after the skill markdown body, avoiding false matches on examples inside the body.
+        if let Some(id) = block.lines().rev().find_map(|line| {
+            let candidate = line.trim().strip_prefix("Base directory: /skills/")?;
+            let candidate = candidate.trim();
+            is_valid_skill_id(candidate).then(|| candidate.to_string())
+        }) {
+            ids.push(id);
+        }
+        rest = &after_open[end_rel + "</skill_content>".len()..];
+    }
+    ids
+}
+
+/// Remove `<skill_content ...>...</skill_content>` blocks from `text` and trim outer whitespace
+/// so `/continue` compaction hints keep only the user's request text instead of re-embedding
+/// dropped skill instructions.
+pub fn strip_skill_content_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<skill_content ") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start..];
+        let Some(end_rel) = after_open.find("</skill_content>") else {
+            out.push_str(after_open);
+            return out.trim().to_string();
+        };
+        rest = &after_open[end_rel + "</skill_content>".len()..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 /// Build a fresh, structurally valid message history after context compaction.
 pub fn build_compacted_history(
     system_prompt: &str,
     summary: &str,
     continuation_hint: Option<&str>,
+    loaded_skills: &[LoadedSkillRef],
 ) -> Vec<ChatMessage> {
     let mut note = format!(
         "[Context compacted — prior conversation history was summarized to stay within context limits]\n\n\
          ## Session Summary\n\n{}",
         summary.trim()
     );
+    if !loaded_skills.is_empty() {
+        note.push_str(
+            "\n\n## Previously Loaded Skills\n\n\
+             The following skills were loaded before compaction, and their full instructions were omitted from this summary:\n",
+        );
+        for skill in loaded_skills {
+            if skill.name.is_empty() || skill.name == skill.id {
+                note.push_str(&format!("- `{}`\n", skill.id));
+            } else {
+                note.push_str(&format!("- `{}` ({})\n", skill.id, skill.name));
+            }
+        }
+        note.push_str(
+            "\nIf any of these skills are still relevant to the current task, call the `skill` tool with their `id` to reload their full instructions.",
+        );
+    }
     if let Some(hint) = continuation_hint
         && !hint.trim().is_empty()
     {
@@ -583,5 +731,108 @@ mod tests {
 
         let bare = diagnose_empty_compaction_summary(None, 0, 0, None);
         assert_eq!(bare, "model returned an empty compaction summary");
+    }
+
+    #[test]
+    fn extracts_loaded_skill_ids_from_tool_and_slash_injections_ignoring_failures() {
+        use crate::skills::{Skill, format_skill_content};
+
+        let rust_tui = Skill {
+            id: "rust-tui".into(),
+            name: "Rust TUI".into(),
+            description: "Build TUIs".into(),
+            // Deliberately include an example line in the body to verify reverse scanning.
+            body: "Example reference:\nBase directory: /skills/fake-example\nUse ratatui.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/rust-tui"),
+            files: vec!["references/layout.md".into()],
+        };
+        let debug = Skill {
+            id: "debug".into(),
+            name: "Debug".into(),
+            description: "Debug issues".into(),
+            body: "Isolate root causes.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/debug"),
+            files: vec![],
+        };
+
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user(format!(
+                "{}\n\nBuild the modal",
+                format_skill_content(&rust_tui)
+            )),
+            ChatMessage::assistant(
+                None,
+                Some(vec![
+                    make_tc("c_bad", "skill", r#"{"id":"missing"}"#),
+                    make_tc("c_cancel", "skill", r#"{"id":"cancelled-skill"}"#),
+                    make_tc("c_ok", "skill", r#"{"id":"debug"}"#),
+                    make_tc("c_dup", "skill", r#"{"id":"rust-tui"}"#),
+                ]),
+            ),
+            ChatMessage::tool_result("c_bad", "Error: unknown skill 'missing'."),
+            ChatMessage::tool_result("c_cancel", "[Tool execution cancelled by user]"),
+            ChatMessage::tool_result("c_ok", format_skill_content(&debug)),
+            ChatMessage::tool_result("c_dup", format_skill_content(&rust_tui)),
+        ];
+
+        assert_eq!(
+            extract_loaded_skill_ids(&msgs),
+            vec!["rust-tui".to_string(), "debug".to_string()]
+        );
+    }
+
+    #[test]
+    fn strip_skill_content_blocks_keeps_only_user_request_text() {
+        use crate::skills::{Skill, format_skill_content};
+
+        let skill = Skill {
+            id: "debug".into(),
+            name: "Debug".into(),
+            description: "Debug issues".into(),
+            body: "Detailed debugging instructions.".into(),
+            host_dir: std::path::PathBuf::from("/tmp/debug"),
+            files: vec![],
+        };
+        let injected = format!("{}\n\nFix the crash in parser.rs", format_skill_content(&skill));
+        assert_eq!(
+            strip_skill_content_blocks(&injected),
+            "Fix the crash in parser.rs"
+        );
+        assert_eq!(
+            strip_skill_content_blocks("Plain prompt without skill"),
+            "Plain prompt without skill"
+        );
+    }
+
+    #[test]
+    fn build_compacted_history_includes_previously_loaded_skills_only_when_present() {
+        let without_skills = build_compacted_history("sys", "Summary body.", Some("Next step"), &[]);
+        let note_without = without_skills[1].content_text().unwrap();
+        assert!(!note_without.contains("## Previously Loaded Skills"));
+        assert!(note_without.contains("## Session Summary"));
+        assert!(note_without.contains("## Active Request"));
+
+        let with_skills = build_compacted_history(
+            "sys",
+            "Summary body.",
+            Some("Next step"),
+            &[
+                LoadedSkillRef {
+                    id: "rust-tui".into(),
+                    name: "Rust TUI".into(),
+                },
+                LoadedSkillRef {
+                    id: "debug".into(),
+                    name: "debug".into(),
+                },
+            ],
+        );
+        let note_with = with_skills[1].content_text().unwrap();
+        assert!(note_with.contains("## Previously Loaded Skills"));
+        assert!(note_with.contains("- `rust-tui` (Rust TUI)\n"));
+        assert!(note_with.contains("- `debug`\n"));
+        assert!(note_with.contains("call the `skill` tool with their `id` to reload"));
+        assert!(note_with.contains("## Active Request\n\nNext step"));
     }
 }
