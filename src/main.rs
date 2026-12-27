@@ -23,7 +23,7 @@ use agent::skills::SkillRegistry;
 use agent::status::DEFAULT_IDLE_NUDGE_LIMIT;
 use agent::tui::follow::run_follow_tui;
 use agent::tui::sessions::{SessionsTuiOutcome, run_sessions_tui};
-use agent::tui::{TuiLaunchConfig, run_tui};
+use agent::tui::{TerminalGuard, TuiLaunchConfig, run_tui};
 use agent::webfetch::{HostWebFetcher, WebFetcher};
 
 fn main() -> anyhow::Result<()> {
@@ -89,6 +89,7 @@ fn main() -> anyhow::Result<()> {
         .context("failed to initialize tokio runtime")?;
 
     // Handle `agent sessions` subcommand completely offline unless the user chooses to resume a session.
+    let mut handoff_guard: Option<TerminalGuard> = None;
     if let Some(CliCommand::Sessions {
         current,
         list,
@@ -109,6 +110,7 @@ fn main() -> anyhow::Result<()> {
                 id,
                 cfg.workspace.display().to_string(),
                 cfg.ui.reasoning_expanded,
+                None,
             ))?;
             return Ok(());
         }
@@ -165,7 +167,7 @@ fn main() -> anyhow::Result<()> {
         }
 
         let store_arc: Arc<dyn SessionStore> = Arc::new(store);
-        let outcome = rt.block_on(run_sessions_tui(
+        let (outcome, returned_guard) = rt.block_on(run_sessions_tui(
             store_arc,
             cfg.workspace.clone(),
             current,
@@ -185,6 +187,7 @@ fn main() -> anyhow::Result<()> {
                     session_id,
                     workspace.display().to_string(),
                     cfg.ui.reasoning_expanded,
+                    returned_guard,
                 ))?;
                 return Ok(());
             }
@@ -207,6 +210,7 @@ fn main() -> anyhow::Result<()> {
                 cfg.workspace = canonical;
                 cfg.resume = Some(ResumeTarget::Id(session_id));
                 cfg.session.enabled = true;
+                handoff_guard = returned_guard;
             }
         }
     }
@@ -505,6 +509,7 @@ fn main() -> anyhow::Result<()> {
             resumed_session,
             broker,
             resume_spec,
+            terminal_guard: handoff_guard,
         })
         .await?;
         Ok((tui_exit.saved_session_id, None, 0))

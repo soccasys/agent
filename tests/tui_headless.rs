@@ -2841,3 +2841,346 @@ fn open_ended_question_with_markdown_context_supports_multiline_scroll_and_summa
         AppAction::SubmitQuestion(QuestionResponse::Dismissed)
     );
 }
+
+#[test]
+fn resumed_session_reflows_blocks_to_new_terminal_widths() {
+    use agent::session::{LoadedSession, TranscriptSnapshot};
+
+    let long_prose = "This is a deliberately long assistant paragraph that should wrap differently when resumed in an 80-column pane versus a 140-column wide terminal window or a narrow 56-column split.";
+    let loaded = LoadedSession {
+        id: "20261227-120000-abcdef".into(),
+        workspace: std::path::PathBuf::from("/tmp/ws"),
+        saved_model: "qwen3".into(),
+        created_at: 1_700_000_000,
+        messages: Vec::new(),
+        transcript: vec![
+            TranscriptSnapshot::User {
+                text: "Explain the layout reflow behavior across terminal resizes in detail.".into(),
+            },
+            TranscriptSnapshot::AssistantMarkdown {
+                text: format!("{long_prose}\n\n```rust\nlet value = 42;\n```"),
+                footer: Some("qwen3 · 1.2s · 40.0 tok/s".into()),
+            },
+            TranscriptSnapshot::ToolActivity {
+                tool_name: "edit_file".into(),
+                summary: "edit src/lib.rs (+2 -1)".into(),
+                diff_preview: Some("@@ -1,2 +1,3 @@\n-old\n+new\n+more".into()),
+                is_error: false,
+            },
+        ],
+        last_usage: None,
+        last_prompt_tokens: 0,
+        pending_shell_context: Vec::new(),
+        interrupted: false,
+        can_continue: false,
+        repaired_tool_calls: 0,
+        stripped_images: 0,
+        warnings: Vec::new(),
+    };
+
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+    state.restore_session(&loaded);
+
+    // 1. Render at 80x30 (content_width = 76).
+    let mut term_80 = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    term_80.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert_eq!(state.last_content_width, 76);
+    let prose_lines_80 = state.blocks[1].render_lines(76).len();
+    let user_line_w_80 = state.blocks[0].render_lines(76)[0].width();
+    assert_eq!(user_line_w_80, 76);
+
+    // 2. Same restored state rendered in a wider 140x30 terminal (content_width = 134).
+    let mut term_140 = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    term_140.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert_eq!(state.last_content_width, 134);
+    let prose_lines_140 = state.blocks[1].render_lines(134).len();
+    let user_line_w_140 = state.blocks[0].render_lines(134)[0].width();
+    let diff_line_w_140 = state.blocks[2].render_lines(134)[0].width();
+    assert_eq!(user_line_w_140, 134);
+    assert_eq!(diff_line_w_140, 134);
+    assert!(
+        prose_lines_140 < prose_lines_80,
+        "wider terminal should wrap prose into fewer lines ({prose_lines_140} vs {prose_lines_80})"
+    );
+
+    // 3. Narrow 56x24 terminal (content_width = 52): every card & line fits cleanly within 52 cols.
+    let mut term_56 = Terminal::new(TestBackend::new(56, 24)).unwrap();
+    term_56.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert_eq!(state.last_content_width, 52);
+    for block in &mut state.blocks {
+        for line in block.render_lines(52) {
+            assert!(
+                line.width() <= 52,
+                "rendered line exceeded narrow content_width 52: '{}' ({})",
+                line,
+                line.width()
+            );
+        }
+    }
+}
+
+#[test]
+fn mouse_click_expands_and_collapses_cards_without_breaking_selection() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+
+    // 1. Truncated 35-line diff card (> DIFF_PREVIEW_LINES = 20).
+    let big_diff = (1..=35)
+        .map(|i| format!("+let diff_item_{i:02} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_agent_event(AgentEvent::ToolActivity {
+        call_id: "e1".into(),
+        tool_name: "edit_file".into(),
+        summary: "edit src/big.rs (+35 -0)".into(),
+        diff_preview: Some(big_diff),
+        is_error: false,
+    });
+
+    // 2. Truncated 24-line bash card (> BASH_PREVIEW_LINES = 16).
+    let big_bash = (1..=24)
+        .map(|i| format!("bash-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_agent_event(AgentEvent::ToolFinished {
+        call_id: "b1".into(),
+        command: "seq 1 24".into(),
+        status: ToolRunStatus::Success,
+        exit_code: Some(0),
+        duration: Duration::from_millis(25),
+        output_preview: big_bash,
+        truncated: false,
+    });
+
+    // 3. Truncated 12-line ExploreCard (> EXPLORE_PREVIEW_LINES = 6).
+    let big_explore = (1..=12)
+        .map(|i| format!("finding-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.apply_agent_event(AgentEvent::ExploreStarted {
+        call_id: "x1".into(),
+        mission: "Audit crates".into(),
+    });
+    state.apply_agent_event(AgentEvent::ExploreFinished {
+        call_id: "x1".into(),
+        steps: 3,
+        duration: Duration::from_millis(200),
+        context_tokens: Some(1200),
+        tokens_per_sec: Some(50.0),
+        is_error: false,
+        preview: big_explore,
+    });
+
+    // 4. Collapsed Reasoning block.
+    state.apply_agent_event(AgentEvent::ReasoningDelta("deep thought secret".into()));
+    state.apply_agent_event(AgentEvent::TurnFinished);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
+    let click_row = |state: &mut AppState, term: &mut Terminal<TestBackend>, needle: &str| {
+        term.draw(|f| render::draw(f, state)).unwrap();
+        let rect = state.transcript_rect;
+        let text = buffer_text(term);
+        let row = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(needle))
+            .map(|(idx, _)| idx as u16)
+            .unwrap_or_else(|| panic!("expected '{needle}' in frame:\n{text}"));
+        let col = rect.x + 4;
+        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        term.draw(|f| render::draw(f, state)).unwrap();
+    };
+
+    // Initially: diff shows 15 hidden lines, bash shows 8 earlier lines, explore shows 6 more lines, thought collapsed.
+    state.scroll_to_top();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let initial = buffer_text(&terminal);
+    assert!(initial.contains("15 more diff lines — click to expand"), "{initial}");
+    assert!(!initial.contains("diff_item_35"), "{initial}");
+    assert!(initial.contains("8 earlier lines — click to expand"), "{initial}");
+    assert!(!initial.contains("bash-line-01"), "{initial}");
+
+    // Click right in the middle of the diff body -> expands full 35-line diff!
+    click_row(&mut state, &mut terminal, "diff_item_05");
+    let after_diff_expand = buffer_text(&terminal);
+    assert!(after_diff_expand.contains("diff_item_35"), "{after_diff_expand}");
+    assert!(
+        after_diff_expand.contains("click to collapse (35 diff lines)"),
+        "{after_diff_expand}"
+    );
+
+    let find_display_col = |frame_text: &str, row: u16, needle: &str| -> u16 {
+        let line = frame_text.lines().nth(row as usize).unwrap();
+        let byte_idx = line.find(needle).unwrap();
+        unicode_width::UnicodeWidthStr::width(&line[..byte_idx]) as u16
+    };
+
+    // Drag-selecting text inside the expanded diff body copies text WITHOUT collapsing the card!
+    let diff_body_row = after_diff_expand
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("diff_item_05"))
+        .map(|(idx, _)| idx as u16)
+        .unwrap();
+    let diff_col = find_display_col(&after_diff_expand, diff_body_row, "diff_item_05");
+    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), diff_col, diff_body_row));
+    state.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        diff_col + 11,
+        diff_body_row,
+    ));
+    let dragged = state.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        diff_col + 11,
+        diff_body_row,
+    ));
+    assert_eq!(dragged, AppAction::CopyClipboard("diff_item_05".into()));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(
+        buffer_text(&terminal).contains("diff_item_35"),
+        "drag-selecting inside diff body must not collapse the diff card"
+    );
+
+    // Clicking anywhere inside the expanded diff body collapses it cleanly with ▸ 35 lines badge!
+    click_row(&mut state, &mut terminal, "diff_item_10");
+    let after_diff_collapse = buffer_text(&terminal);
+    assert!(!after_diff_collapse.contains("diff_item_01"), "{after_diff_collapse}");
+    assert!(after_diff_collapse.contains("▸ 35 lines"), "{after_diff_collapse}");
+
+    // Drag-selecting across the collapsed diff header copies text WITHOUT expanding the card!
+    let hdr_row = after_diff_collapse
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("src/big.rs"))
+        .map(|(idx, _)| idx as u16)
+        .unwrap();
+    let hdr_col = find_display_col(&after_diff_collapse, hdr_row, "src/big.rs");
+    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hdr_col, hdr_row));
+    state.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), hdr_col + 9, hdr_row));
+    let drag_copy = state.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        hdr_col + 9,
+        hdr_row,
+    ));
+    assert!(matches!(drag_copy, AppAction::CopyClipboard(ref s) if s.contains("src/big.rs")));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(
+        !buffer_text(&terminal).contains("diff_item_01"),
+        "dragging over header must select text, not toggle collapse"
+    );
+
+    // Click inside bash output body -> expands full 24-line output!
+    click_row(&mut state, &mut terminal, "bash-line-20");
+    let after_bash_expand = buffer_text(&terminal);
+    assert!(after_bash_expand.contains("bash-line-01"), "{after_bash_expand}");
+    assert!(after_bash_expand.contains("bash-line-24"), "{after_bash_expand}");
+
+    // Click inside expanded bash output -> collapses bash card cleanly.
+    click_row(&mut state, &mut terminal, "bash-line-05");
+    let after_bash_collapse = buffer_text(&terminal);
+    assert!(!after_bash_collapse.contains("bash-line-24"), "{after_bash_collapse}");
+    assert!(after_bash_collapse.contains("24 lines"), "{after_bash_collapse}");
+
+    // Click inside ExploreCard preview body -> reveals finding-12!
+    click_row(&mut state, &mut terminal, "finding-03");
+    let after_explore_expand = buffer_text(&terminal);
+    assert!(after_explore_expand.contains("finding-12"), "{after_explore_expand}");
+
+    // Click Reasoning header -> expands to reveal deep thought secret; clicking thought body collapses it!
+    click_row(&mut state, &mut terminal, "▸ Thought");
+    let after_thought_expand = buffer_text(&terminal);
+    assert!(
+        after_thought_expand.contains("deep thought secret"),
+        "{after_thought_expand}"
+    );
+    click_row(&mut state, &mut terminal, "deep thought secret");
+    let after_thought_collapse = buffer_text(&terminal);
+    assert!(
+        !after_thought_collapse.contains("deep thought secret"),
+        "{after_thought_collapse}"
+    );
+}
+
+#[test]
+fn resumed_large_session_lazily_highlights_only_visible_blocks() {
+    use agent::session::{LoadedSession, TranscriptSnapshot};
+
+    let mut transcript = Vec::new();
+    for i in 0..30 {
+        transcript.push(TranscriptSnapshot::User {
+            text: format!("Turn {i} prompt"),
+        });
+        transcript.push(TranscriptSnapshot::AssistantMarkdown {
+            text: format!(
+                "Turn {i} explanation.\n\n```rust\nfn turn_{i}(x: usize) -> usize {{\n    x + {i}\n}}\n```"
+            ),
+            footer: Some("qwen3 · 1.0s".into()),
+        });
+    }
+
+    let loaded = LoadedSession {
+        id: "20261227-130000-112233".into(),
+        workspace: std::path::PathBuf::from("/tmp/ws"),
+        saved_model: "qwen3".into(),
+        created_at: 1_700_000_000,
+        messages: Vec::new(),
+        transcript,
+        last_usage: None,
+        last_prompt_tokens: 0,
+        pending_shell_context: Vec::new(),
+        interrupted: false,
+        can_continue: false,
+        repaired_tool_calls: 0,
+        stripped_images: 0,
+        warnings: Vec::new(),
+    };
+
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+    state.restore_session(&loaded);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let total_after_bottom_draw = state.last_total_lines;
+
+    // Early off-screen AssistantMarkdown block (index 1) must stay measured-only (zero syntect),
+    // while the visible bottom AssistantMarkdown block (last index) is syntax-highlighted.
+    assert!(
+        !state.blocks[1].is_cache_highlighted(),
+        "off-screen top AssistantMarkdown block must not run syntect during initial bottom draw"
+    );
+    let last_md_idx = state.blocks.len() - 2; // before the trailing "Resumed session..." Notice
+    assert!(
+        state.blocks[last_md_idx].is_cache_highlighted(),
+        "visible bottom AssistantMarkdown block must be syntax-highlighted"
+    );
+
+    // Scrolling to the top lazily highlights block 1 without changing total_lines by a single row.
+    state.scroll_to_top();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(
+        state.blocks[1].is_cache_highlighted(),
+        "top AssistantMarkdown block must highlight once scrolled into view"
+    );
+    assert_eq!(
+        state.last_total_lines, total_after_bottom_draw,
+        "lazy syntax highlighting must never shift total_lines"
+    );
+}

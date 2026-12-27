@@ -1894,17 +1894,20 @@ fn slice_input_for_viewport(input: &str, cursor_chars: usize, max_cols: usize) -
 // ============================================================================
 
 /// Run the dedicated offline session manager TUI (`agent sessions`).
+///
+/// On [`SessionsTuiOutcome::Resume`] or [`SessionsTuiOutcome::Follow`], returns the live
+/// [`TerminalGuard`] so the caller can transition seamlessly into the main TUI or follower
+/// without leaving and re-entering the alternate screen.
 pub async fn run_sessions_tui(
     store: Arc<dyn SessionStore>,
     current_workspace: PathBuf,
     start_current_only: bool,
-) -> anyhow::Result<SessionsTuiOutcome> {
+) -> anyhow::Result<(SessionsTuiOutcome, Option<TerminalGuard>)> {
     let initial_sessions = store.list_all_sessions()?;
     let (max_per_ws, max_age_days) = store.retention_limits();
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
 
     install_panic_hook();
-    let mut guard = TerminalGuard::enter()?;
     let mut state = SessionsApp::new(
         initial_sessions,
         current_workspace,
@@ -1913,9 +1916,16 @@ pub async fn run_sessions_tui(
         max_per_ws,
         max_age_days,
     );
+    let mut guard = TerminalGuard::enter()?;
 
+    let mut last_drawn_size = Some(
+        guard
+            .terminal
+            .draw(|f| draw_sessions(f, &mut state))?
+            .area
+            .as_size(),
+    );
     let _ = write_terminal_title(&state.terminal_title());
-    guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
     state.dirty = false;
 
     let mut term_events = EventStream::new();
@@ -1950,9 +1960,13 @@ pub async fn run_sessions_tui(
                         match state.handle_key_event(key) {
                             SessionsAction::None => {}
                             SessionsAction::Resume { workspace, session_id } => {
+                                state.set_toast(format!("Resuming session {session_id}…"));
+                                let _ = guard.terminal.draw(|f| draw_sessions(f, &mut state));
                                 break SessionsTuiOutcome::Resume { workspace, session_id };
                             }
                             SessionsAction::Follow { workspace, session_id } => {
+                                state.set_toast(format!("Opening follower for {session_id}…"));
+                                let _ = guard.terminal.draw(|f| draw_sessions(f, &mut state));
                                 break SessionsTuiOutcome::Follow { workspace, session_id };
                             }
                             SessionsAction::Rename { workspace, session_id, new_title } => {
@@ -2008,23 +2022,47 @@ pub async fn run_sessions_tui(
                             }
                             SessionsAction::Quit => break SessionsTuiOutcome::Quit,
                         }
-                        guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
+                        last_drawn_size = Some(
+                            guard
+                                .terminal
+                                .draw(|f| draw_sessions(f, &mut state))?
+                                .area
+                                .as_size(),
+                        );
                         state.dirty = false;
                     }
                     Some(Ok(Event::Paste(text))) => {
                         state.handle_paste(&text);
-                        guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
+                        last_drawn_size = Some(
+                            guard
+                                .terminal
+                                .draw(|f| draw_sessions(f, &mut state))?
+                                .area
+                                .as_size(),
+                        );
                         state.dirty = false;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         let _ = state.handle_mouse_event(mouse);
                         if state.dirty {
-                            guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
+                            last_drawn_size = Some(
+                                guard
+                                    .terminal
+                                    .draw(|f| draw_sessions(f, &mut state))?
+                                    .area
+                                    .as_size(),
+                            );
                             state.dirty = false;
                         }
                     }
                     Some(Ok(Event::Resize(_, _))) => {
-                        guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
+                        last_drawn_size = Some(
+                            guard
+                                .terminal
+                                .draw(|f| draw_sessions(f, &mut state))?
+                                .area
+                                .as_size(),
+                        );
                         state.dirty = false;
                     }
                     Some(Ok(_)) => {}
@@ -2033,14 +2071,25 @@ pub async fn run_sessions_tui(
             }
             _ = toast_tick.tick() => {
                 state.expire_toast();
-                if state.dirty {
-                    guard.terminal.draw(|f| draw_sessions(f, &mut state))?;
+                if state.dirty || crate::tui::terminal_size_changed(&guard, last_drawn_size) {
+                    last_drawn_size = Some(
+                        guard
+                            .terminal
+                            .draw(|f| draw_sessions(f, &mut state))?
+                            .area
+                            .as_size(),
+                    );
                     state.dirty = false;
                 }
             }
         }
     };
 
-    drop(guard);
-    Ok(outcome)
+    match outcome {
+        SessionsTuiOutcome::Quit => {
+            drop(guard);
+            Ok((SessionsTuiOutcome::Quit, None))
+        }
+        other => Ok((other, Some(guard))),
+    }
 }

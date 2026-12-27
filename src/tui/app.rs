@@ -12,8 +12,8 @@ use crate::agent::{AgentEvent, PromptSubmission};
 use crate::broker::{BrokerAgentState, BrokerSessionInfo, BrokerSnapshot, ResumeCommandSpec};
 use crate::llm::ModelInfo;
 use crate::markdown::{
-    BlockRenderCache, pad_surface_line, render_markdown_on_surface, render_markdown_with_rail,
-    wrap_plain_text_padded,
+    BlockRenderCache, pad_surface_line, render_markdown_on_surface_opts,
+    render_markdown_with_rail_opts, wrap_plain_text_padded,
 };
 use crate::question::{QuestionAnswer, QuestionItem, QuestionResponse};
 use crate::sandbox::ToolRunStatus;
@@ -102,6 +102,23 @@ pub struct TurnTelemetry {
     pub tokens_per_sec: Option<f64>,
 }
 
+/// Default preview line caps before a card offers click-to-expand.
+pub const BASH_PREVIEW_LINES: usize = 16;
+pub const DIFF_PREVIEW_LINES: usize = 20;
+pub const EXPLORE_PREVIEW_LINES: usize = 6;
+
+/// Display mode for transcript cards with collapsible or truncated multi-line bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardDisplayMode {
+    /// Body hidden; only the compact header is displayed.
+    Collapsed,
+    /// Default bounded preview (click to expand full body if truncated, or collapse if short).
+    #[default]
+    Preview,
+    /// Full body displayed without preview truncation.
+    Expanded,
+}
+
 #[derive(Debug, Clone)]
 pub enum TranscriptBlock {
     User {
@@ -134,6 +151,7 @@ pub enum TranscriptBlock {
         output: String,
         truncated: bool,
         collapsed: bool,
+        expanded: bool,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -154,6 +172,7 @@ pub enum TranscriptBlock {
         summary: String,
         diff_preview: Option<String>,
         is_error: bool,
+        diff_mode: CardDisplayMode,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -168,6 +187,7 @@ pub enum TranscriptBlock {
         tokens_per_sec: Option<f64>,
         is_error: bool,
         preview: String,
+        display_mode: CardDisplayMode,
         version: u64,
         cache: BlockRenderCache,
     },
@@ -186,7 +206,35 @@ pub enum TranscriptBlock {
 }
 
 impl TranscriptBlock {
+    /// Render full syntax-highlighted lines for this block (used for blocks visible in the viewport).
     pub fn render_lines(&mut self, width: u16) -> &[Line<'static>] {
+        self.render_lines_internal(width, true)
+    }
+
+    /// Render fast layout-only lines for off-screen height/hit-test measurement, skipping `syntect`
+    /// highlighting on uncached blocks while preserving exact line counts and text (and never
+    /// downgrading an already-highlighted cache entry).
+    pub fn render_lines_measured(&mut self, width: u16) -> &[Line<'static>] {
+        self.render_lines_internal(width, false)
+    }
+
+    /// Whether this block currently holds a syntax-highlighted render cache entry.
+    pub fn is_cache_highlighted(&self) -> bool {
+        match self {
+            TranscriptBlock::User { cache, .. }
+            | TranscriptBlock::Reasoning { cache, .. }
+            | TranscriptBlock::AssistantMarkdown { cache, .. }
+            | TranscriptBlock::ToolCall { cache, .. }
+            | TranscriptBlock::QuestionSummary { cache, .. }
+            | TranscriptBlock::SkillLoaded { cache, .. }
+            | TranscriptBlock::ToolActivity { cache, .. }
+            | TranscriptBlock::ExploreCard { cache, .. }
+            | TranscriptBlock::Notice { cache, .. }
+            | TranscriptBlock::StatusUpdate { cache, .. } => cache.is_highlighted(),
+        }
+    }
+
+    fn render_lines_internal(&mut self, width: u16, highlight_code: bool) -> &[Line<'static>] {
         let w = width.max(10);
         match self {
             TranscriptBlock::User {
@@ -225,63 +273,67 @@ impl TranscriptBlock {
                 active,
                 version,
                 cache,
-            } => {
+            } => cache.get_or_render(w, *collapsed, *version, |width, is_collapsed| {
                 let dur = elapsed.unwrap_or_else(|| started_at.elapsed());
                 let line_count = text.lines().count();
-                cache.get_or_render(w, *collapsed, *version, |width, is_collapsed| {
-                    let arrow = if is_collapsed { "▸" } else { "▾" };
-                    let state_label = if *active { "Thinking…" } else { "Thought" };
-                    let header = format!(
-                        "{arrow} {state_label} · {:.1}s · {line_count} lines  (Ctrl+T)",
-                        dur.as_secs_f64(),
-                    );
-                    let header_style = Style::default()
-                        .fg(theme::FG_DIM)
-                        .add_modifier(Modifier::ITALIC);
-                    let mut lines = vec![Line::from(vec![
-                        Span::raw(RAIL_INDENT),
-                        Span::styled(header, header_style),
-                    ])];
-                    if !is_collapsed && !text.is_empty() {
-                        lines.extend(wrap_plain_text_padded(
-                            text,
-                            width as usize,
-                            CARD_PAD_RIGHT,
-                            "▎ ",
-                            Style::default().fg(theme::FG_DIM),
-                            Style::default()
-                                .fg(theme::FG_MUTED)
-                                .add_modifier(Modifier::ITALIC),
-                        ));
-                    }
-                    lines
-                })
-            }
+                let arrow = if is_collapsed { "▸" } else { "▾" };
+                let state_label = if *active { "Thinking…" } else { "Thought" };
+                let header = format!(
+                    "{arrow} {state_label} · {:.1}s · {line_count} lines  (Ctrl+T)",
+                    dur.as_secs_f64(),
+                );
+                let header_style = Style::default()
+                    .fg(theme::FG_DIM)
+                    .add_modifier(Modifier::ITALIC);
+                let mut lines = vec![Line::from(vec![
+                    Span::raw(RAIL_INDENT),
+                    Span::styled(header, header_style),
+                ])];
+                if !is_collapsed && !text.is_empty() {
+                    lines.extend(wrap_plain_text_padded(
+                        text,
+                        width as usize,
+                        CARD_PAD_RIGHT,
+                        "▎ ",
+                        Style::default().fg(theme::FG_DIM),
+                        Style::default()
+                            .fg(theme::FG_MUTED)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                lines
+            }),
             TranscriptBlock::AssistantMarkdown {
                 text,
                 streaming,
                 footer,
                 version,
                 cache,
-            } => cache.get_or_render(w, *streaming, *version, |width, is_streaming| {
-                let mut lines = if text.is_empty() && is_streaming {
-                    vec![Line::from(vec![
-                        Span::raw(RAIL_INDENT),
-                        Span::styled("…", Style::default().fg(theme::FG_DIM)),
-                    ])]
-                } else {
-                    render_markdown_with_rail(text, width, TEXT_RAIL_OFFSET, is_streaming)
-                };
-                if !is_streaming && let Some(meta) = footer.as_deref() {
-                    lines.push(Line::default());
-                    lines.push(Line::from(vec![
-                        Span::raw(RAIL_INDENT),
-                        Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE)),
-                        Span::styled(format!(" · {meta}"), Style::default().fg(theme::FG_MUTED)),
-                    ]));
-                }
-                lines
-            }),
+            } => cache.get_or_render_with_highlight(
+                w,
+                *streaming,
+                *version,
+                highlight_code,
+                |width, is_streaming, hl| {
+                    let mut lines = if text.is_empty() && is_streaming {
+                        vec![Line::from(vec![
+                            Span::raw(RAIL_INDENT),
+                            Span::styled("…", Style::default().fg(theme::FG_DIM)),
+                        ])]
+                    } else {
+                        render_markdown_with_rail_opts(text, width, TEXT_RAIL_OFFSET, is_streaming, hl)
+                    };
+                    if !is_streaming && let Some(meta) = footer.as_deref() {
+                        lines.push(Line::default());
+                        lines.push(Line::from(vec![
+                            Span::raw(RAIL_INDENT),
+                            Span::styled("agent", Style::default().fg(theme::ACCENT_BLUE)),
+                            Span::styled(format!(" · {meta}"), Style::default().fg(theme::FG_MUTED)),
+                        ]));
+                    }
+                    lines
+                },
+            ),
             TranscriptBlock::ToolCall {
                 command,
                 status,
@@ -290,6 +342,7 @@ impl TranscriptBlock {
                 output,
                 truncated,
                 collapsed,
+                expanded,
                 version,
                 cache,
                 ..
@@ -328,8 +381,11 @@ impl TranscriptBlock {
                 if *truncated {
                     meta_parts.push("truncated".to_string());
                 }
-                if is_collapsed && !output.is_empty() {
-                    meta_parts.push(format!("{} lines · Ctrl+O", output.lines().count()));
+                if is_collapsed && !output.trim_end_matches('\n').is_empty() {
+                    meta_parts.push(format!(
+                        "▸ {} lines · click / Ctrl+O",
+                        output.trim_end_matches('\n').lines().count()
+                    ));
                 }
                 let meta_text = meta_parts.join(" · ");
                 let meta_style = Style::default()
@@ -393,21 +449,24 @@ impl TranscriptBlock {
                         bg,
                     ));
                     let all_lines: Vec<&str> = trimmed_output.lines().collect();
-                    const MAX_PREVIEW_LINES: usize = 16;
-                    if all_lines.len() > MAX_PREVIEW_LINES {
-                        let hidden = all_lines.len() - MAX_PREVIEW_LINES;
+                    let hint_style = Style::default()
+                        .fg(theme::FG_DIM)
+                        .bg(bg)
+                        .add_modifier(Modifier::ITALIC);
+                    if all_lines.len() > BASH_PREVIEW_LINES && !*expanded {
+                        let hidden = all_lines.len() - BASH_PREVIEW_LINES;
                         lines.push(pad_surface_line(
                             vec![
                                 Span::styled("▎ ", bar),
                                 Span::styled(
-                                    format!("({hidden} earlier lines)"),
-                                    Style::default().fg(theme::FG_DIM).bg(bg),
+                                    format!("▸ ({hidden} earlier lines — click to expand)"),
+                                    hint_style,
                                 ),
                             ],
                             width,
                             bg,
                         ));
-                        let tail = all_lines[all_lines.len() - MAX_PREVIEW_LINES..].join("\n");
+                        let tail = all_lines[all_lines.len() - BASH_PREVIEW_LINES..].join("\n");
                         lines.extend(wrap_plain_text_padded(
                             &tail,
                             width,
@@ -415,6 +474,37 @@ impl TranscriptBlock {
                             "▎ ",
                             bar,
                             Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                    } else if all_lines.len() > BASH_PREVIEW_LINES && *expanded {
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(
+                                    format!(
+                                        "▾ showing all {} lines — click to collapse",
+                                        all_lines.len()
+                                    ),
+                                    hint_style,
+                                ),
+                            ],
+                            width,
+                            bg,
+                        ));
+                        lines.extend(wrap_plain_text_padded(
+                            trimmed_output,
+                            width,
+                            CARD_PAD_RIGHT,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled("▾ click to collapse", hint_style),
+                            ],
+                            width,
+                            bg,
                         ));
                     } else {
                         lines.extend(wrap_plain_text_padded(
@@ -440,7 +530,7 @@ impl TranscriptBlock {
                 dismissed,
                 version,
                 cache,
-            } => cache.get_or_render(w, false, *version, |width, _| {
+            } => cache.get_or_render_with_highlight(w, false, *version, highlight_code, |width, _, hl| {
                 let width = width as usize;
                 let bg = theme::BG_SURFACE;
                 let bar = Style::default().fg(theme::ACCENT_HEADING).bg(bg);
@@ -475,7 +565,7 @@ impl TranscriptBlock {
                         }
                         if let Some(ctx) = ans.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             let inner_w = width.saturating_sub(2 + CARD_PAD_RIGHT).max(10);
-                            for md_line in render_markdown_on_surface(ctx, inner_w, bg) {
+                            for md_line in render_markdown_on_surface_opts(ctx, inner_w, bg, hl) {
                                 let mut row = Vec::with_capacity(md_line.spans.len() + 1);
                                 row.push(Span::styled("▎ ", bar));
                                 row.extend(md_line.spans);
@@ -549,24 +639,47 @@ impl TranscriptBlock {
                 summary,
                 diff_preview,
                 is_error,
+                diff_mode,
                 version,
                 cache,
-            } => cache.get_or_render(w, false, *version, |width, _| {
+            } => cache.get_or_render(w, *diff_mode == CardDisplayMode::Collapsed, *version, |width, _| {
                 let width = width as usize;
                 let bg = theme::BG_SURFACE;
-                let parsed = parse_tool_activity(tool_name, summary, *is_error);
+                let mut parsed = parse_tool_activity(tool_name, summary, *is_error);
                 let bar = Style::default().fg(parsed.bar_color).bg(bg);
 
                 if let Some(diff) = diff_preview {
+                    let trimmed_diff = diff.trim_end_matches('\n');
+                    let all_lines: Vec<&str> = if trimmed_diff.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        trimmed_diff.lines().collect()
+                    };
+                    let total_diff_lines = all_lines.len();
+                    let is_truncated = total_diff_lines > DIFF_PREVIEW_LINES;
+                    if *diff_mode == CardDisplayMode::Collapsed && !all_lines.is_empty() {
+                        let badge = format!("▸ {total_diff_lines} lines");
+                        if parsed.meta.is_empty() {
+                            parsed.meta = badge;
+                        } else {
+                            parsed.meta = format!("{}, {badge}", parsed.meta);
+                        }
+                    }
+
                     let mut lines = vec![pad_surface_line(
                         vec![Span::styled("▎", bar)],
                         width,
                         bg,
                     )];
                     lines.extend(render_tool_activity_header(&parsed, width, bg, true));
-                    if !diff.trim().is_empty() {
+                    if *diff_mode != CardDisplayMode::Collapsed && !all_lines.is_empty() {
                         lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
-                        for dline in diff.lines().take(28) {
+                        let visible_count = if *diff_mode == CardDisplayMode::Expanded {
+                            total_diff_lines
+                        } else {
+                            total_diff_lines.min(DIFF_PREVIEW_LINES)
+                        };
+                        for dline in all_lines.iter().take(visible_count) {
                             let (fg, row_bg) = if dline.starts_with('+') {
                                 (theme::DIFF_ADD_FG, theme::DIFF_ADD_BG)
                             } else if dline.starts_with('-') {
@@ -583,6 +696,23 @@ impl TranscriptBlock {
                                 "▎ ",
                                 Style::default().fg(parsed.bar_color).bg(row_bg),
                                 Style::default().fg(fg).bg(row_bg),
+                            ));
+                        }
+                        if is_truncated {
+                            let hint_style = Style::default()
+                                .fg(theme::FG_DIM)
+                                .bg(bg)
+                                .add_modifier(Modifier::ITALIC);
+                            let hint = if *diff_mode == CardDisplayMode::Expanded {
+                                format!("▾ click to collapse ({total_diff_lines} diff lines)")
+                            } else {
+                                let hidden = total_diff_lines - visible_count;
+                                format!("▸ … ({hidden} more diff lines — click to expand)")
+                            };
+                            lines.push(pad_surface_line(
+                                vec![Span::styled("▎ ", bar), Span::styled(hint, hint_style)],
+                                width,
+                                bg,
                             ));
                         }
                     }
@@ -604,10 +734,11 @@ impl TranscriptBlock {
                 tokens_per_sec,
                 is_error,
                 preview,
+                display_mode,
                 version,
                 cache,
                 ..
-            } => cache.get_or_render(w, false, *version, |width, _| {
+            } => cache.get_or_render(w, *display_mode == CardDisplayMode::Collapsed, *version, |width, _| {
                 let width = width as usize;
                 let bg = theme::BG_SURFACE;
                 let accent = if live_status.is_some() {
@@ -619,6 +750,14 @@ impl TranscriptBlock {
                 };
                 let bar = Style::default().fg(accent).bg(bg);
                 let mut lines = vec![pad_surface_line(vec![Span::styled("▎", bar)], width, bg)];
+
+                let trimmed_preview = preview.trim_end_matches('\n');
+                let preview_lines: Vec<&str> = if trimmed_preview.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    trimmed_preview.lines().collect()
+                };
+                let is_truncated = preview_lines.len() > EXPLORE_PREVIEW_LINES;
 
                 let tel = format_explore_telemetry(
                     *context_tokens,
@@ -639,6 +778,9 @@ impl TranscriptBlock {
                     }
                     if !tel.is_empty() {
                         parts.push(tel);
+                    }
+                    if *display_mode == CardDisplayMode::Collapsed && !preview_lines.is_empty() {
+                        parts.push(format!("▸ {} lines", preview_lines.len()));
                     }
                     format!("done ({})", parts.join(" · "))
                 };
@@ -705,16 +847,65 @@ impl TranscriptBlock {
                         Style::default().fg(theme::FG_BRIGHT).bg(bg),
                     ));
                 }
-                if live_status.is_none() && !preview.trim().is_empty() {
+                if live_status.is_none()
+                    && *display_mode != CardDisplayMode::Collapsed
+                    && !preview_lines.is_empty()
+                {
                     lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
-                    lines.extend(wrap_plain_text_padded(
-                        preview,
-                        width,
-                        CARD_PAD_RIGHT,
-                        "▎ ",
-                        bar,
-                        Style::default().fg(theme::FG_MUTED).bg(bg),
-                    ));
+                    if is_truncated && *display_mode == CardDisplayMode::Preview {
+                        let shown = preview_lines[..EXPLORE_PREVIEW_LINES].join("\n");
+                        lines.extend(wrap_plain_text_padded(
+                            &shown,
+                            width,
+                            CARD_PAD_RIGHT,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                        let hidden = preview_lines.len() - EXPLORE_PREVIEW_LINES;
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(
+                                    format!("▸ … ({hidden} more lines — click to expand)"),
+                                    Style::default()
+                                        .fg(theme::FG_DIM)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ],
+                            width,
+                            bg,
+                        ));
+                    } else {
+                        lines.extend(wrap_plain_text_padded(
+                            trimmed_preview,
+                            width,
+                            CARD_PAD_RIGHT,
+                            "▎ ",
+                            bar,
+                            Style::default().fg(theme::FG_MUTED).bg(bg),
+                        ));
+                        if is_truncated {
+                            lines.push(pad_surface_line(
+                                vec![
+                                    Span::styled("▎ ", bar),
+                                    Span::styled(
+                                        format!(
+                                            "▾ click to collapse ({} lines)",
+                                            preview_lines.len()
+                                        ),
+                                        Style::default()
+                                            .fg(theme::FG_DIM)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::ITALIC),
+                                    ),
+                                ],
+                                width,
+                                bg,
+                            ));
+                        }
+                    }
                 }
                 lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
                 lines
@@ -749,7 +940,7 @@ impl TranscriptBlock {
                 message,
                 version,
                 cache,
-            } => cache.get_or_render(w, false, *version, |width, _| {
+            } => cache.get_or_render_with_highlight(w, false, *version, highlight_code, |width, _, hl| {
                 let width = width as usize;
                 let bg = theme::BG_SURFACE;
                 let (accent, badge) = match status {
@@ -776,7 +967,7 @@ impl TranscriptBlock {
                     ),
                 ];
                 let md_width = width.saturating_sub(TEXT_RAIL_OFFSET + CARD_PAD_RIGHT).max(4);
-                let rendered = render_markdown_on_surface(message, md_width, bg);
+                let rendered = render_markdown_on_surface_opts(message, md_width, bg, hl);
                 for mut line in rendered {
                     let mut spans = vec![Span::styled("┃ ", bar)];
                     spans.append(&mut line.spans);
@@ -785,6 +976,105 @@ impl TranscriptBlock {
                 lines.push(pad_surface_line(vec![Span::styled("┃", bar)], width, bg));
                 lines
             }),
+        }
+    }
+
+    /// Attempt to expand/collapse this block in response to a single mouse click at `local_row`
+    /// (0-based row offset within the block's rendered lines at `width`).
+    ///
+    /// Clicking anywhere inside a collapsible/expandable card toggles its state; drag-selecting
+    /// text across the card is handled before this method and never triggers a toggle.
+    /// Returns `true` when the block state changed.
+    pub fn toggle_at_local_row(&mut self, width: u16, local_row: usize) -> bool {
+        let len = self.render_lines_measured(width).len();
+        if local_row >= len {
+            return false;
+        }
+
+        match self {
+            TranscriptBlock::Reasoning {
+                collapsed, version, ..
+            } => {
+                *collapsed = !*collapsed;
+                *version += 1;
+                true
+            }
+            TranscriptBlock::ToolCall {
+                output,
+                collapsed,
+                expanded,
+                version,
+                ..
+            } => {
+                let trimmed = output.trim_end_matches('\n');
+                if trimmed.is_empty() {
+                    return false;
+                }
+                let is_truncated = trimmed.lines().count() > BASH_PREVIEW_LINES;
+                if *collapsed {
+                    *collapsed = false;
+                    *expanded = false;
+                } else if is_truncated && !*expanded {
+                    *expanded = true;
+                } else {
+                    *collapsed = true;
+                    *expanded = false;
+                }
+                *version += 1;
+                true
+            }
+            TranscriptBlock::ToolActivity {
+                diff_preview: Some(diff),
+                diff_mode,
+                version,
+                ..
+            } => {
+                let trimmed = diff.trim_end_matches('\n');
+                if trimmed.trim().is_empty() {
+                    return false;
+                }
+                let is_truncated = trimmed.lines().count() > DIFF_PREVIEW_LINES;
+                *diff_mode = match *diff_mode {
+                    CardDisplayMode::Collapsed => CardDisplayMode::Preview,
+                    CardDisplayMode::Preview => {
+                        if is_truncated {
+                            CardDisplayMode::Expanded
+                        } else {
+                            CardDisplayMode::Collapsed
+                        }
+                    }
+                    CardDisplayMode::Expanded => CardDisplayMode::Collapsed,
+                };
+                *version += 1;
+                true
+            }
+            TranscriptBlock::ExploreCard {
+                live_status: None,
+                preview,
+                display_mode,
+                version,
+                ..
+            } => {
+                let trimmed = preview.trim_end_matches('\n');
+                if trimmed.trim().is_empty() {
+                    return false;
+                }
+                let is_truncated = trimmed.lines().count() > EXPLORE_PREVIEW_LINES;
+                *display_mode = match *display_mode {
+                    CardDisplayMode::Collapsed => CardDisplayMode::Preview,
+                    CardDisplayMode::Preview => {
+                        if is_truncated {
+                            CardDisplayMode::Expanded
+                        } else {
+                            CardDisplayMode::Collapsed
+                        }
+                    }
+                    CardDisplayMode::Expanded => CardDisplayMode::Collapsed,
+                };
+                *version += 1;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -2388,6 +2678,7 @@ impl AppState {
                     output: output.clone(),
                     truncated: *truncated,
                     collapsed: tool_collapsed,
+                    expanded: false,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 },
@@ -2415,6 +2706,7 @@ impl AppState {
                     summary: summary.clone(),
                     diff_preview: diff_preview.clone(),
                     is_error: *is_error,
+                    diff_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 },
@@ -2438,6 +2730,7 @@ impl AppState {
                     tokens_per_sec: *tokens_per_sec,
                     is_error: *is_error,
                     preview: preview.clone(),
+                    display_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 },
@@ -2596,6 +2889,7 @@ impl AppState {
                     output: output_preview,
                     truncated,
                     collapsed: tool_collapsed,
+                    expanded: false,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -2612,6 +2906,7 @@ impl AppState {
                     summary,
                     diff_preview,
                     is_error,
+                    diff_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -2638,6 +2933,7 @@ impl AppState {
                     tokens_per_sec,
                     is_error,
                     preview,
+                    display_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -2678,6 +2974,7 @@ impl AppState {
                     summary: format!("{tool_name} ({reason})"),
                     diff_preview: None,
                     is_error: true,
+                    diff_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -2800,6 +3097,7 @@ impl AppState {
                     output: output_preview,
                     truncated,
                     collapsed: tool_collapsed,
+                    expanded: false,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -3002,14 +3300,46 @@ impl AppState {
         self.tool_output_expanded_default = !self.tool_output_expanded_default;
         let collapsed = !self.tool_output_expanded_default;
         for block in &mut self.blocks {
-            if let TranscriptBlock::ToolCall {
-                collapsed: c,
-                version,
-                ..
-            } = block
-            {
-                *c = collapsed;
-                *version += 1;
+            match block {
+                TranscriptBlock::ToolCall {
+                    collapsed: c,
+                    expanded,
+                    version,
+                    ..
+                } => {
+                    *c = collapsed;
+                    if collapsed {
+                        *expanded = false;
+                    }
+                    *version += 1;
+                }
+                TranscriptBlock::ToolActivity {
+                    diff_preview: Some(_),
+                    diff_mode,
+                    version,
+                    ..
+                } => {
+                    *diff_mode = if collapsed {
+                        CardDisplayMode::Collapsed
+                    } else {
+                        CardDisplayMode::Preview
+                    };
+                    *version += 1;
+                }
+                TranscriptBlock::ExploreCard {
+                    live_status: None,
+                    display_mode,
+                    version,
+                    ..
+                } => {
+                    *display_mode = if collapsed {
+                        CardDisplayMode::Collapsed
+                    } else {
+                        CardDisplayMode::Preview
+                    };
+                    *version += 1;
+                }
+                _ => {}
             }
         }
         self.set_toast(if collapsed {
@@ -4019,12 +4349,59 @@ impl AppState {
                     }
                 } else {
                     self.selection = None;
+                    if rect.contains((mouse.column, mouse.row).into())
+                        && self.try_toggle_block_at_line(sel.anchor.line)
+                    {
+                        self.last_click = None;
+                    }
                     self.dirty = true;
                 }
                 AppAction::None
             }
             _ => AppAction::None,
         }
+    }
+
+    /// Toggle an expandable/collapsible transcript block if `target_line` hits one of its clickable
+    /// header or expand/collapse banner rows. Returns `true` when a block state changed.
+    pub fn try_toggle_block_at_line(&mut self, target_line: usize) -> bool {
+        let width = self.last_content_width.max(10);
+        let gaps: Vec<usize> = self
+            .blocks
+            .windows(2)
+            .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
+            .collect();
+
+        let mut cursor = 0usize;
+        for idx in 0..self.blocks.len() {
+            let old_len = self.blocks[idx].render_lines_measured(width).len();
+            if target_line >= cursor && target_line < cursor + old_len {
+                let local_row = target_line - cursor;
+                let toggled = self.blocks[idx].toggle_at_local_row(width, local_row);
+                if toggled {
+                    let new_len = self.blocks[idx].render_lines_measured(width).len();
+                    if new_len > old_len && self.follow_bottom {
+                        let new_total = self.last_total_lines + (new_len - old_len);
+                        let new_max_scroll = new_total.saturating_sub(self.last_viewport_height);
+                        // Keep the expanded card's header visible instead of scrolling past its top.
+                        if cursor < new_max_scroll {
+                            self.follow_bottom = false;
+                            self.scroll_offset = self.scroll_offset.min(cursor);
+                        }
+                    }
+                    self.dirty = true;
+                }
+                return toggled;
+            }
+            cursor += old_len;
+            if let Some(&gap) = gaps.get(idx) {
+                if target_line < cursor + gap {
+                    return false;
+                }
+                cursor += gap;
+            }
+        }
+        false
     }
 
     fn screen_to_transcript_pos(&self, screen_x: u16, screen_y: u16) -> TranscriptPos {
@@ -4046,7 +4423,7 @@ impl AppState {
             .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
             .collect();
         for (idx, block) in self.blocks.iter_mut().enumerate() {
-            let lines = block.render_lines(width);
+            let lines = block.render_lines_measured(width);
             let len = lines.len();
             if target_line >= cursor && target_line < cursor + len {
                 return Some(lines[target_line - cursor].to_string());
@@ -4424,6 +4801,7 @@ impl AppState {
                     output: String::new(),
                     truncated: false,
                     collapsed: !self.tool_output_expanded_default,
+                    expanded: false,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -4464,6 +4842,7 @@ impl AppState {
                         output: output_preview,
                         truncated,
                         collapsed: !self.tool_output_expanded_default,
+                        expanded: false,
                         version: 1,
                         cache: BlockRenderCache::default(),
                     });
@@ -4523,6 +4902,7 @@ impl AppState {
                     summary,
                     diff_preview,
                     is_error,
+                    diff_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });
@@ -4541,6 +4921,7 @@ impl AppState {
                     tokens_per_sec: None,
                     is_error: false,
                     preview: String::new(),
+                    display_mode: CardDisplayMode::Preview,
                     version: 1,
                     cache: BlockRenderCache::default(),
                 });

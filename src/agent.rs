@@ -2252,7 +2252,13 @@ impl Agent {
             };
         }
 
-        let preview: String = outcome.findings.lines().take(6).collect::<Vec<_>>().join("\n");
+        const MAX_EXPLORE_PREVIEW_LINES: usize = 400;
+        const MAX_EXPLORE_PREVIEW_BYTES: usize = 32 * 1024;
+        let preview = truncate_explore_preview(
+            &outcome.findings,
+            MAX_EXPLORE_PREVIEW_LINES,
+            MAX_EXPLORE_PREVIEW_BYTES,
+        );
         let _ = events
             .send(AgentEvent::ExploreFinished {
                 call_id: tc.id.clone(),
@@ -2838,6 +2844,24 @@ fn build_tools_and_prompt(
         effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
     }
     (tool_defs, effective_system_prompt)
+}
+
+fn truncate_explore_preview(findings: &str, max_lines: usize, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for (idx, line) in findings.lines().enumerate() {
+        if idx >= max_lines {
+            break;
+        }
+        let needed = line.len() + usize::from(idx > 0);
+        if out.len() + needed > max_bytes {
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 #[cfg(test)]

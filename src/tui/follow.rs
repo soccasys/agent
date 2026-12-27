@@ -7,12 +7,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
+
+use ratatui::layout::Size;
 
 use crate::session::SessionLogFollower;
 use crate::tui::app::{AppAction, AppState, FollowHeaderState, NoticeKind};
-use crate::tui::render::draw;
-use crate::tui::{TerminalGuard, install_panic_hook, write_osc52_clipboard, write_terminal_title};
+use crate::tui::{
+    TerminalGuard, draw_frame, install_panic_hook, terminal_size_changed, write_osc52_clipboard,
+    write_terminal_title,
+};
 
 const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -101,6 +105,7 @@ pub async fn run_follow_tui(
     session_id: String,
     workspace_display: String,
     reasoning_expanded_default: bool,
+    terminal_guard: Option<TerminalGuard>,
 ) -> anyhow::Result<()> {
     let mut follower = SessionLogFollower::open(session_dir)?;
     let initial_active = follower.is_active();
@@ -113,9 +118,13 @@ pub async fn run_follow_tui(
     apply_follow_poll(&mut state, &mut follower);
 
     install_panic_hook();
-    let mut guard = TerminalGuard::enter()?;
+    let mut guard = match terminal_guard {
+        Some(existing) => existing,
+        None => TerminalGuard::enter()?,
+    };
+    let mut last_drawn_size: Option<Size> = None;
+    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
     let _ = write_terminal_title(&format!("agent follow · {session_id}"));
-    guard.terminal.draw(|f| draw(f, &mut state))?;
     state.dirty = false;
 
     let mut term_events = EventStream::new();
@@ -147,7 +156,7 @@ pub async fn run_follow_tui(
                             break;
                         }
                         if state.dirty {
-                            guard.terminal.draw(|f| draw(f, &mut state))?;
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                             state.dirty = false;
                         }
                     }
@@ -155,13 +164,39 @@ pub async fn run_follow_tui(
                         if let AppAction::CopyClipboard(copied) = state.handle_mouse_event(mouse) {
                             let _ = write_osc52_clipboard(&copied);
                         }
+                        let mut quit_requested = false;
+                        for _ in 0..64 {
+                            match term_events.next().now_or_never() {
+                                Some(Some(Ok(Event::Mouse(next_mouse)))) => {
+                                    if let AppAction::CopyClipboard(copied) =
+                                        state.handle_mouse_event(next_mouse)
+                                    {
+                                        let _ = write_osc52_clipboard(&copied);
+                                    }
+                                }
+                                Some(Some(Ok(Event::Key(key)))) => {
+                                    if handle_follow_key(&mut state, key) {
+                                        quit_requested = true;
+                                    }
+                                    break;
+                                }
+                                Some(Some(Ok(Event::Resize(_, _)))) => {
+                                    state.dirty = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if quit_requested {
+                            break;
+                        }
                         if state.dirty {
-                            guard.terminal.draw(|f| draw(f, &mut state))?;
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                             state.dirty = false;
                         }
                     }
                     Some(Ok(Event::Resize(_, _))) => {
-                        guard.terminal.draw(|f| draw(f, &mut state))?;
+                        draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                         state.dirty = false;
                     }
                     Some(Ok(_)) => {}
@@ -171,8 +206,8 @@ pub async fn run_follow_tui(
             _ = poll_tick.tick() => {
                 state.expire_toast();
                 apply_follow_poll(&mut state, &mut follower);
-                if state.dirty {
-                    guard.terminal.draw(|f| draw(f, &mut state))?;
+                if state.dirty || terminal_size_changed(&guard, last_drawn_size) {
+                    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                     state.dirty = false;
                 }
             }

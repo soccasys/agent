@@ -138,12 +138,14 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
         .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
         .collect();
 
-    // Gather total visual line count and slice only visible rows O(H).
+    // Gather total visual line count using fast layout-only measurement (skipping `syntect`
+    // highlighting on off-screen blocks), then syntax-highlight only blocks overlapping the
+    // visible viewport in Pass 2.
     let num_blocks = state.blocks.len();
     let mut total_lines = 0usize;
     let mut block_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_blocks);
     for (idx, block) in state.blocks.iter_mut().enumerate() {
-        let len = block.render_lines(content_width).len();
+        let len = block.render_lines_measured(content_width).len();
         block_ranges.push((total_lines, len));
         total_lines += len;
         if let Some(&gap) = gaps.get(idx) {
@@ -168,8 +170,8 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
         let block_end = block_start + block_len;
         if block_end > start && *block_start < end {
             let lines = state.blocks[idx].render_lines(content_width);
-            let local_start = start.saturating_sub(*block_start);
-            let local_end = (end - *block_start).min(*block_len);
+            let local_start = start.saturating_sub(*block_start).min(lines.len());
+            let local_end = (end - *block_start).min(lines.len());
             visible.extend_from_slice(&lines[local_start..local_end]);
         }
         if let Some(&gap) = gaps.get(idx) {
@@ -1914,6 +1916,7 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
         &mut lines,
         "SELECTION & MOUSE",
         &[
+            ("Click card", "Expand or collapse diffs, tools, explore & thoughts"),
             ("Click + drag", "Select transcript text & auto-copy"),
             ("Double-click", "Select word & auto-copy"),
             ("Mouse wheel", "Scroll transcript or active dialog"),

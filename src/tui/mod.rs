@@ -16,7 +16,7 @@ use base64::Engine;
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, EventStream,
+    EnableFocusChange, Event, EventStream,
 };
 use crossterm::style::{
     Attribute as CAttribute, Color as CColor, Colors, Print, SetAttribute, SetBackgroundColor,
@@ -26,7 +26,7 @@ use crossterm::{execute, queue};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::Cell;
@@ -57,6 +57,12 @@ use crate::webfetch::WebFetcher;
 const BEGIN_SYNC_UPDATE: &[u8] = b"\x1b[?2026h";
 const END_SYNC_UPDATE: &[u8] = b"\x1b[?2026l";
 
+/// Enable button-event mouse tracking (`?1000h` click/wheel, `?1002h` drag while button held,
+/// `?1015h` URXVT & `?1006h` SGR extended coordinates) WITHOUT `?1003h` all-motion hover tracking.
+/// Note: `?1000`/`?1002`/`?1003` are mutually exclusive in xterm-compatible terminals, so sending
+/// `?1003l` after `EnableMouseCapture` would disable mouse tracking completely.
+const ENABLE_BUTTON_MOUSE_CAPTURE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h";
+
 /// XTWINOPS sequences to save and restore the terminal window/icon title stack.
 const PUSH_TERMINAL_TITLE: &[u8] = b"\x1b[22;0t";
 const POP_TERMINAL_TITLE: &[u8] = b"\x1b[23;0t";
@@ -86,6 +92,7 @@ pub struct RightMarginGuard {
 pub struct HardenedBackend<W: Write> {
     inner: CrosstermBackend<W>,
     right_margin_guard: Option<RightMarginGuard>,
+    frame_buf: Vec<u8>,
 }
 
 impl<W: Write> HardenedBackend<W> {
@@ -93,6 +100,7 @@ impl<W: Write> HardenedBackend<W> {
         Self {
             inner: CrosstermBackend::new(writer),
             right_margin_guard: None,
+            frame_buf: Vec::with_capacity(64 * 1024),
         }
     }
 
@@ -170,7 +178,8 @@ impl<W: Write> Backend for HardenedBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        self.inner.write_all(BEGIN_SYNC_UPDATE)?;
+        self.frame_buf.clear();
+        self.frame_buf.extend_from_slice(BEGIN_SYNC_UPDATE);
 
         let mut fg = Color::Reset;
         let mut bg = Color::Reset;
@@ -181,15 +190,15 @@ impl<W: Write> Backend for HardenedBackend<W> {
 
         for (x, y, cell) in content {
             if !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
-                queue!(self.inner, MoveTo(x, y))?;
+                queue!(&mut self.frame_buf, MoveTo(x, y))?;
             }
             if cell.modifier != modifier {
-                queue_modifier_diff(&mut self.inner, modifier, cell.modifier)?;
+                queue_modifier_diff(&mut self.frame_buf, modifier, cell.modifier)?;
                 modifier = cell.modifier;
             }
             if cell.fg != fg || cell.bg != bg {
                 queue!(
-                    self.inner,
+                    &mut self.frame_buf,
                     SetColors(Colors::new(cell.fg.into(), cell.bg.into()))
                 )?;
                 fg = cell.fg;
@@ -197,7 +206,7 @@ impl<W: Write> Backend for HardenedBackend<W> {
             }
 
             let sym = cell.symbol();
-            queue!(self.inner, Print(sym))?;
+            queue!(&mut self.frame_buf, Print(sym))?;
 
             if is_single_printable_ascii(sym) {
                 last_pos = Some(Position { x, y });
@@ -221,25 +230,26 @@ impl<W: Write> Backend for HardenedBackend<W> {
             && g.width > 0
         {
             if modifier != Modifier::empty() {
-                queue_modifier_diff(&mut self.inner, modifier, Modifier::empty())?;
+                queue_modifier_diff(&mut self.frame_buf, modifier, Modifier::empty())?;
             }
             queue!(
-                self.inner,
+                &mut self.frame_buf,
                 SetColors(Colors::new(CColor::Reset, g.bg.into()))
             )?;
             let blank = " ".repeat(g.width as usize);
             for y in dirty_non_ascii_rows {
-                queue!(self.inner, MoveTo(g.x_start, y), Print(&blank))?;
+                queue!(&mut self.frame_buf, MoveTo(g.x_start, y), Print(&blank))?;
             }
         }
 
         queue!(
-            self.inner,
+            &mut self.frame_buf,
             SetForegroundColor(CColor::Reset),
             SetBackgroundColor(CColor::Reset),
             SetAttribute(CAttribute::Reset),
         )?;
-        self.inner.write_all(END_SYNC_UPDATE)?;
+        self.frame_buf.extend_from_slice(END_SYNC_UPDATE);
+        self.inner.write_all(&self.frame_buf)?;
         Ok(())
     }
 
@@ -322,7 +332,11 @@ fn write_clipboard_via_guard(guard: &mut TerminalGuard, text: &str) {
     });
 }
 
-fn draw_frame(guard: &mut TerminalGuard, state: &mut AppState) -> io::Result<()> {
+pub(crate) fn draw_frame(
+    guard: &mut TerminalGuard,
+    state: &mut AppState,
+    last_drawn_size: &mut Option<Size>,
+) -> io::Result<()> {
     let margin_guard = if state.active_modal.is_none() {
         guard.terminal.size().ok().and_then(|size| {
             let area = Rect::new(0, 0, size.width, size.height);
@@ -353,8 +367,20 @@ fn draw_frame(guard: &mut TerminalGuard, state: &mut AppState) -> io::Result<()>
         .terminal
         .backend_mut()
         .set_right_margin_guard(margin_guard);
-    guard.terminal.draw(|f| render::draw(f, state))?;
+    let completed = guard.terminal.draw(|f| render::draw(f, state))?;
+    *last_drawn_size = Some(completed.area.as_size());
     Ok(())
+}
+
+pub(crate) fn terminal_size_changed(
+    guard: &TerminalGuard,
+    last_drawn_size: Option<Size>,
+) -> bool {
+    guard
+        .terminal
+        .size()
+        .ok()
+        .is_some_and(|sz| last_drawn_size != Some(sz))
 }
 
 /// Encode text as a standard OSC 52 terminal clipboard escape sequence.
@@ -425,7 +451,7 @@ pub fn restore_terminal() {
     }
 }
 
-pub(crate) struct TerminalGuard {
+pub struct TerminalGuard {
     pub(crate) terminal: Terminal<HardenedBackend<io::Stdout>>,
 }
 
@@ -433,15 +459,17 @@ impl TerminalGuard {
     pub(crate) fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(
+        // Wrap alternate-screen entry in Mode 2026 synchronized output and leave it buffered
+        // until the first `draw()` flushes so terminals never paint a blank flash frame.
+        let _ = stdout.write_all(BEGIN_SYNC_UPDATE);
+        queue!(
             stdout,
             EnterAlternateScreen,
             EnableBracketedPaste,
-            EnableMouseCapture,
             EnableFocusChange
         )?;
+        stdout.write_all(ENABLE_BUTTON_MOUSE_CAPTURE)?;
         let _ = stdout.write_all(PUSH_TERMINAL_TITLE);
-        let _ = stdout.flush();
         TITLE_PUSHED.store(true, Ordering::SeqCst);
         let backend = HardenedBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
@@ -522,6 +550,9 @@ pub struct TuiLaunchConfig {
     pub resumed_session: Option<(LoadedSession, Box<dyn SessionWriter>)>,
     pub broker: Option<Arc<dyn AgentBroker>>,
     pub resume_spec: ResumeCommandSpec,
+    /// Optional already-entered terminal guard handed off from `agent sessions` so resuming
+    /// transitions directly without leaving and re-entering the alternate screen.
+    pub terminal_guard: Option<TerminalGuard>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -532,7 +563,6 @@ pub struct TuiExitSummary {
 
 pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> {
     install_panic_hook();
-    let mut guard = TerminalGuard::enter()?;
 
     let mut state = AppState::with_skills(
         launch.agent_opts.model.clone(),
@@ -580,6 +610,11 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             }
         }
     }
+
+    let mut guard = match launch.terminal_guard {
+        Some(existing) => existing,
+        None => TerminalGuard::enter()?,
+    };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<UiCommand>(16);
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(256);
@@ -678,6 +713,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     render_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut last_terminal_title: Option<String> = None;
+    let mut last_drawn_size: Option<Size> = None;
     let resume_spec = launch.resume_spec;
     let mut broker = launch
         .broker
@@ -686,7 +722,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let mut should_release_broker = false;
 
     // Initial draw, terminal title & host broker state report
-    draw_frame(&mut guard, &mut state)?;
+    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
     state.dirty = false;
     sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
     broker.publish(state.broker_snapshot(&resume_spec));
@@ -733,7 +769,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                         Ok(items) => state.set_models_modal_items(items),
                         Err(err) => state.set_models_modal_error(err),
                     }
-                    draw_frame(&mut guard, &mut state)?;
+                    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                     state.dirty = false;
                 }
             }
@@ -741,17 +777,25 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                 if let Some(pending) = maybe_q {
                     pending_question_responder = Some(pending.responder);
                     state.open_question(pending.call_id, pending.questions);
-                    draw_frame(&mut guard, &mut state)?;
+                    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                     state.dirty = false;
                 }
             }
             maybe_ev = ev_rx.recv() => {
                 match maybe_ev {
                     Some(ev) => {
+                        let mut draw_immediately = matches!(ev, AgentEvent::SessionRestored(_));
                         state.apply_agent_event(ev);
                         // Drain burst of queued deltas before waiting for next render tick.
                         while let Ok(next_ev) = ev_rx.try_recv() {
+                            if matches!(next_ev, AgentEvent::SessionRestored(_)) {
+                                draw_immediately = true;
+                            }
                             state.apply_agent_event(next_ev);
+                        }
+                        if draw_immediately {
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
+                            state.dirty = false;
                         }
                     }
                     None => break,
@@ -760,6 +804,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(Event::Key(key))) => {
+                        let mut defer_draw = false;
                         match state.handle_key_event(key) {
                             AppAction::None => {}
                             AppAction::SubmitPrompt(prompt) => {
@@ -803,6 +848,8 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                             }
                             AppAction::SwitchSession(id) => {
                                 let _ = cmd_tx.send(UiCommand::SwitchSession(id)).await;
+                                // Avoid flashing the previous/empty screen before SessionRestored arrives.
+                                defer_draw = true;
                             }
                             AppAction::DeleteSession(id) => {
                                 match session_store_ui.delete_session(&workspace_ui, &id) {
@@ -863,28 +910,166 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                             }
                         }
                         // Draw immediately on user input for crisp <50ms responsiveness.
-                        draw_frame(&mut guard, &mut state)?;
-                        state.dirty = false;
+                        if !defer_draw {
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
+                            state.dirty = false;
+                        }
                     }
                     Some(Ok(Event::Paste(text))) => {
                         state.handle_paste(&text);
-                        draw_frame(&mut guard, &mut state)?;
+                        draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
                         if let AppAction::CopyClipboard(text) = state.handle_mouse_event(mouse) {
                             write_clipboard_via_guard(&mut guard, &text);
                         }
-                        draw_frame(&mut guard, &mut state)?;
-                        state.dirty = false;
+                        // Coalesce burst mouse events (wheel scrolls, drags, hover moves) before
+                        // drawing so rapid scrolling never builds up a frame backlog.
+                        let mut deferred_event: Option<Event> = None;
+                        for _ in 0..64 {
+                            match term_events.next().now_or_never() {
+                                Some(Some(Ok(Event::Mouse(next_mouse)))) => {
+                                    if let AppAction::CopyClipboard(text) =
+                                        state.handle_mouse_event(next_mouse)
+                                    {
+                                        write_clipboard_via_guard(&mut guard, &text);
+                                    }
+                                }
+                                Some(Some(Ok(other))) => {
+                                    deferred_event = Some(other);
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some(Event::Resize(_, _)) = deferred_event {
+                            state.dirty = true;
+                        } else if let Some(Event::FocusGained) = deferred_event {
+                            state.handle_focus_gained();
+                        } else if let Some(Event::Paste(text)) = deferred_event {
+                            state.handle_paste(&text);
+                        } else if let Some(Event::Key(key)) = deferred_event {
+                            match state.handle_key_event(key) {
+                                AppAction::None => {}
+                                AppAction::SubmitPrompt(prompt) => {
+                                    let submission = state
+                                        .take_prompt_submission()
+                                        .unwrap_or_else(|| PromptSubmission::plain(prompt));
+                                    let _ = cmd_tx.send(UiCommand::SubmitPrompt(submission)).await;
+                                }
+                                AppAction::RunShellCommand(command) => {
+                                    let _ = cmd_tx.send(UiCommand::RunShellCommand(command)).await;
+                                }
+                                AppAction::ContinueTurn => {
+                                    let _ = cmd_tx.send(UiCommand::ContinueTurn).await;
+                                }
+                                AppAction::SubmitQuestion(resp) => {
+                                    if let Some(resp_tx) = pending_question_responder.take() {
+                                        let _ = resp_tx.send(resp);
+                                    }
+                                }
+                                AppAction::Compact => {
+                                    let _ = cmd_tx.send(UiCommand::Compact).await;
+                                }
+                                AppAction::CancelTurn => {
+                                    if let Some(resp_tx) = pending_question_responder.take() {
+                                        let _ = resp_tx.send(QuestionResponse::Cancelled);
+                                    }
+                                    if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                                        tok.cancel();
+                                    }
+                                }
+                                AppAction::ClearHistory => {
+                                    let _ = cmd_tx.send(UiCommand::ClearHistory).await;
+                                }
+                                AppAction::OpenSessionsModal => {
+                                    match session_store_ui.list_sessions(&workspace_ui) {
+                                        Ok(items) => state.open_sessions_modal(items),
+                                        Err(err) => {
+                                            state.set_toast(format!("Failed to list sessions: {err}"));
+                                        }
+                                    }
+                                }
+                                AppAction::SwitchSession(id) => {
+                                    let _ = cmd_tx.send(UiCommand::SwitchSession(id)).await;
+                                }
+                                AppAction::DeleteSession(id) => {
+                                    match session_store_ui.delete_session(&workspace_ui, &id) {
+                                        Ok(()) => {
+                                            state.set_toast(format!("Deleted session {id}"));
+                                            if let Ok(items) =
+                                                session_store_ui.list_sessions(&workspace_ui)
+                                            {
+                                                state.refresh_sessions_modal(items);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            state.set_toast(format!("Delete failed: {err}"));
+                                        }
+                                    }
+                                }
+                                AppAction::RefreshModels => {
+                                    let client = Arc::clone(&llm_for_models);
+                                    let tx = models_tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = client
+                                            .list_model_infos()
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(res).await;
+                                    });
+                                }
+                                AppAction::SwitchModel {
+                                    model,
+                                    lookup_metadata,
+                                } => {
+                                    let initial = awaiting_initial_model;
+                                    awaiting_initial_model = false;
+                                    let _ = cmd_tx
+                                        .send(UiCommand::SwitchModel {
+                                            model,
+                                            lookup_metadata,
+                                            initial,
+                                        })
+                                        .await;
+                                }
+                                AppAction::CopyClipboard(text) => {
+                                    write_clipboard_via_guard(&mut guard, &text);
+                                }
+                                AppAction::Redraw => {
+                                    guard.terminal.clear()?;
+                                    state.dirty = true;
+                                }
+                                AppAction::Quit => {
+                                    should_release_broker = true;
+                                    if let Some(resp_tx) = pending_question_responder.take() {
+                                        let _ = resp_tx.send(QuestionResponse::Cancelled);
+                                    }
+                                    if let Some(tok) = cancel_slot.lock().unwrap().as_ref() {
+                                        tok.cancel();
+                                    }
+                                    let _ = cmd_tx.send(UiCommand::Shutdown).await;
+                                    break;
+                                }
+                            }
+                        }
+                        if state.dirty {
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
+                            state.dirty = false;
+                        }
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         state.dirty = true;
-                        draw_frame(&mut guard, &mut state)?;
+                        draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                         state.dirty = false;
                     }
                     Some(Ok(Event::FocusGained)) => {
                         state.handle_focus_gained();
+                        if terminal_size_changed(&guard, last_drawn_size) {
+                            draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
+                            state.dirty = false;
+                        }
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
@@ -892,14 +1077,16 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             }
             _ = render_tick.tick() => {
                 state.expire_toast();
-                if state.dirty {
-                    draw_frame(&mut guard, &mut state)?;
+                if state.dirty || terminal_size_changed(&guard, last_drawn_size) {
+                    draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                     state.dirty = false;
                 }
             }
         }
         sync_terminal_title(&mut guard, &state, &mut last_terminal_title);
-        broker.publish(state.broker_snapshot(&resume_spec));
+        if broker.is_active() {
+            broker.publish(state.broker_snapshot(&resume_spec));
+        }
     }
 
     drop(guard);

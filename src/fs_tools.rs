@@ -423,15 +423,16 @@ impl WorkspaceFsTools {
             };
         }
 
-        let (diff_text, added, removed) = build_unified_diff(&original, &updated, 3, 40);
+        let (llm_diff, added, removed) = build_unified_diff(&original, &updated, 3, 40);
+        let (ui_diff, _, _) = build_unified_diff(&original, &updated, 3, MAX_UI_DIFF_LINES);
         let replaced_n = if args.replace_all { match_count } else { 1 };
         FileToolOutput {
             llm_output: format!(
-                "Edited '{}' ({replaced_n} replacement(s), +{added} -{removed} lines).\n\n```diff\n{diff_text}\n```",
+                "Edited '{}' ({replaced_n} replacement(s), +{added} -{removed} lines).\n\n```diff\n{llm_diff}\n```",
                 args.path
             ),
             summary: format!("edit {} (+{added} -{removed})", args.path),
-            diff_preview: Some(diff_text),
+            diff_preview: Some(ui_diff),
             is_error: false,
         }
     }
@@ -497,8 +498,8 @@ impl WorkspaceFsTools {
 
         let line_count = args.content.lines().count();
         let (diff_text, added, removed) = match &previous {
-            Some(old) => build_unified_diff(old, &args.content, 2, 32),
-            None => build_unified_diff("", &args.content, 0, 24),
+            Some(old) => build_unified_diff(old, &args.content, 2, MAX_UI_DIFF_LINES),
+            None => build_unified_diff("", &args.content, 0, MAX_UI_DIFF_LINES),
         };
         let action = if previous.is_some() { "Updated" } else { "Created" };
         FileToolOutput {
@@ -959,6 +960,9 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
     sample.contains(&0)
 }
+
+/// Maximum unified diff lines retained for expandable TUI diff cards and session logs.
+const MAX_UI_DIFF_LINES: usize = 1000;
 
 fn build_unified_diff(
     old: &str,

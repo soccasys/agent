@@ -352,11 +352,13 @@ mod tests {
 
     #[test]
     fn semantic_block_gaps_group_compact_steps_and_separate_user_turns() {
+        use crate::tui::app::CardDisplayMode;
         let tool = TranscriptBlock::ToolActivity {
             tool_name: "glob".into(),
             summary: "glob *.rs".into(),
             diff_preview: None,
             is_error: false,
+            diff_mode: CardDisplayMode::Preview,
             version: 0,
             cache: BlockRenderCache::default(),
         };
@@ -365,6 +367,7 @@ mod tests {
             summary: "edit src/lib.rs".into(),
             diff_preview: Some("+a".into()),
             is_error: false,
+            diff_mode: CardDisplayMode::Preview,
             version: 0,
             cache: BlockRenderCache::default(),
         };

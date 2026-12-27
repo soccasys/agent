@@ -308,6 +308,11 @@ impl BrokerHandle {
         }
     }
 
+    /// Returns `true` when this handle is connected to a live host broker worker.
+    pub fn is_active(&self) -> bool {
+        self.latest_tx.is_some()
+    }
+
     /// Queue `snapshot` for background delivery if it differs from the last published snapshot.
     pub fn publish(&mut self, snapshot: BrokerSnapshot) {
         let Some(tx) = &self.latest_tx else {

@@ -1557,11 +1557,10 @@ fn load_and_repair_session(
                 }
                 maybe_commit_complete_batch(&mut pending_batch, &mut messages);
             }
-            SessionRecord::ToolBatchImages { mut message } => {
-                let (stripped, blob_warnings) =
-                    hydrate_or_strip_message_images(session_dir, &mut message, vision_enabled);
-                stripped_images += stripped;
-                warnings.extend(blob_warnings);
+            SessionRecord::ToolBatchImages { message } => {
+                // Defer blob hydration/stripping until after all records (including any
+                // `Compacted` checkpoints) have been replayed so superseded pre-compaction
+                // image blobs are never read or base64-encoded from disk.
                 messages.push(message);
             }
             SessionRecord::AssistantFinal { content } => {
@@ -1721,13 +1720,13 @@ fn load_and_repair_session(
         &mut repaired_tool_calls,
     );
 
-    // Ensure no inline image URLs ever leak into a vision-disabled session even if a legacy
-    // record or compacted message contained one.
-    if !vision_enabled {
-        for msg in &mut messages {
-            let (stripped, _) = hydrate_or_strip_message_images(session_dir, msg, false);
-            stripped_images += stripped;
-        }
+    // Hydrate `blob://` sidecar image references (or strip images when vision is disabled)
+    // once over only the surviving post-compaction messages.
+    for msg in &mut messages {
+        let (stripped, blob_warnings) =
+            hydrate_or_strip_message_images(session_dir, msg, vision_enabled);
+        stripped_images += stripped;
+        warnings.extend(blob_warnings);
     }
 
     let interrupted = in_turn || repaired_tool_calls > 0 || truncated_tail;
@@ -2669,6 +2668,35 @@ mod tests {
                 .content_text()
                 .unwrap()
                 .contains("vision is disabled")
+        );
+        drop(_w2);
+
+        // After compaction discards the pre-compaction image message, removing the obsolete blob
+        // file on disk must neither fail nor emit missing-blob warnings / stripped_images counts.
+        let mut w3 = store.open_session(&ws, &id, "sys", true).unwrap().1;
+        w3.append(&SessionRecord::Compacted {
+            compacted_messages: vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("Compacted summary without images."),
+            ],
+            before_messages: 4,
+            summary_chars: 33,
+            automatic: true,
+            timestamp: 1_700_000_020,
+        })
+        .unwrap();
+        drop(w3);
+
+        let blobs_dir = store.session_dir(&ws, &id).unwrap().join("blobs");
+        if blobs_dir.exists() {
+            fs::remove_dir_all(&blobs_dir).unwrap();
+        }
+        let (loaded_post_compact, _w4) = store.open_session(&ws, &id, "sys", true).unwrap();
+        assert_eq!(loaded_post_compact.stripped_images, 0);
+        assert!(
+            loaded_post_compact.warnings.is_empty(),
+            "superseded pre-compaction blobs should not be hydrated: {:?}",
+            loaded_post_compact.warnings
         );
     }
 

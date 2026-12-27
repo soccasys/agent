@@ -32,16 +32,51 @@ fn highlight_assets() -> &'static HighlightAssets {
 }
 
 /// Width- and state-keyed render cache for a single transcript block.
+///
+/// Supports two tiers:
+/// - **Measured (`highlighted = false`):** Fast layout-only render (exact line counts and text,
+///   skipping `syntect` regex highlighting for off-screen code blocks).
+/// - **Highlighted (`highlighted = true`):** Full syntax-highlighted render used for blocks
+///   overlapping the visible viewport. Once highlighted at a given `(width, collapsed, version)`,
+///   subsequent measured queries reuse the highlighted lines without downgrading.
 #[derive(Debug, Default, Clone)]
 pub struct BlockRenderCache {
     width: u16,
     collapsed: bool,
     version: u64,
+    highlighted: bool,
     lines: Vec<Line<'static>>,
 }
 
 impl BlockRenderCache {
+    /// Return cached highlighted lines or render them via `render_fn`.
     pub fn get_or_render<F>(
+        &mut self,
+        width: u16,
+        collapsed: bool,
+        version: u64,
+        render_fn: F,
+    ) -> &[Line<'static>]
+    where
+        F: FnOnce(u16, bool) -> Vec<Line<'static>>,
+    {
+        if self.width != width
+            || self.collapsed != collapsed
+            || self.version != version
+            || !self.highlighted
+        {
+            self.lines = render_fn(width, collapsed);
+            self.width = width;
+            self.collapsed = collapsed;
+            self.version = version;
+            self.highlighted = true;
+        }
+        &self.lines
+    }
+
+    /// Return cached lines (highlighted or measured) if key matches, or compute fast layout-only
+    /// lines via `render_fn` without invoking syntax highlighting for off-screen blocks.
+    pub fn get_or_render_measured<F>(
         &mut self,
         width: u16,
         collapsed: bool,
@@ -56,12 +91,40 @@ impl BlockRenderCache {
             self.width = width;
             self.collapsed = collapsed;
             self.version = version;
+            self.highlighted = false;
         }
         &self.lines
     }
 
+    /// Unified cache lookup selecting either full syntax highlighting (`highlight_code = true`)
+    /// or fast off-screen layout measurement (`highlight_code = false`, preserving any already
+    /// highlighted entry at the same key).
+    pub fn get_or_render_with_highlight<F>(
+        &mut self,
+        width: u16,
+        collapsed: bool,
+        version: u64,
+        highlight_code: bool,
+        render_fn: F,
+    ) -> &[Line<'static>]
+    where
+        F: FnOnce(u16, bool, bool) -> Vec<Line<'static>>,
+    {
+        if highlight_code {
+            self.get_or_render(width, collapsed, version, |w, c| render_fn(w, c, true))
+        } else {
+            self.get_or_render_measured(width, collapsed, version, |w, c| render_fn(w, c, false))
+        }
+    }
+
+    /// Whether the currently cached lines were rendered with full syntax highlighting.
+    pub fn is_highlighted(&self) -> bool {
+        self.width != 0 && self.highlighted
+    }
+
     pub fn invalidate(&mut self) {
         self.width = 0;
+        self.highlighted = false;
     }
 }
 
@@ -110,8 +173,19 @@ pub fn render_markdown(input: &str, width: u16, streaming: bool) -> Vec<Line<'st
 /// Render Markdown text onto an elevated card surface background (`bg`), ensuring every rendered
 /// line is padded to `width` columns and spans without an explicit card background adopt `bg`.
 pub fn render_markdown_on_surface(input: &str, width: usize, bg: Color) -> Vec<Line<'static>> {
+    render_markdown_on_surface_opts(input, width, bg, true)
+}
+
+/// Same as [`render_markdown_on_surface`], allowing callers to skip `syntect` highlighting during
+/// off-screen layout measurement while keeping exact line counts and text.
+pub fn render_markdown_on_surface_opts(
+    input: &str,
+    width: usize,
+    bg: Color,
+    highlight_code: bool,
+) -> Vec<Line<'static>> {
     let width = width.max(10);
-    let rendered = render_markdown(input, width as u16, false);
+    let rendered = render_markdown_with_rail_opts(input, width as u16, 0, false, highlight_code);
     rendered
         .into_iter()
         .map(|line| {
@@ -140,6 +214,18 @@ pub fn render_markdown_with_rail(
     rail_indent: usize,
     streaming: bool,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_rail_opts(input, width, rail_indent, streaming, true)
+}
+
+/// Same as [`render_markdown_with_rail`], with `highlight_code = false` skipping `syntect`
+/// highlighting while preserving identical wrapping and line counts for off-screen layout passes.
+pub fn render_markdown_with_rail_opts(
+    input: &str,
+    width: u16,
+    rail_indent: usize,
+    streaming: bool,
+    highlight_code: bool,
+) -> Vec<Line<'static>> {
     let width = width.max(10) as usize;
     let effective = if streaming {
         stabilize_streaming_markdown(input)
@@ -153,7 +239,7 @@ pub fn render_markdown_with_rail(
     opts.insert(Options::ENABLE_TASKLISTS);
 
     let parser = Parser::new_ext(&effective, opts);
-    let mut renderer = MarkdownRenderer::new(width, rail_indent);
+    let mut renderer = MarkdownRenderer::new(width, rail_indent, highlight_code);
     for event in parser {
         renderer.handle_event(event);
     }
@@ -330,6 +416,7 @@ struct TableState {
 struct MarkdownRenderer {
     width: usize,
     rail_indent: usize,
+    highlight_code: bool,
     lines: Vec<Line<'static>>,
     style_stack: Vec<Style>,
     inline_spans: Vec<Span<'static>>,
@@ -345,10 +432,11 @@ struct MarkdownRenderer {
 }
 
 impl MarkdownRenderer {
-    fn new(width: usize, rail_indent: usize) -> Self {
+    fn new(width: usize, rail_indent: usize, highlight_code: bool) -> Self {
         Self {
             width,
             rail_indent,
+            highlight_code,
             lines: Vec::new(),
             style_stack: vec![Style::default().fg(theme::FG_PRIMARY)],
             inline_spans: Vec::new(),
@@ -702,16 +790,6 @@ impl MarkdownRenderer {
     /// symmetric inner padding (`padding: 1 2`), and no right-side border so mouse selection
     /// copies clean source code.
     fn render_code_block(&mut self, lang: &str, code: &str) {
-        let assets = highlight_assets();
-        let syntax = if lang.is_empty() {
-            assets.syntax_set.find_syntax_plain_text()
-        } else {
-            assets
-                .syntax_set
-                .find_syntax_by_token(lang)
-                .unwrap_or_else(|| assets.syntax_set.find_syntax_plain_text())
-        };
-
         let bg = theme::BG_SURFACE;
         let bar_style = Style::default().fg(theme::FG_DIM).bg(bg);
         let right_pad = self.rail_indent.max(2);
@@ -733,17 +811,31 @@ impl MarkdownRenderer {
             ));
         }
 
-        let mut highlighter = HighlightLines::new(syntax, &assets.theme);
         let code_lines: Vec<&str> = if code.is_empty() {
             vec![""]
         } else {
             code.lines().collect()
         };
 
+        let mut highlighter = if self.highlight_code {
+            let assets = highlight_assets();
+            let syntax = if lang.is_empty() {
+                assets.syntax_set.find_syntax_plain_text()
+            } else {
+                assets
+                    .syntax_set
+                    .find_syntax_by_token(lang)
+                    .unwrap_or_else(|| assets.syntax_set.find_syntax_plain_text())
+            };
+            Some((HighlightLines::new(syntax, &assets.theme), &assets.syntax_set))
+        } else {
+            None
+        };
+
         for raw_line in code_lines {
             let clean_line = sanitize_display_line(raw_line);
-            let highlighted: Vec<Span<'static>> =
-                match highlighter.highlight_line(clean_line.as_ref(), &assets.syntax_set) {
+            let highlighted: Vec<Span<'static>> = if let Some((hl, syntax_set)) = &mut highlighter {
+                match hl.highlight_line(clean_line.as_ref(), syntax_set) {
                     Ok(regions) => regions
                         .into_iter()
                         .map(|(st, txt)| Span::styled(txt.to_string(), syntect_to_ratatui(st, bg)))
@@ -752,7 +844,13 @@ impl MarkdownRenderer {
                         clean_line.into_owned(),
                         Style::default().fg(theme::FG_PRIMARY).bg(bg),
                     )],
-                };
+                }
+            } else {
+                vec![Span::styled(
+                    clean_line.into_owned(),
+                    Style::default().fg(theme::FG_PRIMARY).bg(bg),
+                )]
+            };
 
             let wrapped = wrap_code_spans(highlighted, inner_w, bg);
             for content_spans in wrapped {
@@ -1204,5 +1302,66 @@ mod tests {
                 assert_ne!(span.style.bg, Some(theme::BG_CANVAS));
             }
         }
+    }
+
+    #[test]
+    fn measured_markdown_matches_highlighted_line_counts_and_text_exactly() {
+        let doc = concat!(
+            "# Summary\n\n",
+            "Intro paragraph with **bold**, `inline`, and long wrapping prose.\n\n",
+            "```rust\n",
+            "pub fn compute_extremely_long_identifier_name(alpha: usize, beta: &str) -> Result<String, std::io::Error> {\n",
+            "    // unicode comment: 日本語 café\n",
+            "\tlet x = alpha * 42;\n",
+            "    Ok(format!(\"{beta}:{x}\"))\n",
+            "}\n",
+            "```\n\n",
+            "```python\n",
+            "def greet(name):\n",
+            "    return f'hello {name}'\n",
+            "```\n",
+        );
+
+        for width in [36u16, 60, 80, 120] {
+            let measured = render_markdown_with_rail_opts(doc, width, 2, false, false);
+            let highlighted = render_markdown_with_rail_opts(doc, width, 2, false, true);
+            assert_eq!(
+                measured.len(),
+                highlighted.len(),
+                "line count diverged at width {width}"
+            );
+            for (i, (m, h)) in measured.iter().zip(highlighted.iter()).enumerate() {
+                assert_eq!(
+                    m.to_string(),
+                    h.to_string(),
+                    "line {i} text diverged at width {width}"
+                );
+            }
+        }
+
+        // Cache upgrades from measured -> highlighted without ever downgrading back.
+        let mut cache = BlockRenderCache::default();
+        let mut calls = 0;
+        let _ = cache.get_or_render_with_highlight(80, false, 1, false, |w, _, hl| {
+            calls += 1;
+            render_markdown_with_rail_opts(doc, w, 2, false, hl)
+        });
+        assert!(!cache.is_highlighted());
+        assert_eq!(calls, 1);
+
+        let _ = cache.get_or_render_with_highlight(80, false, 1, true, |w, _, hl| {
+            calls += 1;
+            render_markdown_with_rail_opts(doc, w, 2, false, hl)
+        });
+        assert!(cache.is_highlighted());
+        assert_eq!(calls, 2);
+
+        // Subsequent measured lookup reuses the highlighted entry (no downgrade, no re-render).
+        let _ = cache.get_or_render_with_highlight(80, false, 1, false, |w, _, hl| {
+            calls += 1;
+            render_markdown_with_rail_opts(doc, w, 2, false, hl)
+        });
+        assert!(cache.is_highlighted());
+        assert_eq!(calls, 2);
     }
 }
