@@ -1,0 +1,21 @@
+[package]
+name = "agent-broker"
+version = "0.5.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/soccasys/agent"
+readme = "README.md"
+keywords = ["llm", "agent", "broker", "ipc", "unix-socket"]
+categories = ["asynchronous", "network-programming", "development-tools"]
+description = "Control-plane Unix socket broker server and shared NDJSON wire protocol for driving headless `agent` workers"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

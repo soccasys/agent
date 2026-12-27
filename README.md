@@ -227,6 +227,17 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │       └── release.yml          # Tagged v* builds (Linux x86_64 & aarch64), SHA256SUMS, draft GitHub Release
 ├── Cargo.toml
 ├── LICENSE
+├── crates/
+│   └── agent-broker/            # Reusable lightweight control-plane broker server & shared NDJSON protocol crate
+│       ├── Cargo.toml
+│       ├── README.md
+│       └── src/
+│           ├── lib.rs           # Top-level exports & usage docs
+│           ├── protocol.rs      # Shared wire types (BrokerCommand, WorkerMessage, Question*, StatusKind) & framing
+│           ├── config.rs        # BrokerConfig (socket path, 0600 perms, stale cleanup, timeouts)
+│           ├── error.rs         # Typed BrokerError (SocketInUse, CommandRejected, CommandTimeout, etc.)
+│           ├── events.rs        # BrokerEvent, WorkerSnapshot, PendingQuestion, DisconnectReason
+│           └── server.rs        # ControlBroker, BrokerHandle, WorkerHandle, EventStream & multi-worker registry
 ├── src/
 │   ├── main.rs                  # Pre-Tokio __sandbox_worker dispatch & CLI/TUI bootstrap
 │   ├── lib.rs                   # Library module exports

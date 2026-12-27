@@ -201,11 +201,13 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
     });
 
     let mut worker_state = WorkerState::Idle;
+    let mut active_prompt_id: Option<String> = None;
     let mut active_question: Option<ActiveQuestion> = None;
     let mut last_status: Option<StatusUpdate> = None;
     let mut last_turn_error: Option<String> = None;
     let mut turn_was_cancelled = false;
     let mut err_seq: u64 = 0;
+    let mut cancel_seq: u64 = 0;
     let exit_code: i32;
     let mut release_passive = true;
 
@@ -333,6 +335,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         if let Some(tx) = &control_tx {
                             tx.report_status(
                                 update,
+                                active_prompt_id.clone(),
                                 if session_persisted {
                                     current_session_id.clone()
                                 } else {
@@ -350,6 +353,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                             err_seq += 1;
                             tx.report_turn_error(
                                 format!("err-{err_seq}"),
+                                active_prompt_id.clone(),
                                 err,
                                 if session_persisted {
                                     current_session_id.clone()
@@ -371,6 +375,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                             err_seq += 1;
                             tx.report_turn_error(
                                 format!("err-{err_seq}"),
+                                active_prompt_id.clone(),
                                 msg,
                                 if session_persisted {
                                     current_session_id.clone()
@@ -385,6 +390,18 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         if cfg.log_to_stderr {
                             eprintln!("[agent] Turn cancelled.");
                         }
+                        if let Some(tx) = &control_tx {
+                            cancel_seq += 1;
+                            tx.report_turn_cancelled(
+                                format!("cancel-{cancel_seq}"),
+                                active_prompt_id.clone(),
+                                if session_persisted {
+                                    current_session_id.clone()
+                                } else {
+                                    None
+                                },
+                            );
+                        }
                     }
                     AgentEvent::SessionWarning(warn) => {
                         if cfg.log_to_stderr {
@@ -397,6 +414,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         {
                             tx.clear_question(q.call_id);
                         }
+                        active_prompt_id = None;
                         worker_state = WorkerState::Idle;
                         if let Some(tx) = &control_tx {
                             tx.set_state(
@@ -445,7 +463,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                             None
                         },
                     );
-                    tx.ask_question(req.call_id.clone(), req.questions);
+                    tx.ask_question(req.call_id.clone(), active_prompt_id.clone(), req.questions);
                 }
                 publish_passive(
                     &mut passive_broker,
@@ -485,6 +503,9 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                             continue;
                         }
                         if let Some(tx) = &control_tx {
+                            if let Some(req_id) = id.clone() {
+                                tx.send_command_ack(req_id);
+                            }
                             tx.clear_unacked_outcome();
                             tx.set_state(
                                 WorkerState::Working,
@@ -495,6 +516,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                                 },
                             );
                         }
+                        active_prompt_id = id;
                         worker_state = WorkerState::Working;
                         publish_passive(
                             &mut passive_broker,
@@ -532,6 +554,7 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         }
                         let q = active_question.take().unwrap();
                         if let Some(tx) = &control_tx {
+                            tx.send_command_ack(q.call_id.clone());
                             tx.clear_question(q.call_id);
                             tx.set_state(
                                 WorkerState::Working,
@@ -557,7 +580,12 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         };
                         let _ = q.reply_tx.send(resp);
                     }
-                    BrokerCommand::Cancel { .. } => {
+                    BrokerCommand::Cancel { id } => {
+                        if let Some(tx) = &control_tx
+                            && let Some(req_id) = id
+                        {
+                            tx.send_command_ack(req_id);
+                        }
                         if let Some(q) = active_question.take() {
                             if let Some(tx) = &control_tx {
                                 tx.clear_question(q.call_id);
@@ -566,7 +594,12 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
                         }
                         cancel_active_turn(&active_cancel);
                     }
-                    BrokerCommand::Shutdown { .. } => {
+                    BrokerCommand::Shutdown { id } => {
+                        if let Some(tx) = &control_tx
+                            && let Some(req_id) = id
+                        {
+                            tx.send_command_ack(req_id);
+                        }
                         if let Some(q) = active_question.take() {
                             if let Some(tx) = &control_tx {
                                 tx.clear_question(q.call_id);
@@ -866,20 +899,32 @@ mod tests {
             })
             .unwrap();
 
-        // Expect Working -> Blocked -> AskQuestion.
+        // Expect CommandAck -> Working -> Blocked -> AskQuestion (correlated to p-1).
+        let mut saw_prompt_ack = false;
         let mut saw_question = false;
         while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), broker_out_rx.recv())
             .await
             .expect("timeout waiting for question")
         {
-            if let ControlOutbound::AskQuestion { id, questions } = ev {
-                assert_eq!(id, "q-call-1");
-                assert_eq!(questions.len(), 1);
-                saw_question = true;
-                break;
+            match ev {
+                ControlOutbound::CommandAck { request_id } if request_id == "p-1" => {
+                    saw_prompt_ack = true;
+                }
+                ControlOutbound::AskQuestion {
+                    id,
+                    prompt_id,
+                    questions,
+                } => {
+                    assert_eq!(id, "q-call-1");
+                    assert_eq!(prompt_id.as_deref(), Some("p-1"));
+                    assert_eq!(questions.len(), 1);
+                    saw_question = true;
+                    break;
+                }
+                _ => {}
             }
         }
-        assert!(saw_question);
+        assert!(saw_prompt_ack && saw_question);
 
         // Sending a second prompt while Blocked must be rejected with Busy.
         broker_tx
@@ -901,7 +946,7 @@ mod tests {
             } if rid == "p-busy"
         ));
 
-        // Answer question -> model calls status_update -> worker yields to Idle.
+        // Answer question -> CommandAck -> model calls status_update -> worker yields to Idle.
         broker_tx
             .send(BrokerCommand::QuestionAnswer {
                 id: "q-call-1".into(),
@@ -915,6 +960,7 @@ mod tests {
             })
             .unwrap();
 
+        let mut saw_answer_ack = false;
         let mut saw_status = false;
         let mut saw_idle_after_status = false;
         while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), broker_out_rx.recv())
@@ -922,8 +968,14 @@ mod tests {
             .expect("timeout waiting for status_update + idle")
         {
             match ev {
-                ControlOutbound::ReportStatus { update, .. } => {
+                ControlOutbound::CommandAck { request_id } if request_id == "q-call-1" => {
+                    saw_answer_ack = true;
+                }
+                ControlOutbound::ReportStatus {
+                    update, prompt_id, ..
+                } => {
                     assert_eq!(update.id, "su-call-1");
+                    assert_eq!(prompt_id.as_deref(), Some("p-1"));
                     assert_eq!(update.status, StatusKind::Completed);
                     assert_eq!(update.message, "Deployed to staging.");
                     saw_status = true;
@@ -938,7 +990,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_status && saw_idle_after_status);
+        assert!(saw_answer_ack && saw_status && saw_idle_after_status);
 
         // Both `question` and `status_update` must have been exposed to the LLM.
         let tools = llm.seen_tool_names();
@@ -981,29 +1033,37 @@ mod tests {
             }
         }
 
-        // Send Cancel -> worker aborts question and returns to Idle cleanly.
+        // Send Cancel -> worker ACKs cancel, emits ReportTurnCancelled, and returns to Idle cleanly.
         broker_tx
             .send(BrokerCommand::Cancel {
                 id: Some("c-1".into()),
             })
             .unwrap();
+        let mut saw_cancel_ack = false;
+        let mut saw_turn_cancelled = false;
         let mut back_to_idle = false;
         while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), broker_out_rx.recv())
             .await
             .unwrap()
         {
-            if matches!(
-                ev,
+            match ev {
+                ControlOutbound::CommandAck { request_id } if request_id == "c-1" => {
+                    saw_cancel_ack = true;
+                }
+                ControlOutbound::ReportTurnCancelled { .. } => {
+                    saw_turn_cancelled = true;
+                }
                 ControlOutbound::UpdateState {
                     state: WorkerState::Idle,
                     ..
+                } => {
+                    back_to_idle = true;
+                    break;
                 }
-            ) {
-                back_to_idle = true;
-                break;
+                _ => {}
             }
         }
-        assert!(back_to_idle);
+        assert!(saw_cancel_ack && saw_turn_cancelled && back_to_idle);
 
         broker_tx
             .send(BrokerCommand::Shutdown { id: None })

@@ -3,132 +3,34 @@
 //! Distinct from passive lifecycle observer brokers ([`super::AgentBroker`] / [`super::herdr`]),
 //! a control-plane broker actively drives a `--non-interactive` worker: submitting prompts,
 //! answering blocking `question` calls, cancelling in-flight turns, acknowledging turn-ending
-//! `status_update` / `turn_error` reports, and requesting clean shutdown.
+//! `status_update` / `turn_error` / `turn_cancelled` reports, and requesting clean shutdown.
 //!
-//! Wire format: newline-delimited UTF-8 JSON (`\n` terminated, max 1 MiB per frame) over a
-//! persistent Unix domain socket.
+//! Wire format and message schemas live in [`agent_broker::protocol`] so both the worker client
+//! and broker-side server share a single source of truth.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::question::{QuestionAnswer, QuestionItem};
-use crate::status::{StatusKind, StatusUpdate};
+pub use agent_broker::protocol::{
+    BrokerCommand, CONTROL_PROTOCOL_VERSION, CommandErrorCode, LineRead, MAX_CONTROL_LINE_BYTES,
+    WorkerMessage, WorkerState, extract_request_id, read_bounded_line, write_ndjson,
+};
 
-/// Current control-plane NDJSON wire protocol version.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
-
-/// Maximum inbound/outbound NDJSON frame size (1 MiB, ample for rich Markdown question contexts).
-pub const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+use crate::question::QuestionItem;
+use crate::status::StatusUpdate;
 
 /// Initial reconnect backoff after an unexpected Unix socket drop.
 pub const DEFAULT_INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Maximum reconnect backoff cap.
 pub const DEFAULT_MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
-
-/// Coarse worker lifecycle state reported over the control-plane protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkerState {
-    Idle,
-    Working,
-    Blocked,
-}
-
-/// Structured error codes returned in [`WorkerMessage::CommandError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandErrorCode {
-    Busy,
-    InvalidCommand,
-    NoActiveQuestion,
-}
-
-/// Inbound command sent from the control-plane broker to the headless worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum BrokerCommand {
-    Prompt {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        prompt: String,
-    },
-    QuestionAnswer {
-        id: String,
-        #[serde(default)]
-        answers: Vec<QuestionAnswer>,
-        #[serde(default)]
-        dismissed: bool,
-    },
-    Cancel {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-    },
-    Shutdown {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-    },
-    Ack {
-        id: String,
-    },
-}
-
-/// Outbound message sent from the headless worker to the control-plane broker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkerMessage {
-    Hello {
-        protocol_version: u32,
-        worker_id: String,
-        pid: u32,
-        workspace: PathBuf,
-        model: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        state: WorkerState,
-        seq: u64,
-    },
-    State {
-        seq: u64,
-        state: WorkerState,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-    Question {
-        seq: u64,
-        id: String,
-        questions: Vec<QuestionItem>,
-    },
-    StatusUpdate {
-        seq: u64,
-        id: String,
-        status: StatusKind,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-    TurnError {
-        seq: u64,
-        id: String,
-        error: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-    CommandError {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
-        code: CommandErrorCode,
-        message: String,
-    },
-}
 
 /// Static worker identity announced in [`WorkerMessage::Hello`] on initial connect and reconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +41,7 @@ pub struct WorkerIdentity {
     pub model: String,
 }
 
-/// Configuration for [`UnixControlBroker`].
+/// Configuration for [`ControlBrokerClient::connect_unix`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixControlConfig {
     pub socket_path: PathBuf,
@@ -172,6 +74,7 @@ pub enum ControlOutbound {
     },
     AskQuestion {
         id: String,
+        prompt_id: Option<String>,
         questions: Vec<QuestionItem>,
     },
     ClearQuestion {
@@ -179,12 +82,22 @@ pub enum ControlOutbound {
     },
     ReportStatus {
         update: StatusUpdate,
+        prompt_id: Option<String>,
         session_id: Option<String>,
     },
     ReportTurnError {
         id: String,
+        prompt_id: Option<String>,
         error: String,
         session_id: Option<String>,
+    },
+    ReportTurnCancelled {
+        id: String,
+        prompt_id: Option<String>,
+        session_id: Option<String>,
+    },
+    CommandAck {
+        request_id: String,
     },
     CommandError {
         request_id: Option<String>,
@@ -210,28 +123,66 @@ impl ControlBrokerSender {
         let _ = self.tx.send(ControlOutbound::UpdateSession { session_id });
     }
 
-    pub fn ask_question(&self, id: String, questions: Vec<QuestionItem>) {
-        let _ = self
-            .tx
-            .send(ControlOutbound::AskQuestion { id, questions });
+    pub fn ask_question(
+        &self,
+        id: String,
+        prompt_id: Option<String>,
+        questions: Vec<QuestionItem>,
+    ) {
+        let _ = self.tx.send(ControlOutbound::AskQuestion {
+            id,
+            prompt_id,
+            questions,
+        });
     }
 
     pub fn clear_question(&self, id: String) {
         let _ = self.tx.send(ControlOutbound::ClearQuestion { id });
     }
 
-    pub fn report_status(&self, update: StatusUpdate, session_id: Option<String>) {
-        let _ = self
-            .tx
-            .send(ControlOutbound::ReportStatus { update, session_id });
+    pub fn report_status(
+        &self,
+        update: StatusUpdate,
+        prompt_id: Option<String>,
+        session_id: Option<String>,
+    ) {
+        let _ = self.tx.send(ControlOutbound::ReportStatus {
+            update,
+            prompt_id,
+            session_id,
+        });
     }
 
-    pub fn report_turn_error(&self, id: String, error: String, session_id: Option<String>) {
+    pub fn report_turn_error(
+        &self,
+        id: String,
+        prompt_id: Option<String>,
+        error: String,
+        session_id: Option<String>,
+    ) {
         let _ = self.tx.send(ControlOutbound::ReportTurnError {
             id,
+            prompt_id,
             error,
             session_id,
         });
+    }
+
+    pub fn report_turn_cancelled(
+        &self,
+        id: String,
+        prompt_id: Option<String>,
+        session_id: Option<String>,
+    ) {
+        let _ = self.tx.send(ControlOutbound::ReportTurnCancelled {
+            id,
+            prompt_id,
+            session_id,
+        });
+    }
+
+    pub fn send_command_ack(&self, request_id: String) {
+        let _ = self.tx.send(ControlOutbound::CommandAck { request_id });
     }
 
     pub fn send_command_error(
@@ -367,11 +318,17 @@ impl Drop for ControlBrokerGuard {
     }
 }
 
+struct PendingQuestionState {
+    id: String,
+    prompt_id: Option<String>,
+    questions: Vec<QuestionItem>,
+}
+
 struct ConnectionState {
     identity: WorkerIdentity,
     state: WorkerState,
     session_id: Option<String>,
-    pending_question: Option<(String, Vec<QuestionItem>)>,
+    pending_question: Option<PendingQuestionState>,
     unacked_outcome: Option<(String, WorkerMessage)>,
     seq: AtomicU64,
 }
@@ -472,11 +429,12 @@ async fn run_unix_control_loop(
 
         // 1. Handshake + idempotent replay of any pending question or unacked turn-end outcome.
         let mut init_msgs = vec![conn_state.build_hello()];
-        if let Some((q_id, questions)) = &conn_state.pending_question {
+        if let Some(pending_q) = &conn_state.pending_question {
             init_msgs.push(WorkerMessage::Question {
                 seq: conn_state.next_seq(),
-                id: q_id.clone(),
-                questions: questions.clone(),
+                id: pending_q.id.clone(),
+                prompt_id: pending_q.prompt_id.clone(),
+                questions: pending_q.questions.clone(),
             });
         }
         if let Some((_, outcome)) = &conn_state.unacked_outcome {
@@ -557,10 +515,6 @@ async fn run_unix_control_loop(
                                     }
                                 }
                                 Ok(cmd) => {
-                                    if matches!(cmd, BrokerCommand::Prompt { .. }) {
-                                        // Starting a new prompt implicitly acknowledges any prior turn outcome.
-                                        conn_state.unacked_outcome = None;
-                                    }
                                     if cmd_tx.send(cmd).is_err() {
                                         return;
                                     }
@@ -628,11 +582,20 @@ fn apply_outbound(state: &mut ConnectionState, op: ControlOutbound) -> Option<Wo
                 session_id: state.session_id.clone(),
             })
         }
-        ControlOutbound::AskQuestion { id, questions } => {
-            state.pending_question = Some((id.clone(), questions.clone()));
+        ControlOutbound::AskQuestion {
+            id,
+            prompt_id,
+            questions,
+        } => {
+            state.pending_question = Some(PendingQuestionState {
+                id: id.clone(),
+                prompt_id: prompt_id.clone(),
+                questions: questions.clone(),
+            });
             Some(WorkerMessage::Question {
                 seq: state.next_seq(),
                 id,
+                prompt_id,
                 questions,
             })
         }
@@ -640,19 +603,24 @@ fn apply_outbound(state: &mut ConnectionState, op: ControlOutbound) -> Option<Wo
             if state
                 .pending_question
                 .as_ref()
-                .is_some_and(|(qid, _)| qid == &id)
+                .is_some_and(|pending| pending.id == id)
             {
                 state.pending_question = None;
             }
             None
         }
-        ControlOutbound::ReportStatus { update, session_id } => {
+        ControlOutbound::ReportStatus {
+            update,
+            prompt_id,
+            session_id,
+        } => {
             if session_id.is_some() {
                 state.session_id = session_id;
             }
             let msg = WorkerMessage::StatusUpdate {
                 seq: state.next_seq(),
                 id: update.id.clone(),
+                prompt_id,
                 status: update.status,
                 message: update.message,
                 session_id: state.session_id.clone(),
@@ -662,6 +630,7 @@ fn apply_outbound(state: &mut ConnectionState, op: ControlOutbound) -> Option<Wo
         }
         ControlOutbound::ReportTurnError {
             id,
+            prompt_id,
             error,
             session_id,
         } => {
@@ -671,12 +640,31 @@ fn apply_outbound(state: &mut ConnectionState, op: ControlOutbound) -> Option<Wo
             let msg = WorkerMessage::TurnError {
                 seq: state.next_seq(),
                 id: id.clone(),
+                prompt_id,
                 error,
                 session_id: state.session_id.clone(),
             };
             state.unacked_outcome = Some((id, msg.clone()));
             Some(msg)
         }
+        ControlOutbound::ReportTurnCancelled {
+            id,
+            prompt_id,
+            session_id,
+        } => {
+            if session_id.is_some() {
+                state.session_id = session_id;
+            }
+            let msg = WorkerMessage::TurnCancelled {
+                seq: state.next_seq(),
+                id: id.clone(),
+                prompt_id,
+                session_id: state.session_id.clone(),
+            };
+            state.unacked_outcome = Some((id, msg.clone()));
+            Some(msg)
+        }
+        ControlOutbound::CommandAck { request_id } => Some(WorkerMessage::CommandAck { request_id }),
         ControlOutbound::CommandError {
             request_id,
             code,
@@ -693,58 +681,11 @@ fn apply_outbound(state: &mut ConnectionState, op: ControlOutbound) -> Option<Wo
     }
 }
 
-async fn write_ndjson<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    msg: &WorkerMessage,
-) -> std::io::Result<()> {
-    let mut payload = serde_json::to_vec(msg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    payload.push(b'\n');
-    writer.write_all(&payload).await?;
-    writer.flush().await
-}
-
-enum LineRead {
-    Line(String),
-    TooLong,
-    Eof,
-}
-
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-) -> std::io::Result<LineRead> {
-    buf.clear();
-    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
-    let n = limited.read_until(b'\n', buf).await?;
-    if n == 0 {
-        return Ok(LineRead::Eof);
-    }
-    if buf.len() > max_bytes {
-        // Drain the rest of the oversized line so subsequent commands stay framed cleanly.
-        let mut discard = Vec::new();
-        while !buf.ends_with(b"\n") {
-            discard.clear();
-            let more = reader.read_until(b'\n', &mut discard).await?;
-            if more == 0 || discard.ends_with(b"\n") {
-                break;
-            }
-        }
-        return Ok(LineRead::TooLong);
-    }
-    Ok(LineRead::Line(String::from_utf8_lossy(buf).into_owned()))
-}
-
-fn extract_request_id(raw: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|v| v.get("id")?.as_str().map(String::from))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::StatusKind;
+    use tokio::io::AsyncBufReadExt;
     use tokio::net::UnixListener;
 
     fn test_identity() -> WorkerIdentity {
@@ -767,10 +708,7 @@ mod tests {
     }
 
     async fn write_cmd<W: AsyncWriteExt + Unpin>(writer: &mut W, cmd: &BrokerCommand) {
-        let mut bytes = serde_json::to_vec(cmd).unwrap();
-        bytes.push(b'\n');
-        writer.write_all(&bytes).await.unwrap();
-        writer.flush().await.unwrap();
+        write_ndjson(writer, cmd).await.unwrap();
     }
 
     #[tokio::test]
@@ -869,11 +807,12 @@ mod tests {
             }
         );
 
-        // Worker transitions to Blocked and asks a question.
+        // Worker transitions to Blocked and asks a question (carrying prompt_id).
         sender.set_state(WorkerState::Blocked, Some("sess-1".into()));
         let _ = read_msg(&mut reader1).await;
         sender.ask_question(
             "q-1".into(),
+            Some("p-1".into()),
             vec![QuestionItem {
                 header: "Mode".into(),
                 context: None,
@@ -884,7 +823,14 @@ mod tests {
             }],
         );
         let q_msg = read_msg(&mut reader1).await;
-        assert!(matches!(q_msg, WorkerMessage::Question { ref id, .. } if id == "q-1"));
+        assert!(matches!(
+            q_msg,
+            WorkerMessage::Question {
+                ref id,
+                prompt_id: Some(ref pid),
+                ..
+            } if id == "q-1" && pid == "p-1"
+        ));
 
         // Broker crashes / drops socket before answering q-1!
         drop(reader1);
@@ -909,7 +855,11 @@ mod tests {
         let replayed_q = read_msg(&mut reader2).await;
         assert!(matches!(
             replayed_q,
-            WorkerMessage::Question { ref id, .. } if id == "q-1"
+            WorkerMessage::Question {
+                ref id,
+                prompt_id: Some(ref pid),
+                ..
+            } if id == "q-1" && pid == "p-1"
         ));
 
         // Clear question, emit unacked status_update, then drop socket BEFORE acking!
@@ -922,6 +872,7 @@ mod tests {
                 status: StatusKind::Completed,
                 message: "All green".into(),
             },
+            Some("p-1".into()),
             Some("sess-1".into()),
         );
         let su_msg = read_msg(&mut reader2).await;
@@ -929,9 +880,10 @@ mod tests {
             su_msg,
             WorkerMessage::StatusUpdate {
                 ref id,
+                prompt_id: Some(ref pid),
                 status: StatusKind::Completed,
                 ..
-            } if id == "su-1"
+            } if id == "su-1" && pid == "p-1"
         ));
         drop(reader2);
         drop(w2);
@@ -947,7 +899,11 @@ mod tests {
         let replayed_su = read_msg(&mut reader3).await;
         assert!(matches!(
             replayed_su,
-            WorkerMessage::StatusUpdate { ref id, .. } if id == "su-1"
+            WorkerMessage::StatusUpdate {
+                ref id,
+                prompt_id: Some(ref pid),
+                ..
+            } if id == "su-1" && pid == "p-1"
         ));
 
         write_cmd(&mut w3, &BrokerCommand::Ack { id: "su-1".into() }).await;

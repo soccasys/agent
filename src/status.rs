@@ -1,34 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub use agent_broker::protocol::StatusKind;
+
 use crate::llm::{ToolDefinition, ToolFunctionDef};
 
 /// Default consecutive plain-text stop nudges before failing a non-interactive turn.
 pub const DEFAULT_IDLE_NUDGE_LIMIT: usize = 5;
-
-/// Semantic outcome reported by the model via `status_update` in non-interactive mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StatusKind {
-    Completed,
-    Blocked,
-    Failed,
-}
-
-impl StatusKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Blocked => "blocked",
-            Self::Failed => "failed",
-        }
-    }
-
-    /// Whether this status corresponds to a successful one-shot exit code (`0`).
-    pub fn is_success(self) -> bool {
-        matches!(self, Self::Completed)
-    }
-}
 
 /// JSON arguments parsed from the `status_update` tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -346,20 +346,23 @@ To integrate cleanly with terminal workspace managers and future agent container
 ### 8.5 Non-Interactive Mode, Control-Plane Broker & Read-Only Session Follower (`src/headless.rs`, `src/broker/control.rs`, `src/tui/follow.rs`)
 
 - **Passive Observer vs Control-Plane Separation:** `HerdrBroker` (`HERDR_ENV=1`) remains a passive lifecycle observer and never activates the non-interactive worker loop or `question` tool. Active control-plane orchestration is opted into explicitly via `--broker-socket <PATH>`, `AGENT_BROKER_SOCKET`, or `[broker].socket` (only active under `--non-interactive`).
-- **Control-Plane NDJSON Wire Protocol (`src/broker/control.rs`, `CONTROL_PROTOCOL_VERSION = 1`, max 1 MiB/line over persistent Unix socket):**
+- **Control-Plane NDJSON Wire Protocol (`crates/agent-broker` & `src/broker/control.rs`, `CONTROL_PROTOCOL_VERSION = 1`, max 1 MiB/line over persistent Unix socket):**
+  - **Shared Workspace Crate (`agent-broker` at `crates/agent-broker/`):** Owns the canonical wire protocol (`agent_broker::protocol`), NDJSON framing helpers, and the broker-side server (`ControlBroker`, `BrokerHandle`, `WorkerHandle`, `EventStream`, `BrokerConfig`, `BrokerEvent`, `BrokerError`) with zero TUI/LLM/sandbox dependencies. Tracks workers across disconnects (`Connected` / `Disconnected` + `forget_worker`), replaces stale sockets on same-PID reconnect while rejecting cross-PID `worker_id` collisions, flags in-process reconnect replays via `replayed: bool` while leaving `ack(id)` explicit for durable callers, and safely cleans stale Unix sockets on bind.
   - **Worker -> Broker (`WorkerMessage`, tagged by `"type"`):**
     - `hello`: `{ protocol_version, worker_id, pid, workspace, model, session_id?, state, seq }` (sent immediately on initial connect and every reconnect).
     - `state`: `{ seq, state: "idle" | "working" | "blocked", session_id? }`.
-    - `question`: `{ seq, id, questions: [QuestionItem] }` (blocks until answered/dismissed/cancelled; re-sent idempotently on reconnect).
-    - `status_update`: `{ seq, id, status: "completed" | "blocked" | "failed", message, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded by a new `prompt`).
-    - `turn_error`: `{ seq, id, error, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded).
+    - `question`: `{ seq, id, prompt_id?, questions: [QuestionItem] }` (blocks until answered/dismissed/cancelled; re-sent idempotently on reconnect).
+    - `status_update`: `{ seq, id, prompt_id?, status: "completed" | "blocked" | "failed", message, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded by a new accepted `prompt`).
+    - `turn_error`: `{ seq, id, prompt_id?, error, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded).
+    - `turn_cancelled`: `{ seq, id, prompt_id?, session_id? }` (buffered & re-sent on reconnect until `ack`ed or superseded).
+    - `command_ack`: `{ request_id }` (positive acceptance confirmation for `prompt`, `question_answer`, `cancel`, and `shutdown` carrying a request ID).
     - `command_error`: `{ request_id?, code: "busy" | "invalid_command" | "no_active_question", message }`.
   - **Broker -> Worker (`BrokerCommand`, tagged by `"type"`):**
     - `prompt`: `{ id?, prompt }` (rejected immediately with `busy` if not `idle`).
     - `question_answer`: `{ id, answers?, dismissed? }` (resolves matching active `question`, or returns `no_active_question`).
-    - `cancel`: `{ id? }` (cancels active turn/tool/question via `CancellationToken` and returns to `idle`).
-    - `ack`: `{ id }` (clears buffered `status_update` / `turn_error` redelivery state).
-    - `shutdown`: `{ id? }` (aborts any active turn, flushes JSONL session cleanly, exits `0`).
+    - `cancel`: `{ id? }` (cancels active turn/tool/question via `CancellationToken`, emits `turn_cancelled`, and returns to `idle`).
+    - `ack`: `{ id }` (clears buffered `status_update` / `turn_error` / `turn_cancelled` redelivery state).
+    - `shutdown`: `{ id? }` (acknowledges, aborts any active turn, flushes JSONL session cleanly, exits `0`).
 - **Headless Turn State Machine (`src/headless.rs`, `src/agent.rs`, `src/status.rs`):**
   - Exposes `status_update` exclusively in `--non-interactive` mode (always turn-ending, persisted as `SessionRecord::ToolStatusUpdateFinished`) and exposes `question` only when a control-plane broker is attached (`BrokerQuestionPrompter`).
   - Plain-text responses without tool calls trigger a consecutive idle stop-nudge (capped at `DEFAULT_IDLE_NUDGE_LIMIT = 5`, reset on any tool call or new turn), failing with `TurnError` upon exhaustion.

@@ -3,50 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+pub use agent_broker::protocol::{QuestionAnswer, QuestionItem, QuestionOption};
+
 use crate::llm::{ToolDefinition, ToolFunctionDef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionArgs {
     pub questions: Vec<QuestionItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionItem {
-    /// Very short tab label (recommended max 30 chars).
-    pub header: String,
-    /// Optional self-contained Markdown context (findings, trade-offs, snippets) shown above the question.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    /// Complete question presented to the user.
-    pub question: String,
-    /// Optional structured choices. Omit or pass empty for open-ended free-text questions.
-    /// When non-empty, a free-form "Type your own answer" choice is appended automatically.
-    #[serde(default)]
-    pub options: Vec<QuestionOption>,
-    /// Optional hint displayed in the free-text box for open-ended questions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
-    /// When true (and `options` is non-empty), allow selecting more than one choice.
-    #[serde(default)]
-    pub multiple: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionOption {
-    /// Concise display label (1–5 words).
-    pub label: String,
-    /// Explanation of the choice.
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnswer {
-    pub header: String,
-    /// Optional self-contained Markdown context preserved for transcript rendering and session replay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    pub question: String,
-    pub selected: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

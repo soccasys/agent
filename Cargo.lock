@@ -12,6 +12,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "agent"
 version = "0.5.0"
 dependencies = [
+ "agent-broker",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -38,6 +39,18 @@ dependencies = [
  "tokio-util",
  "toml",
  "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "agent-broker"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
