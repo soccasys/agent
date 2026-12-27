@@ -2274,6 +2274,7 @@ fn live_step_usage_compaction_reset_and_explore_subagent_telemetry_render_accura
         before_messages: 12,
         summary_chars: 400,
         automatic: false,
+        message: "## Session Summary\n\nSummary body.".into(),
     });
     assert!(state.telemetry.is_none());
     terminal.draw(|f| render::draw(f, &mut state)).unwrap();
@@ -2318,6 +2319,7 @@ fn compaction_in_progress_indicator_renders_for_manual_and_auto_compaction() {
         before_messages: 10,
         summary_chars: 300,
         automatic: false,
+        message: "## Session Summary\n\nManual summary.".into(),
     });
     state.apply_agent_event(AgentEvent::TurnFinished);
     assert_eq!(state.status, AgentUiStatus::Idle);
@@ -2363,6 +2365,7 @@ fn compaction_in_progress_indicator_renders_for_manual_and_auto_compaction() {
         before_messages: 14,
         summary_chars: 500,
         automatic: true,
+        message: "## Session Summary\n\nAuto summary.".into(),
     });
     assert_eq!(state.status, AgentUiStatus::Thinking);
 }
@@ -3316,4 +3319,184 @@ fn learn_mode_shortcut_in_sessions_tui_and_lesson_diff_card_rendering() {
     assert!(frame.contains("lesson"), "{frame}");
     assert!(frame.contains("xterm-mouse.md"), "{frame}");
     assert!(frame.contains("+name: \"XTerm Mouse\""), "{frame}");
+}
+
+#[test]
+fn compaction_result_starts_collapsed_and_expands_on_click_across_live_resume_and_follow() {
+    use agent::llm::ChatMessage;
+    use agent::session::{LoadedSession, SessionRecord, TranscriptSnapshot};
+
+    let handoff = "[Context compacted — prior conversation history was summarized to stay within context limits]\n\n\
+## Session Summary\n\n\
+- Updated `src/tui/app.rs` for collapsible compaction cards.\n\
+- Verified `cargo test` passes.\n\n\
+## Previously Loaded Skills\n\n\
+- `rust-tui` (Rust TUI)\n\n\
+Continue cleanly from this state without repeating already-completed work.";
+
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+    state.apply_agent_event(AgentEvent::ContextCompacted {
+        before_messages: 18,
+        summary_chars: 210,
+        automatic: false,
+        message: handoff.into(),
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let initial = buffer_text(&terminal);
+    assert!(
+        initial.contains("▸ Compacted conversation context (18 messages -> 210 char summary)."),
+        "collapsed header missing:\n{initial}"
+    );
+    assert!(initial.contains("click to view"), "{initial}");
+    assert!(
+        !initial.contains("Session Summary") && !initial.contains("Updated src/tui/app.rs"),
+        "compaction body must stay hidden by default:\n{initial}"
+    );
+
+    // Ctrl+O is dedicated to tool/diff/explore cards and must not expand compaction blocks.
+    state.handle_key_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let after_ctrl_o = buffer_text(&terminal);
+    assert!(
+        !after_ctrl_o.contains("Session Summary"),
+        "Ctrl+O must not expand compaction blocks:\n{after_ctrl_o}"
+    );
+
+    let click_row = |state: &mut AppState, term: &mut Terminal<TestBackend>, needle: &str| {
+        term.draw(|f| render::draw(f, state)).unwrap();
+        let rect = state.transcript_rect;
+        let text = buffer_text(term);
+        let row = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(needle))
+            .map(|(idx, _)| idx as u16)
+            .unwrap_or_else(|| panic!("expected '{needle}' in frame:\n{text}"));
+        let col = rect.x + 4;
+        state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        state.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        term.draw(|f| render::draw(f, state)).unwrap();
+    };
+
+    // Single-clicking the collapsed compaction row expands the full compacted message inline.
+    click_row(&mut state, &mut terminal, "Compacted conversation context");
+    let expanded = buffer_text(&terminal);
+    assert!(
+        expanded.contains("▾ Compacted conversation context (18 messages -> 210 char summary)."),
+        "expanded header missing:\n{expanded}"
+    );
+    assert!(expanded.contains("Session Summary"), "{expanded}");
+    assert!(expanded.contains("src/tui/app.rs"), "{expanded}");
+    assert!(expanded.contains("Previously Loaded Skills"), "{expanded}");
+    assert!(expanded.contains("rust-tui"), "{expanded}");
+    assert!(expanded.contains("▾ click to collapse"), "{expanded}");
+
+    // Drag-selecting text inside the expanded card copies it cleanly without collapsing.
+    let body_row = expanded
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("src/tui/app.rs"))
+        .map(|(idx, _)| idx as u16)
+        .unwrap();
+    let line_str = expanded.lines().nth(body_row as usize).unwrap();
+    let byte_idx = line_str.find("src/tui/app.rs").unwrap();
+    let col = unicode_width::UnicodeWidthStr::width(&line_str[..byte_idx]) as u16;
+    state.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), col, body_row));
+    state.handle_mouse_event(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col + 13,
+        body_row,
+    ));
+    let copied = state.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        col + 13,
+        body_row,
+    ));
+    assert_eq!(copied, AppAction::CopyClipboard("src/tui/app.rs".into()));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(
+        buffer_text(&terminal).contains("Session Summary"),
+        "drag-selecting inside expanded compaction card must not collapse it"
+    );
+
+    // Narrow viewport renders both expanded and collapsed states without panicking.
+    let mut narrow = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    narrow.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Clicking anywhere on the expanded compaction card collapses it back cleanly.
+    click_row(&mut state, &mut terminal, "Session Summary");
+    let collapsed_again = buffer_text(&terminal);
+    assert!(collapsed_again.contains("▸ Compacted conversation context"), "{collapsed_again}");
+    assert!(!collapsed_again.contains("Session Summary"), "{collapsed_again}");
+
+    // Resumed session (`TranscriptSnapshot::Compacted`) starts collapsed and expands on click.
+    let loaded = LoadedSession {
+        id: "20261227-140000-aabbcc".into(),
+        workspace: std::path::PathBuf::from("/tmp/ws"),
+        saved_model: "qwen3".into(),
+        created_at: 1_700_000_000,
+        messages: Vec::new(),
+        transcript: vec![TranscriptSnapshot::Compacted {
+            before_messages: 22,
+            summary_chars: 350,
+            automatic: true,
+            message: "## Session Summary\n\nRestored compaction payload.".into(),
+        }],
+        last_usage: None,
+        last_prompt_tokens: 0,
+        pending_shell_context: Vec::new(),
+        title: None,
+        title_manually_set: false,
+        user_turn_count: 1,
+        interrupted: false,
+        can_continue: false,
+        repaired_tool_calls: 0,
+        stripped_images: 0,
+        warnings: Vec::new(),
+    };
+    state.restore_session(&loaded);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let restored = buffer_text(&terminal);
+    assert!(
+        restored.contains("▸ Auto-compacted conversation context (22 messages -> 350 char summary)."),
+        "{restored}"
+    );
+    assert!(!restored.contains("Restored compaction payload."), "{restored}");
+    click_row(&mut state, &mut terminal, "Auto-compacted conversation context");
+    assert!(buffer_text(&terminal).contains("Restored compaction payload."));
+
+    // Live-tail replay (`SessionRecord::Compacted`) also starts collapsed and expands on click.
+    let mut follower = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+    follower.apply_session_record(SessionRecord::Compacted {
+        compacted_messages: vec![
+            ChatMessage::system("sys prompt"),
+            ChatMessage::user("## Session Summary\n\nFollowed compaction payload."),
+        ],
+        before_messages: 9,
+        summary_chars: 120,
+        automatic: false,
+        timestamp: 1_700_000_010,
+    });
+    terminal.draw(|f| render::draw(f, &mut follower)).unwrap();
+    let followed = buffer_text(&terminal);
+    assert!(followed.contains("▸ Compacted conversation context (9 messages -> 120 char summary)."));
+    assert!(!followed.contains("Followed compaction payload."));
+    click_row(&mut follower, &mut terminal, "Compacted conversation context");
+    let followed_expanded = buffer_text(&terminal);
+    assert!(followed_expanded.contains("Followed compaction payload."));
+    assert!(!followed_expanded.contains("sys prompt"));
 }

@@ -448,6 +448,12 @@ pub enum TranscriptSnapshot {
         kind: SessionNoticeKind,
         text: String,
     },
+    Compacted {
+        before_messages: usize,
+        summary_chars: usize,
+        automatic: bool,
+        message: String,
+    },
     StatusUpdate {
         status: StatusKind,
         message: String,
@@ -1686,16 +1692,12 @@ fn load_and_repair_session(
                 pending_shell_context.clear();
                 last_prompt_tokens = 0;
                 last_usage = None;
-                let kind_label = if automatic {
-                    "Auto-compacted"
-                } else {
-                    "Compacted"
-                };
-                transcript.push(TranscriptSnapshot::Notice {
-                    kind: SessionNoticeKind::Info,
-                    text: format!(
-                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
-                    ),
+                let message = crate::compaction::extract_compacted_message(&messages);
+                transcript.push(TranscriptSnapshot::Compacted {
+                    before_messages,
+                    summary_chars,
+                    automatic,
+                    message,
                 });
             }
             SessionRecord::LoopGuardWarning {
@@ -2862,7 +2864,12 @@ mod tests {
         ));
         assert!(matches!(
             &loaded.transcript[2],
-            TranscriptSnapshot::Notice { kind: SessionNoticeKind::Info, .. }
+            TranscriptSnapshot::Compacted {
+                before_messages: 3,
+                summary_chars: 28,
+                automatic: false,
+                message,
+            } if message == "[Context compacted] summary"
         ));
     }
 

@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 use crate::compaction::{
     COMPACTION_SYSTEM_INSTRUCTION, LoadedSkillRef, ToolLoopDetector,
     append_compaction_instruction, build_compacted_history, deduplicate_read_only_tool_outputs,
-    detect_streaming_repetition, diagnose_empty_compaction_summary, extract_loaded_skill_ids,
-    prune_images_in_history, strip_images_for_compaction, strip_images_with_placeholder,
-    strip_skill_content_blocks,
+    detect_streaming_repetition, diagnose_empty_compaction_summary, extract_compacted_message,
+    extract_loaded_skill_ids, prune_images_in_history, strip_images_for_compaction,
+    strip_images_with_placeholder, strip_skill_content_blocks,
 };
 use crate::config::{DEFAULT_COMPACT_THRESHOLD_RATIO, ResumeTarget};
 use crate::explore::{
@@ -162,6 +162,7 @@ pub enum AgentEvent {
         before_messages: usize,
         summary_chars: usize,
         automatic: bool,
+        message: String,
     },
     LoopGuardWarning(String),
     /// Per-step context occupancy and decode speed emitted as soon as each LLM step finishes.
@@ -1084,6 +1085,8 @@ impl Agent {
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
 
+        let compacted_message = extract_compacted_message(&self.messages);
+
         self.persist_record(
             &SessionRecord::Compacted {
                 compacted_messages: self.messages.clone(),
@@ -1101,6 +1104,7 @@ impl Agent {
                 before_messages: before,
                 summary_chars,
                 automatic,
+                message: compacted_message,
             })
             .await;
         Ok(())
@@ -4943,8 +4947,17 @@ mod tests {
             .expect("expected CompactionStarted { automatic: true }");
         let compacted_idx = events
             .iter()
-            .position(|e| matches!(e, AgentEvent::ContextCompacted { automatic: true, .. }))
-            .expect("expected ContextCompacted { automatic: true }");
+            .position(|e| {
+                matches!(
+                    e,
+                    AgentEvent::ContextCompacted {
+                        automatic: true,
+                        message,
+                        ..
+                    } if message.contains("## Session Summary")
+                )
+            })
+            .expect("expected ContextCompacted { automatic: true } with compacted handoff message");
         assert!(
             started_idx < compacted_idx,
             "CompactionStarted must precede ContextCompacted"

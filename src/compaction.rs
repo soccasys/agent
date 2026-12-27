@@ -447,6 +447,36 @@ pub fn build_compacted_history(
     vec![ChatMessage::system(system_prompt), ChatMessage::user(note)]
 }
 
+/// Extract the user-visible compacted handoff message from a compacted history slice
+/// (excluding the leading `Role::System` prompt).
+pub fn extract_compacted_message(messages: &[ChatMessage]) -> String {
+    let mut parts = Vec::new();
+    for msg in messages {
+        if msg.role == Role::System {
+            continue;
+        }
+        match msg.content.as_ref() {
+            Some(MessageContent::Text(s)) if !s.trim().is_empty() => {
+                parts.push(s.trim().to_string());
+            }
+            Some(MessageContent::Parts(ps)) => {
+                let joined: Vec<&str> = ps
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                        _ => None,
+                    })
+                    .collect();
+                if !joined.is_empty() {
+                    parts.push(joined.join("\n"));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
 /// Detect runaway local-LLM streaming repetition (degeneration loops) in the tail of a stream.
 /// Ignores benign horizontal rules/whitespace runs so Markdown tables and dividers never false-trigger.
 pub fn detect_streaming_repetition(text: &str) -> bool {
@@ -834,5 +864,20 @@ mod tests {
         assert!(note_with.contains("- `debug`\n"));
         assert!(note_with.contains("call the `skill` tool with their `id` to reload"));
         assert!(note_with.contains("## Active Request\n\nNext step"));
+    }
+
+    #[test]
+    fn extract_compacted_message_skips_system_prompt_and_returns_handoff() {
+        let history = build_compacted_history("sys prompt", "Key facts kept.", Some("Next"), &[]);
+        let extracted = extract_compacted_message(&history);
+        assert!(!extracted.contains("sys prompt"));
+        assert!(extracted.contains("## Session Summary"));
+        assert!(extracted.contains("Key facts kept."));
+        assert!(extracted.contains("## Active Request\n\nNext"));
+
+        assert_eq!(
+            extract_compacted_message(&[ChatMessage::system("only sys")]),
+            ""
+        );
     }
 }

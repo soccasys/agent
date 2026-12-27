@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::{AgentEvent, PromptSubmission};
 use crate::broker::{BrokerAgentState, BrokerSessionInfo, BrokerSnapshot, ResumeCommandSpec};
+use crate::compaction::extract_compacted_message;
 use crate::llm::ModelInfo;
 use crate::markdown::{
     BlockRenderCache, pad_surface_line, render_markdown_on_surface_opts,
@@ -198,6 +199,15 @@ pub enum TranscriptBlock {
         version: u64,
         cache: BlockRenderCache,
     },
+    Compacted {
+        before_messages: usize,
+        summary_chars: usize,
+        automatic: bool,
+        message: String,
+        collapsed: bool,
+        version: u64,
+        cache: BlockRenderCache,
+    },
     StatusUpdate {
         status: StatusKind,
         message: String,
@@ -231,6 +241,7 @@ impl TranscriptBlock {
             | TranscriptBlock::ToolActivity { cache, .. }
             | TranscriptBlock::ExploreCard { cache, .. }
             | TranscriptBlock::Notice { cache, .. }
+            | TranscriptBlock::Compacted { cache, .. }
             | TranscriptBlock::StatusUpdate { cache, .. } => cache.is_highlighted(),
         }
     }
@@ -936,6 +947,130 @@ impl TranscriptBlock {
                     Style::default().fg(color),
                 )
             }),
+            TranscriptBlock::Compacted {
+                before_messages,
+                summary_chars,
+                automatic,
+                message,
+                collapsed,
+                version,
+                cache,
+            } => cache.get_or_render_with_highlight(
+                w,
+                *collapsed,
+                *version,
+                highlight_code,
+                |width, is_collapsed, hl| {
+                    let width = width as usize;
+                    let kind_label = if *automatic {
+                        "Auto-compacted"
+                    } else {
+                        "Compacted"
+                    };
+                    let summary_line = format!(
+                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
+                    );
+                    let trimmed = message.trim();
+                    let has_body = !trimmed.is_empty();
+
+                    if is_collapsed || !has_body {
+                        let base_style = Style::default().fg(theme::FG_MUTED);
+                        if !has_body {
+                            return wrap_plain_text_padded(
+                                &summary_line,
+                                width,
+                                CARD_PAD_RIGHT,
+                                RAIL_INDENT,
+                                base_style,
+                                base_style,
+                            );
+                        }
+                        let header = format!("▸ {summary_line}");
+                        let hint = "  · click to view";
+                        let single_line_w =
+                            TEXT_RAIL_OFFSET + header.width() + hint.width() + CARD_PAD_RIGHT;
+                        if single_line_w <= width {
+                            return vec![Line::from(vec![
+                                Span::raw(RAIL_INDENT),
+                                Span::styled(header, base_style),
+                                Span::styled(
+                                    hint,
+                                    Style::default()
+                                        .fg(theme::FG_DIM)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ])];
+                        }
+                        return wrap_plain_text_padded(
+                            &format!("{header} · click to view"),
+                            width,
+                            CARD_PAD_RIGHT,
+                            RAIL_INDENT,
+                            base_style,
+                            base_style,
+                        );
+                    }
+
+                    let bg = theme::BG_SURFACE;
+                    let bar = Style::default().fg(theme::ACCENT_BLUE).bg(bg);
+                    let header_style = Style::default()
+                        .fg(theme::ACCENT_BLUE)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD);
+                    let hint_style = Style::default()
+                        .fg(theme::FG_DIM)
+                        .bg(bg)
+                        .add_modifier(Modifier::ITALIC);
+                    let mut lines = vec![pad_surface_line(
+                        vec![Span::styled("▎", bar)],
+                        width,
+                        bg,
+                    )];
+                    let header = format!("▾ {summary_line}");
+                    let header_hint = "  · click to collapse";
+                    let header_single_w =
+                        TEXT_RAIL_OFFSET + header.width() + header_hint.width() + CARD_PAD_RIGHT;
+                    if header_single_w <= width {
+                        lines.push(pad_surface_line(
+                            vec![
+                                Span::styled("▎ ", bar),
+                                Span::styled(header, header_style),
+                                Span::styled(header_hint, hint_style),
+                            ],
+                            width,
+                            bg,
+                        ));
+                    } else {
+                        lines.extend(wrap_plain_text_padded(
+                            &header,
+                            width,
+                            CARD_PAD_RIGHT,
+                            "▎ ",
+                            bar,
+                            header_style,
+                        ));
+                    }
+                    lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                    let md_width = width.saturating_sub(TEXT_RAIL_OFFSET + CARD_PAD_RIGHT).max(4);
+                    let rendered = render_markdown_on_surface_opts(trimmed, md_width, bg, hl);
+                    for mut line in rendered {
+                        let mut spans = vec![Span::styled("▎ ", bar)];
+                        spans.append(&mut line.spans);
+                        lines.push(pad_surface_line(spans, width, bg));
+                    }
+                    lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                    lines.push(pad_surface_line(
+                        vec![
+                            Span::styled("▎ ", bar),
+                            Span::styled("▾ click to collapse", hint_style),
+                        ],
+                        width,
+                        bg,
+                    ));
+                    lines.push(pad_surface_line(vec![Span::styled("▎", bar)], width, bg));
+                    lines
+                },
+            ),
             TranscriptBlock::StatusUpdate {
                 status,
                 message,
@@ -1072,6 +1207,19 @@ impl TranscriptBlock {
                     }
                     CardDisplayMode::Expanded => CardDisplayMode::Collapsed,
                 };
+                *version += 1;
+                true
+            }
+            TranscriptBlock::Compacted {
+                message,
+                collapsed,
+                version,
+                ..
+            } => {
+                if message.trim().is_empty() {
+                    return false;
+                }
+                *collapsed = !*collapsed;
                 *version += 1;
                 true
             }
@@ -2771,6 +2919,20 @@ impl AppState {
                     version: 1,
                     cache: BlockRenderCache::default(),
                 },
+                TranscriptSnapshot::Compacted {
+                    before_messages,
+                    summary_chars,
+                    automatic,
+                    message,
+                } => TranscriptBlock::Compacted {
+                    before_messages: *before_messages,
+                    summary_chars: *summary_chars,
+                    automatic: *automatic,
+                    message: message.clone(),
+                    collapsed: true,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                },
                 TranscriptSnapshot::StatusUpdate { status, message } => {
                     TranscriptBlock::StatusUpdate {
                         status: *status,
@@ -3079,23 +3241,23 @@ impl AppState {
                 });
             }
             SessionRecord::Compacted {
+                compacted_messages,
                 before_messages,
                 summary_chars,
                 automatic,
                 ..
             } => {
                 self.telemetry = None;
-                let kind_label = if automatic {
-                    "Auto-compacted"
-                } else {
-                    "Compacted"
-                };
-                self.push_notice(
-                    NoticeKind::Info,
-                    format!(
-                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
-                    ),
-                );
+                let message = extract_compacted_message(&compacted_messages);
+                self.blocks.push(TranscriptBlock::Compacted {
+                    before_messages,
+                    summary_chars,
+                    automatic,
+                    message,
+                    collapsed: true,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
             }
             SessionRecord::LoopGuardWarning { message, .. } => {
                 self.push_notice(NoticeKind::Warning, message);
@@ -4418,6 +4580,9 @@ impl AppState {
                             self.follow_bottom = false;
                             self.scroll_offset = self.scroll_offset.min(cursor);
                         }
+                    } else if new_len < old_len && self.scroll_offset > cursor {
+                        // Bring the collapsed header back into view when collapsing from inside a tall card.
+                        self.scroll_offset = cursor;
                     }
                     self.dirty = true;
                 }
@@ -5055,23 +5220,22 @@ impl AppState {
                 before_messages,
                 summary_chars,
                 automatic,
+                message,
             } => {
                 self.telemetry = None;
                 self.step_tps_updated_this_turn = false;
                 if automatic {
                     self.status = AgentUiStatus::Thinking;
                 }
-                let kind_label = if automatic {
-                    "Auto-compacted"
-                } else {
-                    "Compacted"
-                };
-                self.push_notice(
-                    NoticeKind::Info,
-                    format!(
-                        "{kind_label} conversation context ({before_messages} messages -> {summary_chars} char summary)."
-                    ),
-                );
+                self.blocks.push(TranscriptBlock::Compacted {
+                    before_messages,
+                    summary_chars,
+                    automatic,
+                    message,
+                    collapsed: true,
+                    version: 1,
+                    cache: BlockRenderCache::default(),
+                });
             }
             AgentEvent::LoopGuardWarning(msg) => {
                 self.finalize_active_streaming_blocks();

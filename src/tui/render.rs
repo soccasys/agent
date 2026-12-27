@@ -1916,7 +1916,10 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
         &mut lines,
         "SELECTION & MOUSE",
         &[
-            ("Click card", "Expand or collapse diffs, tools, explore & thoughts"),
+            (
+                "Click card",
+                "Expand/collapse diffs, tools, explore, thoughts & compactions",
+            ),
             ("Click + drag", "Select transcript text & auto-copy"),
             ("Double-click", "Select word & auto-copy"),
             ("Mouse wheel", "Scroll transcript or active dialog"),
