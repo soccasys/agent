@@ -1470,6 +1470,9 @@ fn sessions_modal_supports_browsing_switching_delete_confirm_and_restore_fidelit
             },
         ],
         pending_shell_context: vec![],
+        title: Some("/debug fix auth".into()),
+        title_manually_set: false,
+        user_turn_count: 1,
         interrupted: true,
         can_continue: true,
         repaired_tool_calls: 1,
@@ -2871,6 +2874,9 @@ fn resumed_session_reflows_blocks_to_new_terminal_widths() {
         last_usage: None,
         last_prompt_tokens: 0,
         pending_shell_context: Vec::new(),
+        title: None,
+        title_manually_set: false,
+        user_turn_count: 1,
         interrupted: false,
         can_continue: false,
         repaired_tool_calls: 0,
@@ -3140,6 +3146,9 @@ fn resumed_large_session_lazily_highlights_only_visible_blocks() {
         last_usage: None,
         last_prompt_tokens: 0,
         pending_shell_context: Vec::new(),
+        title: None,
+        title_manually_set: false,
+        user_turn_count: 30,
         interrupted: false,
         can_continue: false,
         repaired_tool_calls: 0,
@@ -3183,4 +3192,61 @@ fn resumed_large_session_lazily_highlights_only_visible_blocks() {
         state.last_total_lines, total_after_bottom_draw,
         "lazy syntax highlighting must never shift total_lines"
     );
+}
+
+#[test]
+fn slash_title_command_displays_and_updates_session_title() {
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+
+    // `/title` appears in slash autocomplete suggestions.
+    state.handle_paste("/tit");
+    let suggestions = state.slash_suggestions();
+    assert!(suggestions.iter().any(|s| s.command == "/title"));
+
+    // `/title` with no args reports current title status.
+    state.composer.clear();
+    state.handle_paste("/title");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("no title yet"));
+
+    // `/title Custom Goal` emits `AppAction::SetSessionTitle`.
+    state.handle_paste("/title Custom Goal");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::SetSessionTitle("Custom Goal".into())
+    );
+
+    // `AgentEvent::TitleChanged` updates `current_session_title` and `/title` prints it.
+    state.apply_agent_event(AgentEvent::TitleChanged {
+        title: "Custom Goal".into(),
+        manual: true,
+    });
+    assert_eq!(state.current_session_title.as_deref(), Some("Custom Goal"));
+
+    state.handle_paste("/title");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(buffer_text(&terminal).contains("Session title: Custom Goal"));
+
+    // `/clear` resets `current_session_title`.
+    state.handle_paste("/clear");
+    assert_eq!(
+        state.handle_key_event(key(KeyCode::Enter, KeyModifiers::NONE)),
+        AppAction::ClearHistory
+    );
+    assert_eq!(state.current_session_title, None);
 }

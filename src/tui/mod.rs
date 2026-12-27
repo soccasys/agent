@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{
     Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand,
+    generate_session_title,
 };
 use crate::broker::{
     AgentBroker, BrokerHandle, DEFAULT_BROKER_SHUTDOWN_TIMEOUT, ResumeCommandSpec,
@@ -632,6 +633,7 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
     let mut pending_resume = launch.pending_resume;
 
     let agent_handle = tokio::spawn(async move {
+        let llm_for_title = Arc::clone(&launch.llm);
         let mut agent = Agent::with_toolbox(
             launch.llm,
             AgentToolbox {
@@ -651,57 +653,115 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
             agent.attach_session(session_store_agent, workspace_agent, writer);
         }
 
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                UiCommand::SubmitPrompt(submission) => {
-                    let token = CancellationToken::new();
-                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
-                    agent.run_submission(submission, token, &ev_tx).await;
-                    *worker_cancel_slot.lock().unwrap() = None;
+        let (title_tx, mut title_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let mut title_cancel: Option<CancellationToken> = None;
+
+        let cancel_inflight_title = |slot: &mut Option<CancellationToken>| {
+            if let Some(tok) = slot.take() {
+                tok.cancel();
+            }
+        };
+        let maybe_spawn_title = |agent: &mut Agent,
+                                 llm: &Arc<dyn LlmClient>,
+                                 tx: &mpsc::UnboundedSender<(String, String)>,
+                                 slot: &mut Option<CancellationToken>| {
+            if let Some(job) = agent.take_pending_title_job() {
+                if let Some(prev) = slot.take() {
+                    prev.cancel();
                 }
-                UiCommand::RunShellCommand(command) => {
-                    let token = CancellationToken::new();
-                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
-                    agent.run_shell_command(command, token, &ev_tx).await;
-                    *worker_cancel_slot.lock().unwrap() = None;
-                }
-                UiCommand::ContinueTurn => {
-                    let token = CancellationToken::new();
-                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
-                    agent.continue_turn(token, &ev_tx).await;
-                    *worker_cancel_slot.lock().unwrap() = None;
-                }
-                UiCommand::Compact => {
-                    let token = CancellationToken::new();
-                    *worker_cancel_slot.lock().unwrap() = Some(token.clone());
-                    agent.compact_now(token, &ev_tx).await;
-                    *worker_cancel_slot.lock().unwrap() = None;
-                }
-                UiCommand::ClearHistory => {
-                    agent.clear_history();
-                    let _ = ev_tx
-                        .send(AgentEvent::SessionChanged {
-                            session_id: agent.session_id().map(String::from),
-                            persisted: agent.persisted_session_id().is_some(),
-                        })
-                        .await;
-                }
-                UiCommand::SwitchSession(id) => {
-                    agent.switch_session(&id, &ev_tx).await;
-                }
-                UiCommand::SwitchModel {
-                    model,
-                    lookup_metadata,
-                    initial,
-                } => {
-                    agent
-                        .switch_model(model, lookup_metadata, initial, &ev_tx)
-                        .await;
-                    if initial && let Some(target) = pending_resume.take() {
-                        agent.resume_pending(target, &ev_tx).await;
+                let tok = CancellationToken::new();
+                *slot = Some(tok.clone());
+                let sid = job.session_id.clone();
+                let llm_bg = Arc::clone(llm);
+                let tx_bg = tx.clone();
+                tokio::spawn(async move {
+                    if let Some(title) = generate_session_title(llm_bg, job, tok).await {
+                        let _ = tx_bg.send((sid, title));
+                    }
+                });
+            }
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        cancel_inflight_title(&mut title_cancel);
+                        break;
+                    };
+                    match cmd {
+                        UiCommand::SubmitPrompt(submission) => {
+                            cancel_inflight_title(&mut title_cancel);
+                            let token = CancellationToken::new();
+                            *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                            agent.run_submission(submission, token, &ev_tx).await;
+                            *worker_cancel_slot.lock().unwrap() = None;
+                            maybe_spawn_title(&mut agent, &llm_for_title, &title_tx, &mut title_cancel);
+                        }
+                        UiCommand::RunShellCommand(command) => {
+                            let token = CancellationToken::new();
+                            *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                            agent.run_shell_command(command, token, &ev_tx).await;
+                            *worker_cancel_slot.lock().unwrap() = None;
+                        }
+                        UiCommand::ContinueTurn => {
+                            cancel_inflight_title(&mut title_cancel);
+                            let token = CancellationToken::new();
+                            *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                            agent.continue_turn(token, &ev_tx).await;
+                            *worker_cancel_slot.lock().unwrap() = None;
+                            maybe_spawn_title(&mut agent, &llm_for_title, &title_tx, &mut title_cancel);
+                        }
+                        UiCommand::Compact => {
+                            cancel_inflight_title(&mut title_cancel);
+                            let token = CancellationToken::new();
+                            *worker_cancel_slot.lock().unwrap() = Some(token.clone());
+                            agent.compact_now(token, &ev_tx).await;
+                            *worker_cancel_slot.lock().unwrap() = None;
+                            maybe_spawn_title(&mut agent, &llm_for_title, &title_tx, &mut title_cancel);
+                        }
+                        UiCommand::ClearHistory => {
+                            cancel_inflight_title(&mut title_cancel);
+                            agent.clear_history();
+                            let _ = ev_tx
+                                .send(AgentEvent::SessionChanged {
+                                    session_id: agent.session_id().map(String::from),
+                                    persisted: agent.persisted_session_id().is_some(),
+                                })
+                                .await;
+                        }
+                        UiCommand::SwitchSession(id) => {
+                            cancel_inflight_title(&mut title_cancel);
+                            agent.switch_session(&id, &ev_tx).await;
+                        }
+                        UiCommand::SetSessionTitle(raw_title) => {
+                            cancel_inflight_title(&mut title_cancel);
+                            agent.set_session_title(&raw_title, true, None, &ev_tx).await;
+                        }
+                        UiCommand::SwitchModel {
+                            model,
+                            lookup_metadata,
+                            initial,
+                        } => {
+                            agent
+                                .switch_model(model, lookup_metadata, initial, &ev_tx)
+                                .await;
+                            if initial && let Some(target) = pending_resume.take() {
+                                agent.resume_pending(target, &ev_tx).await;
+                            }
+                        }
+                        UiCommand::Shutdown => {
+                            cancel_inflight_title(&mut title_cancel);
+                            break;
+                        }
                     }
                 }
-                UiCommand::Shutdown => break,
+                Some((expected_sid, title)) = title_rx.recv() => {
+                    agent
+                        .set_session_title(&title, false, Some(&expected_sid), &ev_tx)
+                        .await;
+                }
             }
         }
         agent.persisted_session_id()
@@ -851,6 +911,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                 // Avoid flashing the previous/empty screen before SessionRestored arrives.
                                 defer_draw = true;
                             }
+                            AppAction::SetSessionTitle(title) => {
+                                let _ = cmd_tx.send(UiCommand::SetSessionTitle(title)).await;
+                            }
                             AppAction::DeleteSession(id) => {
                                 match session_store_ui.delete_session(&workspace_ui, &id) {
                                     Ok(()) => {
@@ -993,6 +1056,9 @@ pub async fn run_tui(launch: TuiLaunchConfig) -> anyhow::Result<TuiExitSummary> 
                                 }
                                 AppAction::SwitchSession(id) => {
                                     let _ = cmd_tx.send(UiCommand::SwitchSession(id)).await;
+                                }
+                                AppAction::SetSessionTitle(title) => {
+                                    let _ = cmd_tx.send(UiCommand::SetSessionTitle(title)).await;
                                 }
                                 AppAction::DeleteSession(id) => {
                                     match session_store_ui.delete_session(&workspace_ui, &id) {

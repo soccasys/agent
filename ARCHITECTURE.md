@@ -431,6 +431,8 @@ enabled = true                          # Default: true (set false or pass --no-
 # dir = "~/.local/state/agent/sessions" # Optional override (default: $XDG_STATE_HOME/agent/sessions)
 max_sessions_per_workspace = 50         # Max idle sessions retained per workspace (0 = unlimited)
 max_age_days = 30                       # Max age in days for idle sessions (0 = unlimited)
+auto_title = true                       # Background auto-titling after Turn 1, Turn 3 & compaction
+# title_model = ""                      # Optional dedicated model override for auto-titling
 
 [broker]
 # socket = "/run/user/1000/my-broker.sock" # Optional control-plane Unix socket (used only with --non-interactive)
@@ -457,6 +459,8 @@ reasoning_expanded = false              # Initial expand/collapse state for reas
 | `AGENT_SKILLS_DIRS` | `skills.paths` | Colon-separated extra skill directories (`~/` supported) |
 | `AGENT_SESSION_SAVE` | `session.enabled` | `true`/`1` or `false`/`0` (`--no-save` / `--resume` override) |
 | `AGENT_SESSIONS_DIR` | `session.dir` | Session storage root override (`~/` supported) |
+| `AGENT_AUTO_TITLE` | `session.auto_title` | `true`/`1` or `false`/`0` toggles background auto-titling |
+| `AGENT_TITLE_MODEL` | `session.title_model` | Optional dedicated model override for background title generation |
 | `AGENT_BROKER_SOCKET` | `broker.socket` | Control-plane broker Unix socket path (consumed only in `--non-interactive` mode) |
 | `AGENT_BROKER_WORKER_ID` | `broker.worker_id` | Control-plane worker identifier (defaults to `agent-<pid>`) |
 | `HERDR_ENV` | Herdr broker detection | Must equal `1` (together with `HERDR_PANE_ID` & `HERDR_SOCKET_PATH`) to enable `HerdrBroker` |

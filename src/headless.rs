@@ -12,7 +12,10 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand};
+use crate::agent::{
+    Agent, AgentEvent, AgentOptions, AgentToolbox, PromptSubmission, UiCommand,
+    generate_session_title,
+};
 use crate::broker::control::{
     BrokerCommand, CommandErrorCode, ControlBrokerClient, ControlBrokerSender, WorkerState,
 };
@@ -180,21 +183,62 @@ pub async fn run_headless(mut cfg: HeadlessLaunchConfig) -> anyhow::Result<Headl
     let (ev_tx, mut ev_rx) = mpsc::channel::<AgentEvent>(128);
 
     let worker_cancel_slot = Arc::clone(&active_cancel);
+    let llm_for_title = Arc::clone(&cfg.llm);
+    let allow_bg_title = has_control_broker;
     let worker_handle = tokio::spawn(async move {
-        while let Some(cmd) = ui_cmd_rx.recv().await {
-            match cmd {
-                UiCommand::SubmitPrompt(sub) => {
-                    let cancel = {
-                        let mut guard = worker_cancel_slot.lock().unwrap();
-                        let tok = CancellationToken::new();
-                        *guard = Some(tok.clone());
-                        tok
+        let (title_tx, mut title_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let mut title_cancel: Option<CancellationToken> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_cmd = ui_cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        if let Some(tok) = title_cancel.take() {
+                            tok.cancel();
+                        }
+                        break;
                     };
-                    agent.run_submission(sub, cancel, &ev_tx).await;
-                    *worker_cancel_slot.lock().unwrap() = None;
+                    match cmd {
+                        UiCommand::SubmitPrompt(sub) => {
+                            if let Some(tok) = title_cancel.take() {
+                                tok.cancel();
+                            }
+                            let cancel = {
+                                let mut guard = worker_cancel_slot.lock().unwrap();
+                                let tok = CancellationToken::new();
+                                *guard = Some(tok.clone());
+                                tok
+                            };
+                            agent.run_submission(sub, cancel, &ev_tx).await;
+                            *worker_cancel_slot.lock().unwrap() = None;
+                            if allow_bg_title && let Some(job) = agent.take_pending_title_job() {
+                                let tok = CancellationToken::new();
+                                title_cancel = Some(tok.clone());
+                                let sid = job.session_id.clone();
+                                let llm_bg = Arc::clone(&llm_for_title);
+                                let tx_bg = title_tx.clone();
+                                tokio::spawn(async move {
+                                    if let Some(title) = generate_session_title(llm_bg, job, tok).await {
+                                        let _ = tx_bg.send((sid, title));
+                                    }
+                                });
+                            }
+                        }
+                        UiCommand::Shutdown => {
+                            if let Some(tok) = title_cancel.take() {
+                                tok.cancel();
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
-                UiCommand::Shutdown => break,
-                _ => {}
+                Some((expected_sid, title)) = title_rx.recv() => {
+                    agent
+                        .set_session_title(&title, false, Some(&expected_sid), &ev_tx)
+                        .await;
+                }
             }
         }
         agent.persisted_session_id()

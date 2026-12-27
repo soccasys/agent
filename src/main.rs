@@ -356,6 +356,9 @@ fn main() -> anyhow::Result<()> {
 
         let max_context_tokens = cfg.agent.max_context_tokens.or(initial_max_model_len);
 
+        let auto_title = cfg.session.auto_title
+            && cfg.session.enabled
+            && (!cfg.non_interactive || cfg.broker.socket.is_some());
         let agent_opts = AgentOptions {
             model: initial_model_id,
             system_prompt: cfg.llm.system_prompt,
@@ -371,6 +374,8 @@ fn main() -> anyhow::Result<()> {
             max_images_in_context: cfg.agent.max_images_in_context,
             non_interactive: cfg.non_interactive,
             idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
+            auto_title,
+            title_model: cfg.session.title_model.clone(),
         };
 
         // Resolve and lock any requested `--resume` session before entering the alternate screen

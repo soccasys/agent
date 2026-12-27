@@ -87,6 +87,10 @@ pub struct SessionConfig {
     pub max_sessions_per_workspace: usize,
     /// Optional maximum age in days for idle sessions (`None` = unlimited).
     pub max_age_days: Option<u64>,
+    /// Automatically generate/refine concise session titles in the background (default: `true`).
+    pub auto_title: bool,
+    /// Optional dedicated model override for background title generation (defaults to active model).
+    pub title_model: Option<String>,
 }
 
 /// Outcome recorded when a turn terminates cleanly or via cancellation/error.
@@ -116,6 +120,10 @@ pub struct SavedTurnUsage {
     pub elapsed_ms: u64,
     pub tokens_per_sec: Option<f64>,
     pub model: String,
+}
+
+fn default_title_manual_true() -> bool {
+    true
 }
 
 /// Append-only JSONL record persisted inside `<session-dir>/events.jsonl`.
@@ -249,9 +257,14 @@ pub enum SessionRecord {
         outcome: TurnOutcome,
         timestamp: u64,
     },
-    /// User-assigned custom session title (updates `meta.json` without affecting LLM history).
+    /// User-assigned or auto-generated session title (updates `meta.json` without affecting LLM history).
+    ///
+    /// Legacy records without `manual` deserialize as `manual = true` so previously user-renamed
+    /// sessions are never overwritten by automatic title generation.
     TitleChanged {
         title: String,
+        #[serde(default = "default_title_manual_true")]
+        manual: bool,
         timestamp: u64,
     },
     /// User-invoked `!` sandbox shell command (rendered as a bash card and buffered into the next
@@ -454,6 +467,12 @@ pub struct LoadedSession {
     pub transcript: Vec<TranscriptSnapshot>,
     /// Unsent `!` shell command summaries executed after the last user prompt (prepended to the next prompt).
     pub pending_shell_context: Vec<String>,
+    /// Latest persisted session title (manual rename, auto-title, or initial prompt summary).
+    pub title: Option<String>,
+    /// Whether the title was explicitly set/renamed by the user (locks out future auto-titling).
+    pub title_manually_set: bool,
+    /// Number of submitted user prompts recorded in this session so far.
+    pub user_turn_count: usize,
     pub interrupted: bool,
     pub can_continue: bool,
     pub repaired_tool_calls: usize,
@@ -905,6 +924,13 @@ impl SessionWriter for JsonlSessionWriter {
                 self.meta.model = model.clone();
                 meta_dirty = true;
             }
+            SessionRecord::TitleChanged {
+                title, timestamp, ..
+            } => {
+                self.meta.title = title.clone();
+                self.meta.updated_at = *timestamp;
+                meta_dirty = true;
+            }
             SessionRecord::UserShellCommand {
                 command, timestamp, ..
             } => {
@@ -1092,6 +1118,7 @@ impl SessionStore for JsonlSessionStore {
             &events_path,
             &SessionRecord::TitleChanged {
                 title: normalized.clone(),
+                manual: true,
                 timestamp: unix_now_secs(),
             },
         )?;
@@ -1342,6 +1369,9 @@ fn load_and_repair_session(
     let mut pending_batch: Option<PendingToolBatch> = None;
     let mut last_prompt_tokens: u64 = 0;
     let mut last_usage: Option<SavedTurnUsage> = None;
+    let mut current_title: Option<String> = None;
+    let mut title_manually_set = false;
+    let mut user_turn_count: usize = 0;
     let mut in_turn = false;
     let mut repaired_tool_calls = 0usize;
     let mut stripped_images = 0usize;
@@ -1401,6 +1431,13 @@ fn load_and_repair_session(
                 );
                 // Any prior `!` commands were already folded into `llm_prompt` when persisted.
                 pending_shell_context.clear();
+                user_turn_count += 1;
+                if current_title.is_none() {
+                    let fallback = summarize_title(&display_text);
+                    if !fallback.is_empty() {
+                        current_title = Some(fallback);
+                    }
+                }
                 messages.push(ChatMessage::user(llm_prompt));
                 transcript.push(TranscriptSnapshot::User { text: display_text });
                 if let Some((id, name)) = preloaded_skill {
@@ -1685,7 +1722,14 @@ fn load_and_repair_session(
                 );
                 in_turn = false;
             }
-            SessionRecord::TitleChanged { .. } => {}
+            SessionRecord::TitleChanged { title, manual, .. } => {
+                if !title.trim().is_empty() {
+                    current_title = Some(title);
+                }
+                if manual {
+                    title_manually_set = true;
+                }
+            }
             SessionRecord::UserShellCommand {
                 call_id,
                 command,
@@ -1697,6 +1741,12 @@ fn load_and_repair_session(
                 llm_context,
                 ..
             } => {
+                if current_title.is_none() {
+                    let fallback = summarize_title(&format!("!{command}"));
+                    if !fallback.is_empty() {
+                        current_title = Some(fallback);
+                    }
+                }
                 transcript.push(TranscriptSnapshot::ToolCall {
                     call_id,
                     command,
@@ -1746,6 +1796,9 @@ fn load_and_repair_session(
         last_usage,
         transcript,
         pending_shell_context,
+        title: current_title,
+        title_manually_set,
+        user_turn_count,
         interrupted,
         can_continue,
         repaired_tool_calls,
@@ -3159,5 +3212,54 @@ mod tests {
                 message,
             } if message == "Bug fixed and tested."
         )));
+    }
+
+    #[test]
+    fn title_changed_tracks_manual_flag_and_defaults_legacy_records_to_manual() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        // 1. Auto-title (`manual: false`) updates meta.json without setting `title_manually_set`.
+        let mut writer = store.create_session(&ws, "qwen").unwrap();
+        let id = writer.session_id().unwrap().to_string();
+        writer
+            .append(&SessionRecord::UserPrompt {
+                display_text: "initial vague prompt".into(),
+                llm_prompt: "initial vague prompt".into(),
+                preloaded_skill: None,
+                timestamp: 1_700_000_000,
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::TitleChanged {
+                title: "Auto Generated Goal".into(),
+                manual: false,
+                timestamp: 1_700_000_005,
+            })
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(store.list_sessions(&ws).unwrap()[0].title, "Auto Generated Goal");
+        let (loaded_auto, w2) = store.open_session(&ws, &id, "sys", false).unwrap();
+        assert_eq!(loaded_auto.title.as_deref(), Some("Auto Generated Goal"));
+        assert!(!loaded_auto.title_manually_set);
+        assert_eq!(loaded_auto.user_turn_count, 1);
+        drop(w2);
+
+        // 2. Legacy `TitleChanged` record lacking `manual` field defaults to `manual = true`.
+        let events_path = store.session_dir(&ws, &id).unwrap().join(EVENTS_FILE);
+        {
+            let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"title_changed","title":"Legacy Manual Rename","timestamp":1700000010}}"#
+            )
+            .unwrap();
+        }
+        let (loaded_legacy, _w3) = store.open_session(&ws, &id, "sys", false).unwrap();
+        assert_eq!(loaded_legacy.title.as_deref(), Some("Legacy Manual Rename"));
+        assert!(loaded_legacy.title_manually_set);
     }
 }

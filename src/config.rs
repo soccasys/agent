@@ -249,6 +249,8 @@ struct FileSessionConfig {
     dir: Option<String>,
     max_sessions_per_workspace: Option<usize>,
     max_age_days: Option<u64>,
+    auto_title: Option<bool>,
+    title_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -792,6 +794,10 @@ impl AppConfig {
             Some(days) => Some(days),
             None => Some(DEFAULT_MAX_SESSION_AGE_DAYS),
         };
+        let env_auto_title = parse_env_bool(env, "AGENT_AUTO_TITLE")?;
+        let auto_title = env_auto_title.or(file.session.auto_title).unwrap_or(true);
+        let title_model = non_empty_env(env, "AGENT_TITLE_MODEL")
+            .or_else(|| non_empty_opt(&file.session.title_model));
 
         if let Some(CliCommand::Sessions { list, follow, .. }) = &cli.command {
             if cli.non_interactive {
@@ -914,6 +920,8 @@ impl AppConfig {
                 dir: session_dir,
                 max_sessions_per_workspace,
                 max_age_days,
+                auto_title,
+                title_model,
             },
             resume,
             ui: UiConfig { reasoning_expanded },
@@ -1625,5 +1633,55 @@ worker_id = "toml-worker"
         ])
         .unwrap();
         assert!(AppConfig::load_with_env(&follow_list, dir.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn session_auto_title_and_title_model_precedence() {
+        let dir = TempDir::new().unwrap();
+        let cfg_file = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            r#"
+[session]
+auto_title = false
+title_model = "toml-small-model"
+"#,
+        )
+        .unwrap();
+
+        // Built-in defaults: auto_title = true, title_model = None.
+        let cli_default = CliArgs {
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let loaded_default = AppConfig::load_with_env(&cli_default, dir.path(), |_| None).unwrap();
+        assert!(loaded_default.session.auto_title);
+        assert_eq!(loaded_default.session.title_model, None);
+
+        // TOML overrides defaults.
+        let cli_toml = CliArgs {
+            config: Some(cfg_file.clone()),
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let loaded_toml = AppConfig::load_with_env(&cli_toml, dir.path(), |_| None).unwrap();
+        assert!(!loaded_toml.session.auto_title);
+        assert_eq!(
+            loaded_toml.session.title_model.as_deref(),
+            Some("toml-small-model")
+        );
+
+        // Env overrides TOML.
+        let loaded_env = AppConfig::load_with_env(&cli_toml, dir.path(), |k| match k {
+            "AGENT_AUTO_TITLE" => Some("true".into()),
+            "AGENT_TITLE_MODEL" => Some("env-fast-model".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(loaded_env.session.auto_title);
+        assert_eq!(
+            loaded_env.session.title_model.as_deref(),
+            Some("env-fast-model")
+        );
     }
 }

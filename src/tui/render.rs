@@ -1878,7 +1878,7 @@ fn build_help_modal_lines(inner_w: usize, bg: Color) -> Vec<Line<'static>> {
             ("/help", "Open this help dialog"),
             ("/model [id]", "Browse or switch the active LLM model"),
             ("/skills", "Browse and insert discovered skills"),
-            ("/sessions", "Browse, switch, or delete saved sessions"),
+            ("/sessions  /title", "Browse sessions / show or rename title"),
             ("/continue", "Resume an interrupted turn directly"),
             ("/<skill-id> [prompt]", "Invoke a skill directly in your turn"),
             ("/compact  /clear", "Compact history / start a fresh session"),

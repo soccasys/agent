@@ -37,7 +37,8 @@ use crate::question::{
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition};
 use crate::session::{
     CANCELLED_TOOL_MESSAGE, LoadedSession, NoopSessionStore, SessionNoticeKind, SessionRecord,
-    SessionStore, SessionWriter, TurnOutcome, unix_now_secs,
+    SessionStore, SessionWriter, TurnOutcome, normalize_custom_title, summarize_title,
+    unix_now_secs,
 };
 use crate::skills::{SkillRegistry, SkillToolArgs, format_skill_content};
 use crate::status::{
@@ -77,6 +78,7 @@ pub enum UiCommand {
     Compact,
     ClearHistory,
     SwitchSession(String),
+    SetSessionTitle(String),
     SwitchModel {
         model: ModelInfo,
         lookup_metadata: bool,
@@ -194,9 +196,33 @@ pub enum AgentEvent {
         stripped_images: usize,
         initial: bool,
     },
+    /// Emitted when the active session title is updated manually (`/title`) or by background auto-titling.
+    TitleChanged {
+        title: String,
+        manual: bool,
+    },
     /// Non-fatal session persistence or switch error surfaced as a notice/toast.
     SessionWarning(String),
 }
+
+/// Out-of-band title generation job produced by [`Agent`] on Turn 1, Turn 3, or compaction
+/// and executed asynchronously in the background when the worker returns to `Idle`.
+#[derive(Debug, Clone)]
+pub struct TitleGenerationJob {
+    pub session_id: String,
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: Option<u32>,
+}
+
+/// Bounded timeout for background automatic session title generation.
+pub const TITLE_GENERATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+const TITLE_GENERATION_SYSTEM_PROMPT: &str = concat!(
+    "Generate a concise 3 to 7 word title describing the user's goal in this coding session. ",
+    "Output ONLY the plain title text on a single line—no quotes, no markdown, ",
+    "no prefixes like \"Title:\", and no trailing period."
+);
 
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
@@ -216,6 +242,10 @@ pub struct AgentOptions {
     pub non_interactive: bool,
     /// Consecutive plain-text stop nudges permitted in non-interactive mode before failing the turn.
     pub idle_nudge_limit: usize,
+    /// Automatically generate/refine session titles in the background after Turn 1, Turn 3, and compaction.
+    pub auto_title: bool,
+    /// Optional dedicated model ID for background title generation (defaults to active `model`).
+    pub title_model: Option<String>,
 }
 
 impl AgentOptions {
@@ -242,6 +272,8 @@ impl AgentOptions {
             max_images_in_context: DEFAULT_MAX_IMAGES_IN_CONTEXT,
             non_interactive: false,
             idle_nudge_limit: DEFAULT_IDLE_NUDGE_LIMIT,
+            auto_title: false,
+            title_model: None,
         }
     }
 }
@@ -272,6 +304,12 @@ pub struct Agent {
     session_writer: Box<dyn SessionWriter>,
     workspace: PathBuf,
     session_write_warned: bool,
+    session_title: Option<String>,
+    title_manually_set: bool,
+    pending_manual_title: Option<String>,
+    user_turn_count: usize,
+    last_auto_title_turn: Option<usize>,
+    pending_title_job: Option<TitleGenerationJob>,
 }
 
 impl Agent {
@@ -364,6 +402,12 @@ impl Agent {
             session_writer,
             workspace: PathBuf::new(),
             session_write_warned: false,
+            session_title: None,
+            title_manually_set: false,
+            pending_manual_title: None,
+            user_turn_count: 0,
+            last_auto_title_turn: None,
+            pending_title_job: None,
         }
     }
 
@@ -459,6 +503,12 @@ impl Agent {
         self.workspace = workspace;
         self.session_writer = writer;
         self.session_write_warned = false;
+        self.session_title = loaded.title.clone();
+        self.title_manually_set = loaded.title_manually_set;
+        self.pending_manual_title = None;
+        self.user_turn_count = loaded.user_turn_count;
+        self.last_auto_title_turn = None;
+        self.pending_title_job = None;
     }
 
     /// Switch into another saved idle session for the active workspace (triggered by `/sessions`).
@@ -491,6 +541,12 @@ impl Agent {
                 // Replacing `session_writer` drops the old writer and releases its advisory lock.
                 self.session_writer = new_writer;
                 self.session_write_warned = false;
+                self.session_title = loaded.title.clone();
+                self.title_manually_set = loaded.title_manually_set;
+                self.pending_manual_title = None;
+                self.user_turn_count = loaded.user_turn_count;
+                self.last_auto_title_turn = None;
+                self.pending_title_job = None;
                 let _ = events
                     .send(AgentEvent::SessionRestored(Box::new(loaded)))
                     .await;
@@ -635,6 +691,12 @@ impl Agent {
                 self.loop_detector.reset();
                 self.session_writer = new_writer;
                 self.session_write_warned = false;
+                self.session_title = loaded.title.clone();
+                self.title_manually_set = loaded.title_manually_set;
+                self.pending_manual_title = None;
+                self.user_turn_count = loaded.user_turn_count;
+                self.last_auto_title_turn = None;
+                self.pending_title_job = None;
                 let _ = events
                     .send(AgentEvent::SessionRestored(Box::new(loaded)))
                     .await;
@@ -656,6 +718,12 @@ impl Agent {
         self.pending_shell_context.clear();
         self.last_prompt_tokens = 0;
         self.loop_detector.reset();
+        self.session_title = None;
+        self.title_manually_set = false;
+        self.pending_manual_title = None;
+        self.user_turn_count = 0;
+        self.last_auto_title_turn = None;
+        self.pending_title_job = None;
         // Start a fresh lazy session ID non-destructively, releasing the old session's lock.
         if let Ok(new_writer) = self
             .session_store
@@ -664,6 +732,163 @@ impl Agent {
             self.session_writer = new_writer;
             self.session_write_warned = false;
         }
+    }
+
+    /// Take any queued out-of-band title generation job produced by the most recent turn or compaction.
+    pub fn take_pending_title_job(&mut self) -> Option<TitleGenerationJob> {
+        self.pending_title_job.take()
+    }
+
+    /// Update the active session title either manually (`/title <text>`) or from a completed
+    /// background auto-title job, strictly preserving single-writer session durability and
+    /// manual-rename precedence.
+    pub async fn set_session_title(
+        &mut self,
+        raw_title: &str,
+        manual: bool,
+        expected_session_id: Option<&str>,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if let Some(expected) = expected_session_id
+            && self.session_id() != Some(expected)
+        {
+            return;
+        }
+        if !manual && self.title_manually_set {
+            return;
+        }
+
+        let cleaned = if manual {
+            match normalize_custom_title(raw_title) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = events
+                        .send(AgentEvent::SessionWarning(err.to_string()))
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            let Some(t) = sanitize_generated_title(raw_title) else {
+                return;
+            };
+            t
+        };
+
+        if manual {
+            self.title_manually_set = true;
+            self.pending_title_job = None;
+        }
+        self.session_title = Some(cleaned.clone());
+
+        if self.session_writer.has_persisted_turns() {
+            self.pending_manual_title = None;
+            self.persist_record(
+                &SessionRecord::TitleChanged {
+                    title: cleaned.clone(),
+                    manual,
+                    timestamp: unix_now_secs(),
+                },
+                Some(events),
+            );
+        } else if manual {
+            // Preserve lazy session creation until the first prompt/command writes to disk.
+            self.pending_manual_title = Some(cleaned.clone());
+        }
+
+        let _ = events
+            .send(AgentEvent::TitleChanged {
+                title: cleaned,
+                manual,
+            })
+            .await;
+    }
+
+    fn flush_pending_manual_title(&mut self, events: &mpsc::Sender<AgentEvent>) {
+        if self.session_writer.has_persisted_turns()
+            && let Some(title) = self.pending_manual_title.take()
+        {
+            self.persist_record(
+                &SessionRecord::TitleChanged {
+                    title,
+                    manual: true,
+                    timestamp: unix_now_secs(),
+                },
+                Some(events),
+            );
+        }
+    }
+
+    fn effective_title_model(&self) -> Option<String> {
+        let model = self
+            .options
+            .title_model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(self.options.model.as_str())
+            .trim();
+        if model.is_empty() {
+            None
+        } else {
+            Some(model.to_string())
+        }
+    }
+
+    fn maybe_queue_turn_title_job(&mut self) {
+        if !self.options.auto_title || self.title_manually_set || !self.session_store.enabled() {
+            return;
+        }
+        if !matches!(self.user_turn_count, 1 | 3)
+            || self.last_auto_title_turn == Some(self.user_turn_count)
+        {
+            return;
+        }
+        let Some(session_id) = self.persisted_session_id() else {
+            return;
+        };
+        let Some(model) = self.effective_title_model() else {
+            return;
+        };
+        let context = build_turn_title_context(&self.messages);
+        if context.is_empty() {
+            return;
+        }
+        self.last_auto_title_turn = Some(self.user_turn_count);
+        self.pending_title_job = Some(TitleGenerationJob {
+            session_id,
+            model,
+            messages: vec![
+                ChatMessage::system(TITLE_GENERATION_SYSTEM_PROMPT),
+                ChatMessage::user(context),
+            ],
+            max_tokens: self.options.max_tokens.map(|m| m.max(512)),
+        });
+    }
+
+    fn maybe_queue_compaction_title_job(&mut self, summary: &str) {
+        if !self.options.auto_title || self.title_manually_set || !self.session_store.enabled() {
+            return;
+        }
+        let Some(session_id) = self.persisted_session_id() else {
+            return;
+        };
+        let Some(model) = self.effective_title_model() else {
+            return;
+        };
+        let trimmed = summary.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let excerpt: String = trimmed.chars().take(2400).collect();
+        self.pending_title_job = Some(TitleGenerationJob {
+            session_id,
+            model,
+            messages: vec![
+                ChatMessage::system(TITLE_GENERATION_SYSTEM_PROMPT),
+                ChatMessage::user(format!("Compacted session summary:\n\n{excerpt}")),
+            ],
+            max_tokens: self.options.max_tokens.map(|m| m.max(512)),
+        });
     }
 
     fn persist_record(&mut self, record: &SessionRecord, events: Option<&mpsc::Sender<AgentEvent>>) {
@@ -850,6 +1075,7 @@ impl Agent {
             },
             Some(events),
         );
+        self.maybe_queue_compaction_title_job(&summary);
 
         let _ = events
             .send(AgentEvent::ContextCompacted {
@@ -937,6 +1163,7 @@ impl Agent {
             },
             Some(events),
         );
+        self.flush_pending_manual_title(events);
 
         let _ = events
             .send(AgentEvent::ToolFinished {
@@ -1004,6 +1231,14 @@ impl Agent {
                     },
                     Some(events),
                 );
+                self.flush_pending_manual_title(events);
+                self.user_turn_count += 1;
+                if self.session_title.is_none() {
+                    let fallback = summarize_title(&goal);
+                    if !fallback.is_empty() {
+                        self.session_title = Some(fallback);
+                    }
+                }
                 self.messages.push(ChatMessage::user(sub.llm_prompt));
                 Some(goal)
             }
@@ -1511,6 +1746,7 @@ impl Agent {
                     },
                     Some(events),
                 );
+                self.maybe_queue_turn_title_job();
                 emit_usage(
                     events,
                     last_step_prompt_tokens,
@@ -1698,6 +1934,7 @@ impl Agent {
                     },
                     Some(events),
                 );
+                self.maybe_queue_turn_title_job();
                 let _ = events.send(AgentEvent::StatusUpdated(update)).await;
                 emit_usage(
                     events,
@@ -2844,6 +3081,174 @@ fn build_tools_and_prompt(
         effective_system_prompt.push_str(&toolbox.skills.format_catalog_for_system_prompt());
     }
     (tool_defs, effective_system_prompt)
+}
+
+/// Build a compact conversation excerpt (up to ~2,400 chars) for out-of-band title generation,
+/// focusing on user prompts and concise final assistant answers while skipping skill payloads and
+/// raw tool dumps.
+fn build_turn_title_context(messages: &[ChatMessage]) -> String {
+    const MAX_TOTAL_CHARS: usize = 2400;
+    const MAX_USER_CHARS: usize = 600;
+    const MAX_ASSISTANT_CHARS: usize = 400;
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for msg in messages {
+        match msg.role {
+            Role::User => {
+                let Some(raw) = msg.content_text() else {
+                    continue;
+                };
+                // Skip synthetic image-only follow-ups.
+                if msg.content.as_ref().is_some_and(|c| c.has_images()) {
+                    continue;
+                }
+                let stripped = strip_skill_content_blocks(raw);
+                let trimmed = stripped.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let snippet: String = trimmed.chars().take(MAX_USER_CHARS).collect();
+                let entry = format!("User: {snippet}");
+                if total_chars + entry.len() > MAX_TOTAL_CHARS && !sections.is_empty() {
+                    break;
+                }
+                total_chars += entry.len();
+                sections.push(entry);
+            }
+            Role::Assistant if msg.tool_calls.is_none() => {
+                let Some(raw) = msg.content_text() else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let snippet: String = trimmed.chars().take(MAX_ASSISTANT_CHARS).collect();
+                let entry = format!("Assistant: {snippet}");
+                if total_chars + entry.len() > MAX_TOTAL_CHARS && !sections.is_empty() {
+                    break;
+                }
+                total_chars += entry.len();
+                sections.push(entry);
+            }
+            _ => {}
+        }
+    }
+
+    sections.join("\n\n")
+}
+
+/// Sanitize raw LLM title output into a clean, single-line session title (`<= 72` chars),
+/// stripping markdown formatting, quotes, common `Title:` prefixes, and control characters.
+pub fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+
+    let mut s = first_line
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+
+    // Strip leading markdown heading markers / list bullets.
+    let mut cur = s.trim();
+    cur = cur.trim_start_matches('#').trim_start();
+    if let Some(rest) = cur
+        .strip_prefix("- ")
+        .or_else(|| cur.strip_prefix("* "))
+        .or_else(|| cur.strip_prefix("• "))
+    {
+        cur = rest.trim_start();
+    }
+
+    // Strip common prefixes case-insensitively (`Title:`, `Session title:`, `Goal:`).
+    let lower = cur.to_ascii_lowercase();
+    for prefix in ["session title:", "title:", "goal:", "topic:"] {
+        if lower.starts_with(prefix) {
+            cur = cur[prefix.len()..].trim_start();
+            break;
+        }
+    }
+
+    // Strip wrapping markdown emphasis / quotes / backticks and trailing punctuation repeatedly
+    // so combinations like `"**Fix bug**."` or `` `Fix bug`! `` unwrap cleanly in any order.
+    loop {
+        let before = cur;
+        cur = cur.trim().trim_end_matches(['.', ':', ';', '!']).trim();
+        for (open, close) in [
+            ("**", "**"),
+            ("__", "__"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+            ("*", "*"),
+            ("_", "_"),
+        ] {
+            if let Some(inner) = cur.strip_prefix(open).and_then(|x| x.strip_suffix(close)) {
+                cur = inner.trim();
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+
+    s = summarize_title(cur);
+    if s.chars().count() < 2 {
+        return None;
+    }
+    Some(s)
+}
+
+/// Execute an out-of-band, tool-free background LLM request to generate a concise session title.
+///
+/// Best-effort: returns `None` on cancellation, timeout, transport error, or unusable output,
+/// and silently ignores `StreamDelta::Reasoning` tokens from thinking models.
+pub async fn generate_session_title(
+    llm: Arc<dyn LlmClient>,
+    job: TitleGenerationJob,
+    cancel: CancellationToken,
+) -> Option<String> {
+    let req = ChatRequest {
+        model: job.model,
+        messages: job.messages,
+        tools: Vec::new(),
+        temperature: Some(0.2),
+        max_tokens: job.max_tokens,
+    };
+
+    let work = async {
+        let mut stream = llm.chat_stream(req, cancel.clone()).await.ok()?;
+        let mut content = String::new();
+        while let Some(item) = stream.next().await {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            match item {
+                Ok(StreamDelta::Content(chunk)) => {
+                    content.push_str(&chunk);
+                    if content.len() >= 512 {
+                        break;
+                    }
+                }
+                Ok(StreamDelta::Reasoning(_))
+                | Ok(StreamDelta::ToolCallDelta { .. })
+                | Ok(StreamDelta::Usage(_))
+                | Ok(StreamDelta::FinishReason(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        sanitize_generated_title(&content)
+    };
+
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        res = tokio::time::timeout(TITLE_GENERATION_TIMEOUT, work) => res.ok().flatten(),
+    }
 }
 
 fn truncate_explore_preview(findings: &str, max_lines: usize, max_bytes: usize) -> String {
@@ -4618,6 +5023,8 @@ mod tests {
                 dir: sessions_root.path().to_path_buf(),
                 max_sessions_per_workspace: 50,
                 max_age_days: Some(30),
+                auto_title: false,
+                title_model: None,
             },
         ));
         let writer = store.create_session(&ws, "test-model").unwrap();
@@ -4733,6 +5140,214 @@ mod tests {
             brokered
                 .effective_system_prompt()
                 .contains("ONLY content relayed to the user is what you pass to `question` and `status_update`")
+        );
+    }
+
+    #[test]
+    fn sanitize_generated_title_strips_markdown_quotes_and_prefixes() {
+        assert_eq!(
+            sanitize_generated_title(
+                "\n  # Title: \"**Fix async socket reconnect**.\"  \nsecond line"
+            ),
+            Some("Fix async socket reconnect".to_string())
+        );
+        assert_eq!(
+            sanitize_generated_title("Session title: `Add auto-titling support`!"),
+            Some("Add auto-titling support".to_string())
+        );
+        assert_eq!(sanitize_generated_title("   \n\"\"  "), None);
+        assert_eq!(sanitize_generated_title("."), None);
+    }
+
+    #[tokio::test]
+    async fn auto_title_triggers_on_turn_1_turn_3_and_compaction_and_respects_manual_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let sessions_root = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::session::JsonlSessionStore::new(
+            &crate::session::SessionConfig {
+                enabled: true,
+                dir: sessions_root.path().to_path_buf(),
+                max_sessions_per_workspace: 50,
+                max_age_days: Some(30),
+                auto_title: true,
+                title_model: Some("fast-title-model".into()),
+            },
+        ));
+        let writer = store.create_session(&ws, "main-model").unwrap();
+        let sid = writer.session_id().unwrap().to_string();
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            // Turn 1 main reply
+            vec![Ok(StreamDelta::Content("Let's inspect auth.rs.".into()))],
+            // Turn 1 background title generation (includes reasoning tokens that must be ignored)
+            vec![
+                Ok(StreamDelta::Reasoning(
+                    "The user wants to inspect auth.".into(),
+                )),
+                Ok(StreamDelta::Content(
+                    "Title: \"Debug Auth Token Refresh.\"".into(),
+                )),
+            ],
+            // Turn 2 main reply (no title job!)
+            vec![Ok(StreamDelta::Content("Found the bug in jwt.rs.".into()))],
+            // Turn 3 main reply
+            vec![Ok(StreamDelta::Content("Fixed and verified tests.".into()))],
+            // Turn 3 background title refinement
+            vec![Ok(StreamDelta::Content("**Fix JWT Refresh Expiry**".into()))],
+            // Manual /compact summary
+            vec![Ok(StreamDelta::Content(
+                "Summary: fixed JWT refresh expiry and added tests.".into(),
+            ))],
+            // Post-compaction title refresh
+            vec![Ok(StreamDelta::Content(
+                "JWT Refresh Fix and Tests".into(),
+            ))],
+        ]));
+        let mut opts = AgentOptions::basic(
+            "main-model".into(),
+            "sys".into(),
+            None,
+            Some(256),
+            None,
+            false,
+        );
+        opts.auto_title = true;
+        opts.title_model = Some("fast-title-model".into());
+
+        let mut agent = Agent::with_toolbox(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            AgentToolbox {
+                bash: Arc::new(MockExecutor {
+                    cancel_during_run: false,
+                }),
+                ro_bash: None,
+                fs_tools: None,
+                webfetch: None,
+                prompter: None,
+                skills: Arc::new(SkillRegistry::empty()),
+            },
+            opts,
+        );
+        agent.attach_session(store.clone(), ws.clone(), writer);
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+
+        // Turn 1 -> queues TitleGenerationJob using configured `title_model`.
+        agent
+            .run_submission(
+                PromptSubmission::plain("Can you take a look at this?"),
+                CancellationToken::new(),
+                &ev_tx,
+            )
+            .await;
+        let job1 = agent
+            .take_pending_title_job()
+            .expect("Turn 1 must queue auto-title job");
+        assert_eq!(job1.session_id, sid);
+        assert_eq!(job1.model, "fast-title-model");
+        assert_eq!(job1.max_tokens, Some(512));
+        let t1 = generate_session_title(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            job1,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Turn 1 title must sanitize cleanly");
+        assert_eq!(t1, "Debug Auth Token Refresh");
+        agent
+            .set_session_title(&t1, false, Some(&sid), &ev_tx)
+            .await;
+        assert_eq!(
+            store.list_sessions(&ws).unwrap()[0].title,
+            "Debug Auth Token Refresh"
+        );
+
+        // Turn 2 -> must NOT queue an auto-title job.
+        agent
+            .run_submission(
+                PromptSubmission::plain("Check jwt.rs next"),
+                CancellationToken::new(),
+                &ev_tx,
+            )
+            .await;
+        assert!(agent.take_pending_title_job().is_none());
+
+        // Turn 3 -> queues refinement job.
+        agent
+            .run_submission(
+                PromptSubmission::plain("Fix the expiry check and run tests"),
+                CancellationToken::new(),
+                &ev_tx,
+            )
+            .await;
+        let job3 = agent
+            .take_pending_title_job()
+            .expect("Turn 3 must queue auto-title refinement");
+        let t3 = generate_session_title(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            job3,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t3, "Fix JWT Refresh Expiry");
+        agent
+            .set_session_title(&t3, false, Some(&sid), &ev_tx)
+            .await;
+        assert_eq!(
+            store.list_sessions(&ws).unwrap()[0].title,
+            "Fix JWT Refresh Expiry"
+        );
+
+        // Compaction -> queues post-compaction title refresh.
+        agent.compact_now(CancellationToken::new(), &ev_tx).await;
+        let job_compact = agent
+            .take_pending_title_job()
+            .expect("compaction must queue auto-title refresh");
+        let t_compact = generate_session_title(
+            Arc::clone(&llm) as Arc<dyn LlmClient>,
+            job_compact,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t_compact, "JWT Refresh Fix and Tests");
+        agent
+            .set_session_title(&t_compact, false, Some(&sid), &ev_tx)
+            .await;
+        assert_eq!(
+            store.list_sessions(&ws).unwrap()[0].title,
+            "JWT Refresh Fix and Tests"
+        );
+
+        // Manual rename via /title locks out any subsequent auto-title updates.
+        agent
+            .set_session_title("Pinned Release Audit", true, None, &ev_tx)
+            .await;
+        agent
+            .set_session_title("Should Be Ignored", false, Some(&sid), &ev_tx)
+            .await;
+        assert_eq!(
+            store.list_sessions(&ws).unwrap()[0].title,
+            "Pinned Release Audit"
+        );
+
+        // Verify emitted TitleChanged events include both auto and manual updates.
+        let mut titles = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let AgentEvent::TitleChanged { title, manual } = ev {
+                titles.push((title, manual));
+            }
+        }
+        assert_eq!(
+            titles,
+            vec![
+                ("Debug Auth Token Refresh".into(), false),
+                ("Fix JWT Refresh Expiry".into(), false),
+                ("JWT Refresh Fix and Tests".into(), false),
+                ("Pinned Release Audit".into(), true),
+            ]
         );
     }
 

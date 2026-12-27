@@ -83,6 +83,7 @@ pub enum AppAction {
     ClearHistory,
     OpenSessionsModal,
     SwitchSession(String),
+    SetSessionTitle(String),
     DeleteSession(String),
     RefreshModels,
     SwitchModel {
@@ -2219,6 +2220,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, Option<&str>, bool)] = &[
         Some("/resume"),
         false,
     ),
+    ("/title", "Show or rename the current session title", None, true),
     ("/continue", "Resume an interrupted turn directly", None, false),
     ("/compact", "Summarize and compact conversation history", None, false),
     ("/clear", "Start a fresh session (keeps prior saved)", None, false),
@@ -2293,6 +2295,7 @@ pub struct AppState {
     pub vision_enabled: bool,
     pub workspace_display: String,
     pub current_session_id: Option<String>,
+    pub current_session_title: Option<String>,
     /// True once the active session is durably persisted on disk and safely resumable via `--resume`.
     pub session_persisted: bool,
     pub session_persistence_enabled: bool,
@@ -2363,6 +2366,7 @@ impl AppState {
             vision_enabled: false,
             workspace_display,
             current_session_id: None,
+            current_session_title: None,
             session_persisted: false,
             session_persistence_enabled: false,
             last_prompt_submission: None,
@@ -2629,6 +2633,7 @@ impl AppState {
         self.idle_title_marker = IdleTitleMarker::None;
         self.pending_turn_outcome = PendingTurnOutcome::Completed;
         self.current_session_id = Some(loaded.id.clone());
+        self.current_session_title = loaded.title.clone();
         self.session_persisted = true;
         self.scroll_offset = 0;
         self.follow_bottom = true;
@@ -2979,9 +2984,12 @@ impl AppState {
                     cache: BlockRenderCache::default(),
                 });
             }
-            SessionRecord::ToolBatchImages { .. }
-            | SessionRecord::TurnEnded { .. }
-            | SessionRecord::TitleChanged { .. } => {}
+            SessionRecord::TitleChanged { title, .. } => {
+                if !title.trim().is_empty() {
+                    self.current_session_title = Some(title);
+                }
+            }
+            SessionRecord::ToolBatchImages { .. } | SessionRecord::TurnEnded { .. } => {}
             SessionRecord::AssistantFinal { content } => {
                 self.blocks.push(TranscriptBlock::AssistantMarkdown {
                     text: content,
@@ -4602,6 +4610,22 @@ impl AppState {
                     self.dirty = true;
                     return AppAction::ContinueTurn;
                 }
+                "/title" => {
+                    let rest = raw["/title".len()..].trim().to_string();
+                    self.composer.clear();
+                    if rest.is_empty() {
+                        let msg = match &self.current_session_title {
+                            Some(t) => format!("Session title: {t}"),
+                            None => "Session has no title yet. Use /title <new title> to set one."
+                                .to_string(),
+                        };
+                        self.push_notice(NoticeKind::Info, msg);
+                        self.dirty = true;
+                        return AppAction::None;
+                    }
+                    self.dirty = true;
+                    return AppAction::SetSessionTitle(rest);
+                }
                 "/clear" => {
                     if self.is_busy() {
                         self.set_toast("Cancel active turn first (Esc) before /clear");
@@ -4613,6 +4637,7 @@ impl AppState {
                     self.telemetry = None;
                     self.step_tps_updated_this_turn = false;
                     self.idle_title_marker = IdleTitleMarker::None;
+                    self.current_session_title = None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
                     self.set_toast(if self.session_persistence_enabled {
@@ -5181,6 +5206,12 @@ impl AppState {
                         );
                     }
                     self.set_toast(format!("Model: {model}"));
+                }
+            }
+            AgentEvent::TitleChanged { title, manual } => {
+                self.current_session_title = Some(title.clone());
+                if manual {
+                    self.set_toast(format!("Title: {title}"));
                 }
             }
             AgentEvent::SessionWarning(msg) => {
