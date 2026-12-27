@@ -1871,6 +1871,32 @@ impl Agent {
                         image,
                         record,
                     } => {
+                        if let SessionRecord::ToolResultSynthetic {
+                            call_id,
+                            tool_name,
+                            reason,
+                            ..
+                        } = &record
+                        {
+                            let detail = message
+                                .content_text()
+                                .and_then(|t| t.lines().next())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let summary = match detail {
+                                Some(d) => format!("{tool_name} ({reason}: {d})"),
+                                None => format!("{tool_name} ({reason})"),
+                            };
+                            let _ = events
+                                .send(AgentEvent::ToolActivity {
+                                    call_id: call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    summary,
+                                    diff_preview: None,
+                                    is_error: true,
+                                })
+                                .await;
+                        }
                         self.persist_record(&record, Some(events));
                         staged_results.push(message);
                         if let Some(att) = image {
@@ -3577,7 +3603,7 @@ mod tests {
             cancel_during_run: false,
         });
         let mut agent = Agent::new(llm, tools, test_opts(5));
-        let (tx, _rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(64);
         agent
             .run_turn("test".into(), CancellationToken::new(), &tx)
             .await;
@@ -3590,6 +3616,23 @@ mod tests {
                 .content_text()
                 .unwrap()
                 .contains("invalid JSON arguments")
+        );
+
+        let mut saw_error_card = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::ToolFinished {
+                status: ToolRunStatus::ExitCode(1),
+                output_preview,
+                ..
+            } = ev
+                && output_preview.contains("invalid JSON arguments")
+            {
+                saw_error_card = true;
+            }
+        }
+        assert!(
+            saw_error_card,
+            "malformed bash JSON arguments must emit a visible error card to the TUI"
         );
     }
 
@@ -5504,13 +5547,20 @@ mod tests {
             files: vec![],
         };
 
-        // Model first tries a disallowed `bash` call, then calls `save_lesson`, then replies.
+        // Model first tries a disallowed `bash` call, then a malformed `save_lesson` missing `slug`,
+        // then a valid `save_lesson`, then replies.
         let llm = Arc::new(ScriptedLlm::new(vec![
             vec![Ok(StreamDelta::ToolCallDelta {
                 index: 0,
                 id: Some("tc_bash".into()),
                 name: Some("bash".into()),
                 arguments: Some(r#"{"command":"ls"}"#.into()),
+            })],
+            vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("tc_bad_lesson".into()),
+                name: Some("save_lesson".into()),
+                arguments: Some(r#"{"kind":"new_skill"}"#.into()),
             })],
             vec![Ok(StreamDelta::ToolCallDelta {
                 index: 0,
@@ -5577,10 +5627,12 @@ mod tests {
 
         assert!(lessons_dir.join("xterm-mouse-modes.md").is_file());
         let mut saw_bash_error = false;
+        let mut saw_missing_slug_error = false;
         let mut saw_lesson_diff = false;
         while let Ok(ev) = ev_rx.try_recv() {
             if let AgentEvent::ToolActivity {
                 tool_name,
+                summary,
                 diff_preview,
                 is_error,
                 ..
@@ -5589,12 +5641,19 @@ mod tests {
                 if tool_name == "bash" && is_error {
                     saw_bash_error = true;
                 }
+                if tool_name == "save_lesson" && is_error && summary.contains("invalid arguments") {
+                    saw_missing_slug_error = true;
+                }
                 if tool_name == "save_lesson" && !is_error && diff_preview.is_some() {
                     saw_lesson_diff = true;
                 }
             }
         }
         assert!(saw_bash_error, "disallowed bash call must be rejected in learn mode");
+        assert!(
+            saw_missing_slug_error,
+            "malformed save_lesson call must surface a visible error ToolActivity in TUI"
+        );
         assert!(saw_lesson_diff, "save_lesson must emit diff_preview ToolActivity");
     }
 

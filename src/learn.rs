@@ -79,7 +79,9 @@ impl LessonScope {
 #[serde(deny_unknown_fields)]
 pub struct SaveLessonArgs {
     /// Filename slug (`[a-z0-9_-]`, 1..=80 chars, starts with ASCII alphanumeric); saved as `<slug>.md`.
-    pub slug: String,
+    /// Required in the tool schema; if omitted by a model, derived cleanly from `name` / `target_skill`.
+    #[serde(default)]
+    pub slug: Option<String>,
     /// Whether this lesson proposes a brand-new skill or an update to an existing skill.
     pub kind: LessonKind,
     /// Existing skill ID (required when `kind == update_skill`) or suggested new skill ID.
@@ -154,6 +156,34 @@ pub fn is_valid_lesson_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// Derive a clean `[a-z0-9_-]` lesson slug from a human-readable title or skill ID when a model
+/// omits `slug`. Returns `None` if no ASCII alphanumeric characters are present.
+pub fn derive_lesson_slug(source: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in source.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace() || ch == '/' || ch == ':')
+            && !out.is_empty()
+            && !last_dash
+        {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= MAX_SLUG_LEN {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches(['-', '_']).to_string();
+    if is_valid_lesson_slug(&trimmed) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 /// List existing `*.md` lesson slugs currently stored in `lessons_dir` (sorted alphabetically).
 pub fn list_existing_lesson_slugs(lessons_dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(lessons_dir) else {
@@ -186,7 +216,10 @@ pub fn save_lesson_tool_definition() -> ToolDefinition {
                 "staging lessons directory so it can later be promoted into a reusable skill. ",
                 "Always present your candidate lessons to the user and get their approval before ",
                 "calling this tool. Prefer updating an existing skill (`kind: \"update_skill\"`) ",
-                "when the lesson extends an already-discovered skill."
+                "when the lesson extends an already-discovered skill. ",
+                "Always include every required field—in particular `slug` (the output filename ",
+                "`<slug>.md`, distinct from `name` and `target_skill`), `kind`, `suggested_scope`, ",
+                "`name`, `description`, `obstacles`, and `content`."
             )
             .to_string(),
             parameters: json!({
@@ -203,7 +236,8 @@ pub fn save_lesson_tool_definition() -> ToolDefinition {
                 "properties": {
                     "slug": {
                         "type": "string",
-                        "description": "Short lowercase filename slug (`[a-z0-9_-]`, e.g. `xterm-mouse-modes` or `rust-tui-update`). Saved as `<slug>.md`."
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,79}$",
+                        "description": "REQUIRED lowercase filename slug (`[a-z0-9_-]`, e.g. `xterm-mouse-modes` or `rust-tui-mouse-fix`) determining the saved file `<slug>.md`. Always pass this even when `target_skill` is set."
                     },
                     "kind": {
                         "type": "string",
@@ -212,7 +246,7 @@ pub fn save_lesson_tool_definition() -> ToolDefinition {
                     },
                     "target_skill": {
                         "type": "string",
-                        "description": "Existing skill ID to update (required when kind is `update_skill`) or suggested skill ID for a new skill."
+                        "description": "Existing skill ID to update (required when kind is `update_skill`) or suggested skill ID for a new skill. Separate from `slug`."
                     },
                     "suggested_scope": {
                         "type": "string",
@@ -272,23 +306,48 @@ impl LessonWriter {
     /// Validate and save (or update) `<lessons_dir>/<slug>.md` with private `0700`/`0600`
     /// permissions, symlink protection (`O_NOFOLLOW`), and a unified diff preview.
     pub fn save(&self, args: SaveLessonArgs) -> SaveLessonOutput {
-        let slug = args.slug.trim().to_string();
-        if !is_valid_lesson_slug(&slug) {
-            return SaveLessonOutput {
-                llm_output: format!(
-                    "Error: invalid lesson slug '{}'. Use 1..={MAX_SLUG_LEN} lowercase ASCII letters, digits, '-', or '_' starting with a letter or digit.",
-                    args.slug
-                ),
-                summary: format!("save_lesson {} (invalid slug)", args.slug),
-                diff_preview: None,
-                is_error: true,
-            };
-        }
-
         let name = args.name.trim();
         let description = args.description.trim();
         let obstacles = args.obstacles.trim();
         let content = args.content.trim();
+        let target_skill = args
+            .target_skill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let slug = match args.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                if !is_valid_lesson_slug(explicit) {
+                    return SaveLessonOutput {
+                        llm_output: format!(
+                            "Error: invalid lesson slug '{explicit}'. Use 1..={MAX_SLUG_LEN} lowercase ASCII letters, digits, '-', or '_' starting with a letter or digit."
+                        ),
+                        summary: format!("save_lesson {explicit} (invalid slug)"),
+                        diff_preview: None,
+                        is_error: true,
+                    };
+                }
+                explicit.to_string()
+            }
+            None => match derive_lesson_slug(name)
+                .or_else(|| target_skill.as_deref().and_then(derive_lesson_slug))
+            {
+                Some(derived) => derived,
+                None => {
+                    return SaveLessonOutput {
+                        llm_output: format!(
+                            "Error: missing `slug` and could not derive a valid slug from `name`/`target_skill`. Pass a lowercase ASCII `slug` (`[a-z0-9_-]`, 1..={MAX_SLUG_LEN} chars)."
+                        ),
+                        summary: "save_lesson (missing slug)".to_string(),
+                        diff_preview: None,
+                        is_error: true,
+                    };
+                }
+            },
+        };
+
         if name.is_empty() || description.is_empty() || obstacles.is_empty() || content.is_empty() {
             return SaveLessonOutput {
                 llm_output: "Error: `name`, `description`, `obstacles`, and `content` must all be non-empty.".to_string(),
@@ -298,12 +357,6 @@ impl LessonWriter {
             };
         }
 
-        let target_skill = args
-            .target_skill
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
         if args.kind == LessonKind::UpdateSkill && target_skill.is_none() {
             return SaveLessonOutput {
                 llm_output: "Error: `target_skill` is required when `kind` is `update_skill`."
@@ -1329,7 +1382,7 @@ mod tests {
         );
 
         let args = SaveLessonArgs {
-            slug: "xterm-mouse".into(),
+            slug: Some("xterm-mouse".into()),
             kind: LessonKind::UpdateSkill,
             target_skill: Some("rust-tui".into()),
             suggested_scope: LessonScope::Global,
@@ -1378,11 +1431,39 @@ mod tests {
         let forced = other_writer.save(force_args);
         assert!(!forced.is_error, "{}", forced.llm_output);
 
-        // 4. Missing target_skill for update_skill is rejected.
-        let mut missing_target = args;
-        missing_target.slug = "bad-update".into();
+        // 4. Missing target_skill for update_skill is rejected; omitted slug derives cleanly from name.
+        let mut missing_target = args.clone();
+        missing_target.slug = Some("bad-update".into());
         missing_target.target_skill = None;
         assert!(writer.save(missing_target).is_error);
+
+        let derived_res = writer.save(SaveLessonArgs {
+            slug: None,
+            kind: LessonKind::NewSkill,
+            target_skill: None,
+            suggested_scope: LessonScope::Workspace,
+            name: "Broker Reconnect: Idempotent Replay!".into(),
+            description: "Use when implementing Unix socket broker reconnects.".into(),
+            obstacles: "Replayed outcomes caused duplicates.".into(),
+            content: "Track seen IDs per worker PID.".into(),
+            overwrite: false,
+        });
+        assert!(!derived_res.is_error, "{}", derived_res.llm_output);
+        assert!(lessons_dir.join("broker-reconnect-idempotent-replay.md").is_file());
+
+        // Explicit invalid/traversal slug is still strictly rejected (never auto-normalized).
+        let bad_slug = writer.save(SaveLessonArgs {
+            slug: Some("../escape".into()),
+            kind: LessonKind::NewSkill,
+            target_skill: None,
+            suggested_scope: LessonScope::Workspace,
+            name: "Escape".into(),
+            description: "Desc".into(),
+            obstacles: "Obs".into(),
+            content: "Body".into(),
+            overwrite: false,
+        });
+        assert!(bad_slug.is_error);
 
         // 5. Symlink target inside lessons_dir is rejected.
         #[cfg(unix)]
@@ -1391,7 +1472,7 @@ mod tests {
             fs::write(&outside, "secret").unwrap();
             std::os::unix::fs::symlink(&outside, lessons_dir.join("evil.md")).unwrap();
             let sym_res = writer.save(SaveLessonArgs {
-                slug: "evil".into(),
+                slug: Some("evil".into()),
                 kind: LessonKind::NewSkill,
                 target_skill: None,
                 suggested_scope: LessonScope::Workspace,
@@ -1407,7 +1488,11 @@ mod tests {
 
         assert_eq!(
             list_existing_lesson_slugs(&lessons_dir),
-            vec!["evil".to_string(), "xterm-mouse".to_string()]
+            vec![
+                "broker-reconnect-idempotent-replay".to_string(),
+                "evil".to_string(),
+                "xterm-mouse".to_string(),
+            ]
         );
     }
 
