@@ -231,6 +231,164 @@ impl TranscriptBlock {
 
     /// Whether this block currently holds a syntax-highlighted render cache entry.
     pub fn is_cache_highlighted(&self) -> bool {
+        self.cache_ref().is_highlighted()
+    }
+
+    /// Whether this block currently has materialized `Vec<Line<'static>>` allocated in its cache.
+    pub fn has_materialized_cache(&self) -> bool {
+        self.cache_ref().has_materialized_lines()
+    }
+
+    /// Record the frame epoch in which this block's rendered lines were last used (for LRU eviction).
+    pub fn touch_cache(&mut self, epoch: u64) {
+        self.cache_mut().touch(epoch);
+    }
+
+    /// Last frame epoch in which this block's rendered lines were used.
+    pub fn cache_last_used_epoch(&self) -> u64 {
+        self.cache_ref().last_used_epoch()
+    }
+
+    /// Evict materialized `Line` allocations while retaining `measured_height` for scrollbar accuracy.
+    pub fn evict_cache_lines(&mut self) -> bool {
+        self.cache_mut().evict_lines()
+    }
+
+    /// Exact cached height for `width` if this block has been rendered/measured at the current state
+    /// (retained even after LRU eviction of materialized lines).
+    pub fn measured_height(&self, width: u16) -> Option<usize> {
+        let w = width.max(10);
+        let collapsed = self.cache_key_collapsed();
+        let version = self.cache_version();
+        self.cache_ref().measured_height(w, collapsed, version)
+    }
+
+    /// Exact cached height when known, otherwise a strictly O(1) heuristic estimate (never scanning
+    /// full text buffers) so total height / scrollbar calculations stay sub-millisecond even across
+    /// 20,000+ transcript blocks.
+    pub fn height_or_estimate(&self, width: u16) -> usize {
+        if let Some(exact) = self.measured_height(width) {
+            return exact;
+        }
+        let w = width.max(10) as usize;
+        let inner_w = w.saturating_sub(TEXT_RAIL_OFFSET + CARD_PAD_RIGHT).max(4);
+        match self {
+            TranscriptBlock::User { text, .. } => 2 + (text.len() / inner_w).max(1),
+            TranscriptBlock::Reasoning {
+                text, collapsed, ..
+            } => {
+                if *collapsed || text.is_empty() {
+                    1
+                } else {
+                    1 + (text.len() / inner_w).max(1)
+                }
+            }
+            TranscriptBlock::AssistantMarkdown { text, footer, .. } => {
+                let base = (text.len() / inner_w).max(1);
+                base + if footer.is_some() { 2 } else { 0 }
+            }
+            TranscriptBlock::ToolCall {
+                command,
+                output,
+                collapsed,
+                expanded,
+                ..
+            } => {
+                let hdr = 3 + (command.len() / inner_w);
+                if *collapsed || output.is_empty() {
+                    hdr
+                } else if *expanded {
+                    hdr + 1 + (output.len() / inner_w).max(1)
+                } else {
+                    hdr + 1 + (output.len() / inner_w).clamp(1, BASH_PREVIEW_LINES + 1)
+                }
+            }
+            TranscriptBlock::QuestionSummary {
+                answers, dismissed, ..
+            } => {
+                if *dismissed {
+                    3
+                } else {
+                    2 + answers.len().max(1) * 3
+                }
+            }
+            TranscriptBlock::SkillLoaded { .. } => 1,
+            TranscriptBlock::ToolActivity {
+                diff_preview,
+                diff_mode,
+                ..
+            } => match diff_preview {
+                None => 1,
+                Some(_) if *diff_mode == CardDisplayMode::Collapsed => 3,
+                Some(diff) if *diff_mode == CardDisplayMode::Expanded => {
+                    4 + (diff.len() / inner_w).max(1)
+                }
+                Some(diff) => 4 + (diff.len() / inner_w).clamp(1, DIFF_PREVIEW_LINES + 1),
+            },
+            TranscriptBlock::ExploreCard {
+                preview,
+                display_mode,
+                ..
+            } => {
+                if *display_mode == CardDisplayMode::Collapsed || preview.is_empty() {
+                    3
+                } else if *display_mode == CardDisplayMode::Expanded {
+                    4 + (preview.len() / inner_w).max(1)
+                } else {
+                    4 + (preview.len() / inner_w).clamp(1, EXPLORE_PREVIEW_LINES + 1)
+                }
+            }
+            TranscriptBlock::Notice { text, .. } => (text.len() / inner_w).max(1),
+            TranscriptBlock::Compacted {
+                message, collapsed, ..
+            } => {
+                if *collapsed || message.is_empty() {
+                    1
+                } else {
+                    6 + (message.len() / inner_w).max(1)
+                }
+            }
+            TranscriptBlock::StatusUpdate { message, .. } => 3 + (message.len() / inner_w).max(1),
+        }
+    }
+
+    fn cache_key_collapsed(&self) -> bool {
+        match self {
+            TranscriptBlock::User { .. }
+            | TranscriptBlock::QuestionSummary { .. }
+            | TranscriptBlock::SkillLoaded { .. }
+            | TranscriptBlock::Notice { .. }
+            | TranscriptBlock::StatusUpdate { .. } => false,
+            TranscriptBlock::Reasoning { collapsed, .. }
+            | TranscriptBlock::ToolCall { collapsed, .. }
+            | TranscriptBlock::Compacted { collapsed, .. } => *collapsed,
+            TranscriptBlock::AssistantMarkdown { streaming, .. } => *streaming,
+            TranscriptBlock::ToolActivity { diff_mode, .. } => {
+                *diff_mode == CardDisplayMode::Collapsed
+            }
+            TranscriptBlock::ExploreCard { display_mode, .. } => {
+                *display_mode == CardDisplayMode::Collapsed
+            }
+        }
+    }
+
+    fn cache_version(&self) -> u64 {
+        match self {
+            TranscriptBlock::User { version, .. }
+            | TranscriptBlock::Reasoning { version, .. }
+            | TranscriptBlock::AssistantMarkdown { version, .. }
+            | TranscriptBlock::ToolCall { version, .. }
+            | TranscriptBlock::QuestionSummary { version, .. }
+            | TranscriptBlock::SkillLoaded { version, .. }
+            | TranscriptBlock::ToolActivity { version, .. }
+            | TranscriptBlock::ExploreCard { version, .. }
+            | TranscriptBlock::Notice { version, .. }
+            | TranscriptBlock::Compacted { version, .. }
+            | TranscriptBlock::StatusUpdate { version, .. } => *version,
+        }
+    }
+
+    fn cache_ref(&self) -> &BlockRenderCache {
         match self {
             TranscriptBlock::User { cache, .. }
             | TranscriptBlock::Reasoning { cache, .. }
@@ -242,7 +400,23 @@ impl TranscriptBlock {
             | TranscriptBlock::ExploreCard { cache, .. }
             | TranscriptBlock::Notice { cache, .. }
             | TranscriptBlock::Compacted { cache, .. }
-            | TranscriptBlock::StatusUpdate { cache, .. } => cache.is_highlighted(),
+            | TranscriptBlock::StatusUpdate { cache, .. } => cache,
+        }
+    }
+
+    fn cache_mut(&mut self) -> &mut BlockRenderCache {
+        match self {
+            TranscriptBlock::User { cache, .. }
+            | TranscriptBlock::Reasoning { cache, .. }
+            | TranscriptBlock::AssistantMarkdown { cache, .. }
+            | TranscriptBlock::ToolCall { cache, .. }
+            | TranscriptBlock::QuestionSummary { cache, .. }
+            | TranscriptBlock::SkillLoaded { cache, .. }
+            | TranscriptBlock::ToolActivity { cache, .. }
+            | TranscriptBlock::ExploreCard { cache, .. }
+            | TranscriptBlock::Notice { cache, .. }
+            | TranscriptBlock::Compacted { cache, .. }
+            | TranscriptBlock::StatusUpdate { cache, .. } => cache,
         }
     }
 
@@ -2436,11 +2610,63 @@ pub fn filtered_model_indices(items: &[ModelInfo], filter: &str) -> Vec<usize> {
     prefix
 }
 
+/// Maximum block count at which `draw_transcript` still eagerly measures off-screen blocks
+/// (layout-only, skipping `syntect`) so small/medium sessions report 100% exact `last_total_lines`.
+/// Above this threshold, off-screen blocks use O(1) cached heights or estimates so drawing,
+/// resizing, and global `t`/`o` folding stay strictly O(viewport_height).
+pub const EXACT_MEASURE_BLOCK_THRESHOLD: usize = 256;
+
+/// Upper cap on the number of transcript blocks holding materialized `Vec<Line<'static>>` in RAM.
+/// When exceeded, the least-recently-used blocks evict their rendered lines while preserving exact
+/// `measured_height` entries.
+pub const MAX_CACHED_RENDER_BLOCKS: usize = 256;
+
+/// Target number of materialized render-cache blocks retained after an LRU eviction sweep.
+pub const TARGET_CACHED_RENDER_BLOCKS: usize = 192;
+
+/// Number of leading blocks within which upward scrolling in follow mode prefetches the previous
+/// older history chunk seamlessly.
+pub const FOLLOW_PREFETCH_TOP_BLOCKS: usize = 4;
+
+/// Viewport anchor locating the top rendered terminal row inside the transcript without requiring
+/// global line measurement of off-screen blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptAnchor {
+    /// Row `row` (`0..banner_lines`) of the top "earlier history" banner in read-only follow mode.
+    Banner(usize),
+    /// Block `block_idx`, row `row_in_block` (`0..block_len` inside the block, or
+    /// `block_len..block_len + gap` inside the semantic blank gap immediately after `block_idx`).
+    Block { block_idx: usize, row_in_block: usize },
+}
+
+/// Source mapping for a single currently visible transcript row (populated by `draw_transcript`
+/// for O(1) mouse click hit-testing and text selection without rescanning off-screen blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibleRowTarget {
+    Block { block_idx: usize, local_row: usize },
+    Gap,
+    LoadEarlierBanner,
+}
+
+/// Requested follow-mode backward pagination action triggered by scrolling up, pressing `g`/`Home`
+/// at row 0, or clicking the top "earlier history" banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadEarlierRequest {
+    /// Seamless scroll-up prefetch: prepend older blocks and keep current screen content anchored.
+    PrefetchKeepPosition,
+    /// Explicit second `g`/`Home` at row 0: prepend older blocks and jump to the top of the new window.
+    JumpToLoadedTop,
+    /// User clicked the top banner: prepend older blocks and scroll up half a page into them.
+    ClickBanner,
+}
+
 /// Read-only live session log follower metadata displayed in the status bar when `AppState`
 /// runs in follow mode (hiding the composer and question panels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowHeaderState {
     pub active: bool,
+    /// Unloaded earlier bytes remaining before the earliest loaded record (`0` = at start of log).
+    pub earlier_bytes: u64,
 }
 
 pub struct AppState {
@@ -2472,6 +2698,17 @@ pub struct AppState {
     pub skills: Arc<SkillRegistry>,
     pub scroll_offset: usize,
     pub follow_bottom: bool,
+    /// Block-anchored top visible row for O(viewport) rendering, stable resizing, and zero-jump
+    /// history prepending.
+    pub viewport_anchor: Option<TranscriptAnchor>,
+    /// Global line index corresponding to `visible_rows[0]` from the most recent frame draw.
+    pub visible_start_line: usize,
+    /// Per-screen-row target mapping from the most recent `draw_transcript` for O(1) hit-testing.
+    pub visible_rows: Vec<VisibleRowTarget>,
+    /// Monotonic frame draw counter used for LRU eviction of `BlockRenderCache` line buffers.
+    pub render_epoch: u64,
+    /// Pending backward history load request in read-only follow mode.
+    pub pending_load_earlier: Option<LoadEarlierRequest>,
     pub last_total_lines: usize,
     pub last_viewport_height: usize,
     pub last_content_width: u16,
@@ -2540,6 +2777,11 @@ impl AppState {
             skills: Arc::clone(&skills),
             scroll_offset: 0,
             follow_bottom: true,
+            viewport_anchor: None,
+            visible_start_line: 0,
+            visible_rows: Vec::new(),
+            render_epoch: 0,
+            pending_load_earlier: None,
             last_total_lines: 0,
             last_viewport_height: 1,
             last_content_width: 80,
@@ -2807,6 +3049,9 @@ impl AppState {
         self.session_persisted = true;
         self.scroll_offset = 0;
         self.follow_bottom = true;
+        self.viewport_anchor = None;
+        self.visible_start_line = 0;
+        self.visible_rows.clear();
 
         let reasoning_collapsed = !self.reasoning_expanded_default;
         let tool_collapsed = !self.tool_output_expanded_default;
@@ -3298,6 +3543,115 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Prepend an older chunk of persisted [`SessionRecord`]s loaded backwards by
+    /// [`crate::session::SessionLogFollower::load_older`] without losing newer tail metadata or
+    /// jumping the active viewport.
+    pub fn prepend_session_records(
+        &mut self,
+        records: Vec<SessionRecord>,
+        earlier_bytes: u64,
+        mode: LoadEarlierRequest,
+    ) -> usize {
+        if let Some(follow) = &mut self.read_only_follow {
+            follow.earlier_bytes = earlier_bytes;
+        }
+        if records.is_empty() {
+            if earlier_bytes == 0 && matches!(self.viewport_anchor, Some(TranscriptAnchor::Banner(_)))
+            {
+                self.viewport_anchor = Some(TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                });
+            }
+            self.dirty = true;
+            return 0;
+        }
+
+        let saved_model = std::mem::take(&mut self.model);
+        let saved_workspace = std::mem::take(&mut self.workspace_display);
+        let saved_session_id = self.current_session_id.take();
+        let saved_title = self.current_session_title.take();
+        let saved_telemetry = self.telemetry.take();
+        let existing_blocks = std::mem::take(&mut self.blocks);
+
+        for rec in records {
+            self.apply_session_record(rec);
+        }
+
+        let prepended = self.blocks.len();
+        self.blocks.extend(existing_blocks);
+
+        // Preserve newer tail metadata; only fall back to older chunk metadata if tail lacked it.
+        if !saved_model.is_empty() {
+            self.model = saved_model;
+        }
+        if !saved_workspace.is_empty() {
+            self.workspace_display = saved_workspace;
+        }
+        if saved_session_id.is_some() {
+            self.current_session_id = saved_session_id;
+        }
+        if saved_title.is_some() {
+            self.current_session_title = saved_title;
+        }
+        if saved_telemetry.is_some() {
+            self.telemetry = saved_telemetry;
+        }
+
+        self.selection = None;
+        self.visible_rows.clear();
+
+        if prepended > 0 && !self.follow_bottom {
+            let width = self.last_content_width.max(10);
+            match mode {
+                LoadEarlierRequest::PrefetchKeepPosition => {
+                    self.viewport_anchor = Some(match self.viewport_anchor {
+                        Some(TranscriptAnchor::Block {
+                            block_idx,
+                            row_in_block,
+                        }) => TranscriptAnchor::Block {
+                            block_idx: block_idx + prepended,
+                            row_in_block,
+                        },
+                        Some(TranscriptAnchor::Banner(_)) | None => TranscriptAnchor::Block {
+                            block_idx: prepended.min(self.blocks.len().saturating_sub(1)),
+                            row_in_block: 0,
+                        },
+                    });
+                }
+                LoadEarlierRequest::JumpToLoadedTop => {
+                    self.viewport_anchor = Some(if earlier_bytes > 0 {
+                        TranscriptAnchor::Banner(0)
+                    } else {
+                        TranscriptAnchor::Block {
+                            block_idx: 0,
+                            row_in_block: 0,
+                        }
+                    });
+                    self.scroll_offset = 0;
+                }
+                LoadEarlierRequest::ClickBanner => {
+                    let seam = TranscriptAnchor::Block {
+                        block_idx: prepended.min(self.blocks.len().saturating_sub(1)),
+                        row_in_block: 0,
+                    };
+                    let step = (self.last_viewport_height / 2).max(1);
+                    self.viewport_anchor = Some(self.step_anchor_up(seam, step, width));
+                }
+            }
+        } else if earlier_bytes == 0
+            && matches!(self.viewport_anchor, Some(TranscriptAnchor::Banner(_)))
+        {
+            self.viewport_anchor = Some(TranscriptAnchor::Block {
+                block_idx: 0,
+                row_in_block: 0,
+            });
+        }
+
+        self.dirty = true;
+        prepended
+    }
+
     pub fn terminal_title_state(&self) -> TerminalTitleState {
         match &self.status {
             AgentUiStatus::Idle => match self.idle_title_marker {
@@ -3541,23 +3895,343 @@ impl AppState {
         });
     }
 
-    pub fn scroll_up(&mut self, lines: usize) {
-        if self.scroll_offset > 0 {
-            self.scroll_offset = self.scroll_offset.saturating_sub(lines);
-            self.follow_bottom = false;
-            self.dirty = true;
+    /// Remaining unloaded bytes of earlier history in follow mode (`0` when not following or at start).
+    pub fn follow_earlier_bytes(&self) -> u64 {
+        self.read_only_follow
+            .as_ref()
+            .map(|f| f.earlier_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Number of virtual rows reserved at the very top of the transcript for the follow-mode
+    /// "earlier history" banner (`2` = banner row + 1 blank separator row, or `0`).
+    pub fn banner_line_count(&self) -> usize {
+        if self.follow_earlier_bytes() > 0 { 2 } else { 0 }
+    }
+
+    /// True when the user is scrolled near the top of a tail-windowed follow session and upward
+    /// scrolling should seamlessly prefetch the previous chunk.
+    pub fn is_near_top_for_prefetch(&self) -> bool {
+        if self.follow_earlier_bytes() == 0 || self.follow_bottom {
+            return false;
+        }
+        match self.viewport_anchor {
+            Some(TranscriptAnchor::Banner(_)) => true,
+            Some(TranscriptAnchor::Block { block_idx, .. }) => {
+                block_idx <= FOLLOW_PREFETCH_TOP_BLOCKS
+            }
+            None => self.scroll_offset <= 8,
+        }
+    }
+
+    /// Consume any pending backward history load request for read-only follow mode.
+    pub fn take_pending_load_earlier(&mut self) -> Option<LoadEarlierRequest> {
+        self.pending_load_earlier.take()
+    }
+
+    /// Evict materialized `Vec<Line<'static>>` caches on the least-recently-used blocks whenever
+    /// more than `MAX_CACHED_RENDER_BLOCKS` blocks hold rendered lines, preserving exact
+    /// `measured_height` values so scrollbar and height math remain accurate in bounded RAM.
+    pub fn evict_render_caches_if_needed(&mut self) {
+        if self.blocks.len() <= MAX_CACHED_RENDER_BLOCKS {
+            return;
+        }
+        let mut materialized: Vec<(u64, usize)> = Vec::new();
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if block.has_materialized_cache() {
+                materialized.push((block.cache_last_used_epoch(), idx));
+            }
+        }
+        if materialized.len() <= MAX_CACHED_RENDER_BLOCKS {
+            return;
+        }
+        let to_evict = materialized.len() - TARGET_CACHED_RENDER_BLOCKS;
+        materialized.select_nth_unstable_by_key(to_evict, |&(epoch, _)| epoch);
+        for &(_, idx) in &materialized[..to_evict] {
+            self.blocks[idx].evict_cache_lines();
+        }
+    }
+
+    /// Step a [`TranscriptAnchor`] backwards by `delta` visual rows, measuring only the blocks
+    /// crossed along the way (O(delta)).
+    pub fn step_anchor_up(
+        &mut self,
+        anchor: TranscriptAnchor,
+        delta: usize,
+        width: u16,
+    ) -> TranscriptAnchor {
+        let banner_lines = self.banner_line_count();
+        if self.blocks.is_empty() {
+            return if banner_lines > 0 {
+                TranscriptAnchor::Banner(0)
+            } else {
+                TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                }
+            };
+        }
+
+        let mut rem = delta;
+        let mut block_idx = match anchor {
+            TranscriptAnchor::Banner(row) => {
+                return TranscriptAnchor::Banner(row.saturating_sub(rem));
+            }
+            TranscriptAnchor::Block {
+                block_idx,
+                row_in_block,
+            } => {
+                let clamped_idx = block_idx.min(self.blocks.len() - 1);
+                if rem <= row_in_block {
+                    return TranscriptAnchor::Block {
+                        block_idx: clamped_idx,
+                        row_in_block: row_in_block - rem,
+                    };
+                }
+                rem -= row_in_block;
+                clamped_idx
+            }
+        };
+
+        while rem > 0 {
+            if block_idx == 0 {
+                if banner_lines > 0 {
+                    return TranscriptAnchor::Banner(banner_lines.saturating_sub(rem));
+                }
+                return TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                };
+            }
+            block_idx -= 1;
+            let len = self.blocks[block_idx].render_lines_measured(width).len();
+            self.blocks[block_idx].touch_cache(self.render_epoch);
+            let gap = layout::block_gap_lines(&self.blocks[block_idx], &self.blocks[block_idx + 1]);
+            let span = len + gap;
+            if rem <= span {
+                return TranscriptAnchor::Block {
+                    block_idx,
+                    row_in_block: span - rem,
+                };
+            }
+            rem -= span;
+        }
+
+        TranscriptAnchor::Block {
+            block_idx,
+            row_in_block: 0,
+        }
+    }
+
+    /// Step a [`TranscriptAnchor`] forward by `delta` visual rows, measuring only the blocks
+    /// crossed along the way (O(delta)).
+    pub fn step_anchor_down(
+        &mut self,
+        anchor: TranscriptAnchor,
+        delta: usize,
+        width: u16,
+    ) -> TranscriptAnchor {
+        let banner_lines = self.banner_line_count();
+        if self.blocks.is_empty() {
+            return if banner_lines > 0 {
+                TranscriptAnchor::Banner(0)
+            } else {
+                TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                }
+            };
+        }
+
+        let mut rem = delta;
+        let (mut block_idx, mut row_in_block) = match anchor {
+            TranscriptAnchor::Banner(row) => {
+                if row + rem < banner_lines {
+                    return TranscriptAnchor::Banner(row + rem);
+                }
+                rem = rem.saturating_sub(banner_lines.saturating_sub(row));
+                (0usize, 0usize)
+            }
+            TranscriptAnchor::Block {
+                block_idx,
+                row_in_block,
+            } => (block_idx.min(self.blocks.len() - 1), row_in_block),
+        };
+
+        while rem > 0 {
+            let len = self.blocks[block_idx].render_lines_measured(width).len();
+            self.blocks[block_idx].touch_cache(self.render_epoch);
+            let gap = if block_idx + 1 < self.blocks.len() {
+                layout::block_gap_lines(&self.blocks[block_idx], &self.blocks[block_idx + 1])
+            } else {
+                0
+            };
+            let span = (len + gap).max(1);
+            let clamped_row = row_in_block.min(span.saturating_sub(1));
+            if clamped_row + rem < span {
+                return TranscriptAnchor::Block {
+                    block_idx,
+                    row_in_block: clamped_row + rem,
+                };
+            }
+            if block_idx + 1 >= self.blocks.len() {
+                return TranscriptAnchor::Block {
+                    block_idx,
+                    row_in_block: len.saturating_sub(1),
+                };
+            }
+            rem -= span.saturating_sub(clamped_row);
+            block_idx += 1;
+            row_in_block = 0;
+        }
+
+        TranscriptAnchor::Block {
+            block_idx,
+            row_in_block,
+        }
+    }
+
+    /// Compute the exact top anchor needed to display the final `viewport_height` rows of the
+    /// transcript, measuring only the trailing blocks needed to fill the viewport.
+    pub fn compute_bottom_anchor(
+        &mut self,
+        width: u16,
+        viewport_height: usize,
+    ) -> TranscriptAnchor {
+        let banner_lines = self.banner_line_count();
+        if self.blocks.is_empty() {
+            return if banner_lines > 0 {
+                TranscriptAnchor::Banner(0)
+            } else {
+                TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                }
+            };
+        }
+        let last_idx = self.blocks.len() - 1;
+        let last_len = self.blocks[last_idx].render_lines_measured(width).len();
+        self.blocks[last_idx].touch_cache(self.render_epoch);
+        let vh = viewport_height.max(1);
+        if vh <= last_len {
+            TranscriptAnchor::Block {
+                block_idx: last_idx,
+                row_in_block: last_len - vh,
+            }
         } else {
+            self.step_anchor_up(
+                TranscriptAnchor::Block {
+                    block_idx: last_idx,
+                    row_in_block: 0,
+                },
+                vh - last_len,
+                width,
+            )
+        }
+    }
+
+    /// Return `true` if strictly more than `viewport_height` visual rows remain from `anchor`
+    /// through the end of `self.blocks` (measuring at most ~`viewport_height` rows).
+    pub fn has_more_than_viewport_after(
+        &mut self,
+        anchor: TranscriptAnchor,
+        viewport_height: usize,
+        width: u16,
+    ) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let banner_lines = self.banner_line_count();
+        let mut count = 0usize;
+        let (mut idx, mut start_row) = match anchor {
+            TranscriptAnchor::Banner(r) => {
+                count += banner_lines.saturating_sub(r);
+                if count > viewport_height {
+                    return true;
+                }
+                (0usize, 0usize)
+            }
+            TranscriptAnchor::Block {
+                block_idx,
+                row_in_block,
+            } => (block_idx.min(self.blocks.len() - 1), row_in_block),
+        };
+
+        while idx < self.blocks.len() {
+            let len = self.blocks[idx].render_lines_measured(width).len();
+            self.blocks[idx].touch_cache(self.render_epoch);
+            let gap = if idx + 1 < self.blocks.len() {
+                layout::block_gap_lines(&self.blocks[idx], &self.blocks[idx + 1])
+            } else {
+                0
+            };
+            let span = len + gap;
+            if start_row < span {
+                count += span - start_row;
+                if count > viewport_height {
+                    return true;
+                }
+            }
+            idx += 1;
+            start_row = 0;
+        }
+        false
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        if self.blocks.is_empty() {
             self.follow_bottom = false;
+            return;
+        }
+        let width = self.last_content_width.max(10);
+        let vh = self.last_viewport_height.max(1);
+        let base_anchor = if self.follow_bottom {
+            self.viewport_anchor
+                .unwrap_or_else(|| self.compute_bottom_anchor(width, vh))
+        } else {
+            self.viewport_anchor
+                .unwrap_or_else(|| self.compute_bottom_anchor(width, vh))
+        };
+        let next_anchor = self.step_anchor_up(base_anchor, lines, width);
+        let moved = next_anchor != base_anchor || self.scroll_offset > 0;
+        self.viewport_anchor = Some(next_anchor);
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        self.follow_bottom = false;
+        if moved {
+            self.dirty = true;
         }
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
-        let max_scroll = self
-            .last_total_lines
-            .saturating_sub(self.last_viewport_height);
-        self.scroll_offset = (self.scroll_offset + lines).min(max_scroll);
-        if self.scroll_offset >= max_scroll {
+        if lines == 0 || self.blocks.is_empty() {
+            return;
+        }
+        let width = self.last_content_width.max(10);
+        let vh = self.last_viewport_height.max(1);
+        if self.follow_bottom {
+            self.dirty = true;
+            return;
+        }
+        let base_anchor = self
+            .viewport_anchor
+            .unwrap_or(TranscriptAnchor::Block {
+                block_idx: 0,
+                row_in_block: 0,
+            });
+        let candidate = self.step_anchor_down(base_anchor, lines, width);
+        if !self.has_more_than_viewport_after(candidate, vh, width) {
+            let bottom = self.compute_bottom_anchor(width, vh);
+            self.viewport_anchor = Some(bottom);
+            let max_scroll = self.last_total_lines.saturating_sub(vh);
+            self.scroll_offset = max_scroll;
             self.follow_bottom = true;
+        } else {
+            self.viewport_anchor = Some(candidate);
+            let max_scroll = self.last_total_lines.saturating_sub(vh);
+            self.scroll_offset = (self.scroll_offset + lines).min(max_scroll);
         }
         self.dirty = true;
     }
@@ -3565,7 +4239,37 @@ impl AppState {
     pub fn scroll_to_top(&mut self) {
         self.scroll_offset = 0;
         self.follow_bottom = false;
+        self.viewport_anchor = Some(if self.banner_line_count() > 0 {
+            TranscriptAnchor::Banner(0)
+        } else {
+            TranscriptAnchor::Block {
+                block_idx: 0,
+                row_in_block: 0,
+            }
+        });
         self.dirty = true;
+    }
+
+    /// Follow-mode `g`/`Home`: first press jumps to the top of the currently loaded window without
+    /// loading earlier history; pressing `g`/`Home` again when already at row 0 requests the next
+    /// older chunk so an accidental `g` never loads 80+ MiB at once.
+    pub fn scroll_to_top_or_request_older(&mut self) {
+        let already_at_top = !self.follow_bottom
+            && match self.viewport_anchor {
+                Some(TranscriptAnchor::Banner(0)) => true,
+                Some(TranscriptAnchor::Block {
+                    block_idx: 0,
+                    row_in_block: 0,
+                }) => self.banner_line_count() == 0,
+                None => self.scroll_offset == 0,
+                _ => false,
+            };
+        if already_at_top && self.follow_earlier_bytes() > 0 {
+            self.pending_load_earlier = Some(LoadEarlierRequest::JumpToLoadedTop);
+            self.dirty = true;
+        } else {
+            self.scroll_to_top();
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -3574,6 +4278,7 @@ impl AppState {
             .saturating_sub(self.last_viewport_height);
         self.scroll_offset = max_scroll;
         self.follow_bottom = true;
+        self.viewport_anchor = None;
         self.dirty = true;
     }
 
@@ -4432,6 +5137,10 @@ impl AppState {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll_up(3);
+                if self.is_near_top_for_prefetch() {
+                    self.pending_load_earlier
+                        .get_or_insert(LoadEarlierRequest::PrefetchKeepPosition);
+                }
                 if self.selection.is_some_and(|s| s.dragging) && rect.height > 0 {
                     let pos = self.screen_to_transcript_pos(mouse.column, mouse.row);
                     if let Some(sel) = &mut self.selection {
@@ -4558,38 +5267,59 @@ impl AppState {
     /// header or expand/collapse banner rows. Returns `true` when a block state changed.
     pub fn try_toggle_block_at_line(&mut self, target_line: usize) -> bool {
         let width = self.last_content_width.max(10);
-        let gaps: Vec<usize> = self
-            .blocks
-            .windows(2)
-            .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
-            .collect();
 
-        let mut cursor = 0usize;
+        // O(1) fast path: resolve clicks inside the currently rendered viewport directly via
+        // `visible_rows` without measuring off-screen blocks.
+        if target_line >= self.visible_start_line {
+            let rel = target_line - self.visible_start_line;
+            if let Some(&target) = self.visible_rows.get(rel) {
+                return match target {
+                    VisibleRowTarget::Gap => false,
+                    VisibleRowTarget::LoadEarlierBanner => {
+                        if self.follow_earlier_bytes() > 0 {
+                            self.pending_load_earlier = Some(LoadEarlierRequest::ClickBanner);
+                            self.dirty = true;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    VisibleRowTarget::Block {
+                        block_idx,
+                        local_row,
+                    } => {
+                        let block_start_global = target_line.saturating_sub(local_row);
+                        self.toggle_block_at_index(block_idx, local_row, block_start_global, width)
+                    }
+                };
+            }
+        }
+
+        // Fallback for headless tests or targets outside the last drawn viewport.
+        let banner_lines = self.banner_line_count();
+        if target_line < banner_lines {
+            if self.follow_earlier_bytes() > 0 {
+                self.pending_load_earlier = Some(LoadEarlierRequest::ClickBanner);
+                self.dirty = true;
+                return true;
+            }
+            return false;
+        }
+        let mut cursor = banner_lines;
+        let use_exact = self.blocks.len() <= EXACT_MEASURE_BLOCK_THRESHOLD;
         for idx in 0..self.blocks.len() {
-            let old_len = self.blocks[idx].render_lines_measured(width).len();
+            let old_len = if use_exact {
+                self.blocks[idx].render_lines_measured(width).len()
+            } else {
+                self.blocks[idx].height_or_estimate(width)
+            };
             if target_line >= cursor && target_line < cursor + old_len {
                 let local_row = target_line - cursor;
-                let toggled = self.blocks[idx].toggle_at_local_row(width, local_row);
-                if toggled {
-                    let new_len = self.blocks[idx].render_lines_measured(width).len();
-                    if new_len > old_len && self.follow_bottom {
-                        let new_total = self.last_total_lines + (new_len - old_len);
-                        let new_max_scroll = new_total.saturating_sub(self.last_viewport_height);
-                        // Keep the expanded card's header visible instead of scrolling past its top.
-                        if cursor < new_max_scroll {
-                            self.follow_bottom = false;
-                            self.scroll_offset = self.scroll_offset.min(cursor);
-                        }
-                    } else if new_len < old_len && self.scroll_offset > cursor {
-                        // Bring the collapsed header back into view when collapsing from inside a tall card.
-                        self.scroll_offset = cursor;
-                    }
-                    self.dirty = true;
-                }
-                return toggled;
+                return self.toggle_block_at_index(idx, local_row, cursor, width);
             }
             cursor += old_len;
-            if let Some(&gap) = gaps.get(idx) {
+            if idx + 1 < self.blocks.len() {
+                let gap = layout::block_gap_lines(&self.blocks[idx], &self.blocks[idx + 1]);
                 if target_line < cursor + gap {
                     return false;
                 }
@@ -4597,6 +5327,69 @@ impl AppState {
             }
         }
         false
+    }
+
+    fn toggle_block_at_index(
+        &mut self,
+        idx: usize,
+        local_row: usize,
+        block_start_global: usize,
+        width: u16,
+    ) -> bool {
+        if idx >= self.blocks.len() {
+            return false;
+        }
+        let old_len = self.blocks[idx].render_lines_measured(width).len();
+        let toggled = self.blocks[idx].toggle_at_local_row(width, local_row);
+        if toggled {
+            let new_len = self.blocks[idx].render_lines_measured(width).len();
+            self.blocks[idx].touch_cache(self.render_epoch);
+            let vh = self.last_viewport_height.max(1);
+            if new_len > old_len && self.follow_bottom {
+                let block_top = TranscriptAnchor::Block {
+                    block_idx: idx,
+                    row_in_block: 0,
+                };
+                // Keep the expanded card's header visible instead of scrolling past its top.
+                if self.has_more_than_viewport_after(block_top, vh, width) {
+                    let prev_anchor = self
+                        .viewport_anchor
+                        .unwrap_or_else(|| self.compute_bottom_anchor(width, vh));
+                    let block_top_is_above = match prev_anchor {
+                        TranscriptAnchor::Banner(_) => false,
+                        TranscriptAnchor::Block {
+                            block_idx: a_idx,
+                            row_in_block: a_row,
+                        } => idx < a_idx || (idx == a_idx && 0 < a_row),
+                    };
+                    self.follow_bottom = false;
+                    self.viewport_anchor = Some(if block_top_is_above {
+                        block_top
+                    } else {
+                        prev_anchor
+                    });
+                    self.scroll_offset = self.scroll_offset.min(block_start_global);
+                }
+            } else if new_len < old_len {
+                let scrolled_inside = match self.viewport_anchor {
+                    Some(TranscriptAnchor::Block {
+                        block_idx: a_idx,
+                        row_in_block: a_row,
+                    }) => a_idx == idx && a_row > 0,
+                    _ => self.scroll_offset > block_start_global,
+                };
+                if scrolled_inside {
+                    // Bring the collapsed header back into view when collapsing from inside a tall card.
+                    self.viewport_anchor = Some(TranscriptAnchor::Block {
+                        block_idx: idx,
+                        row_in_block: 0,
+                    });
+                    self.scroll_offset = block_start_global;
+                }
+            }
+            self.dirty = true;
+        }
+        toggled
     }
 
     fn screen_to_transcript_pos(&self, screen_x: u16, screen_y: u16) -> TranscriptPos {
@@ -4611,20 +5404,47 @@ impl AppState {
 
     fn rendered_transcript_line(&mut self, target_line: usize) -> Option<String> {
         let width = self.last_content_width.max(10);
-        let mut cursor = 0usize;
-        let gaps: Vec<usize> = self
-            .blocks
-            .windows(2)
-            .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
-            .collect();
-        for (idx, block) in self.blocks.iter_mut().enumerate() {
-            let lines = block.render_lines_measured(width);
-            let len = lines.len();
+
+        // O(1) fast path for lines currently in the visible viewport.
+        if target_line >= self.visible_start_line {
+            let rel = target_line - self.visible_start_line;
+            if let Some(&target) = self.visible_rows.get(rel) {
+                return match target {
+                    VisibleRowTarget::Gap | VisibleRowTarget::LoadEarlierBanner => {
+                        Some(String::new())
+                    }
+                    VisibleRowTarget::Block {
+                        block_idx,
+                        local_row,
+                    } => {
+                        let block = self.blocks.get_mut(block_idx)?;
+                        let lines = block.render_lines_measured(width);
+                        lines.get(local_row).map(ToString::to_string)
+                    }
+                };
+            }
+        }
+
+        let banner_lines = self.banner_line_count();
+        if target_line < banner_lines {
+            return Some(String::new());
+        }
+        let mut cursor = banner_lines;
+        let use_exact = self.blocks.len() <= EXACT_MEASURE_BLOCK_THRESHOLD;
+        let num_blocks = self.blocks.len();
+        for idx in 0..num_blocks {
+            let len = if use_exact {
+                self.blocks[idx].render_lines_measured(width).len()
+            } else {
+                self.blocks[idx].height_or_estimate(width)
+            };
             if target_line >= cursor && target_line < cursor + len {
-                return Some(lines[target_line - cursor].to_string());
+                let lines = self.blocks[idx].render_lines_measured(width);
+                return lines.get(target_line - cursor).map(ToString::to_string);
             }
             cursor += len;
-            if let Some(&gap) = gaps.get(idx) {
+            if idx + 1 < num_blocks {
+                let gap = layout::block_gap_lines(&self.blocks[idx], &self.blocks[idx + 1]);
                 if target_line >= cursor && target_line < cursor + gap {
                     return Some(String::new());
                 }
@@ -4827,6 +5647,9 @@ impl AppState {
                     self.current_session_title = None;
                     self.scroll_offset = 0;
                     self.follow_bottom = true;
+                    self.viewport_anchor = None;
+                    self.visible_start_line = 0;
+                    self.visible_rows.clear();
                     self.set_toast(if self.session_persistence_enabled {
                         "Conversation cleared (started new session)"
                     } else {

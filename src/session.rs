@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -17,6 +19,13 @@ use crate::status::StatusKind;
 
 /// Current on-disk schema version for `events.jsonl` and `meta.json`.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// Default tail window loaded on initial `SessionLogFollower::open` when `events.jsonl` is larger
+/// than this threshold (1 MiB -> sub-20ms startup even on multi-GiB session logs).
+pub const DEFAULT_FOLLOW_INITIAL_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// Default chunk size read backwards when paginating older history in `SessionLogFollower::load_older`.
+pub const DEFAULT_FOLLOW_PAGE_CHUNK_BYTES: u64 = 1024 * 1024;
 
 /// Default per-workspace retention cap for idle saved sessions (`0` = unlimited).
 pub const DEFAULT_MAX_SESSIONS_PER_WORKSPACE: usize = 50;
@@ -1268,6 +1277,662 @@ struct PendingToolBatch {
     completed_results: HashMap<String, ChatMessage>,
 }
 
+/// Controls which heavy LLM-only JSON fields can be validated-and-skipped via `IgnoredAny`
+/// without heap allocation during direct tag-dispatched JSONL parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordParseMode {
+    /// Parse every field (used for lines from the final `Compacted` checkpoint onward on `--resume`).
+    Full,
+    /// Pre-compaction replay on `--resume`: keeps `tool_calls` for interrupted-batch repair and
+    /// all visual transcript fields, while skipping superseded `llm_message` / `llm_prompt` /
+    /// `llm_context` / `ToolBatchImages.message` payloads with zero allocation.
+    PreCompactionReplay,
+    /// Read-only `follow` mode: skips all LLM-only fields (`llm_message`, `tool_calls`,
+    /// `llm_prompt`, `llm_context`, `injected_user_message`, `ToolBatchImages.message`).
+    Follow,
+}
+
+#[derive(Deserialize)]
+struct RecordTagOnly<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+}
+
+/// Fast zero-allocation peek at a JSONL record's `"type"` discriminator.
+///
+/// Matches the canonical `{"type":"...` prefix emitted by `serde_json` in O(1), falling back to
+/// a minimal streaming serde scan if keys were reordered or formatted with whitespace.
+fn peek_record_type(trimmed: &str) -> Option<Cow<'_, str>> {
+    if let Some(rest) = trimmed.strip_prefix("{\"type\":\"") {
+        let bytes = rest.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                return Some(Cow::Borrowed(&rest[..i]));
+            }
+            if b == b'\\' {
+                break;
+            }
+        }
+    }
+    serde_json::from_str::<RecordTagOnly<'_>>(trimmed)
+        .ok()
+        .map(|t| t.kind)
+}
+
+fn dummy_tool_msg() -> ChatMessage {
+    ChatMessage::tool_result(String::new(), String::new())
+}
+
+/// Deserialize a single JSONL line into [`SessionRecord`] using direct tag dispatch so we avoid
+/// serde's internally-tagged enum buffering (`serde::__private::de::Content`) and can skip unused
+/// LLM wire payloads with zero heap allocation via `IgnoredAny`.
+fn parse_session_record_fast(
+    trimmed: &str,
+    mode: RecordParseMode,
+) -> Result<SessionRecord, serde_json::Error> {
+    let Some(kind) = peek_record_type(trimmed) else {
+        // Delegate to full enum deserializer to produce the canonical serde error message.
+        return serde_json::from_str::<SessionRecord>(trimmed);
+    };
+
+    let skip_llm = matches!(
+        mode,
+        RecordParseMode::PreCompactionReplay | RecordParseMode::Follow
+    );
+    let skip_tool_calls = matches!(mode, RecordParseMode::Follow);
+
+    match kind.as_ref() {
+        "header" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                schema_version: u32,
+                session_id: String,
+                workspace: PathBuf,
+                model: String,
+                created_at: u64,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::Header {
+                schema_version: r.schema_version,
+                session_id: r.session_id,
+                workspace: r.workspace,
+                model: r.model,
+                created_at: r.created_at,
+            })
+        }
+        "user_prompt" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    display_text: String,
+                    #[allow(dead_code)]
+                    llm_prompt: IgnoredAny,
+                    #[serde(default)]
+                    preloaded_skill: Option<(String, String)>,
+                    timestamp: u64,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::UserPrompt {
+                    display_text: r.display_text,
+                    llm_prompt: String::new(),
+                    preloaded_skill: r.preloaded_skill,
+                    timestamp: r.timestamp,
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    display_text: String,
+                    llm_prompt: String,
+                    #[serde(default)]
+                    preloaded_skill: Option<(String, String)>,
+                    timestamp: u64,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::UserPrompt {
+                    display_text: r.display_text,
+                    llm_prompt: r.llm_prompt,
+                    preloaded_skill: r.preloaded_skill,
+                    timestamp: r.timestamp,
+                })
+            }
+        }
+        "assistant_reasoning" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                text: String,
+                elapsed_ms: u64,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::AssistantReasoning {
+                text: r.text,
+                elapsed_ms: r.elapsed_ms,
+            })
+        }
+        "assistant_tool_batch" => {
+            if skip_tool_calls {
+                #[derive(Deserialize)]
+                struct Raw {
+                    #[serde(default)]
+                    content: Option<String>,
+                    #[allow(dead_code)]
+                    tool_calls: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::AssistantToolBatch {
+                    content: r.content,
+                    tool_calls: Vec::new(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    #[serde(default)]
+                    content: Option<String>,
+                    tool_calls: Vec<ToolCall>,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::AssistantToolBatch {
+                    content: r.content,
+                    tool_calls: r.tool_calls,
+                })
+            }
+        }
+        "tool_bash_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    command: String,
+                    status: ToolRunStatus,
+                    exit_code: Option<i32>,
+                    duration_ms: u64,
+                    output_preview: String,
+                    truncated: bool,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolBashFinished {
+                    call_id: r.call_id,
+                    command: r.command,
+                    status: r.status,
+                    exit_code: r.exit_code,
+                    duration_ms: r.duration_ms,
+                    output_preview: r.output_preview,
+                    truncated: r.truncated,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    command: String,
+                    status: ToolRunStatus,
+                    exit_code: Option<i32>,
+                    duration_ms: u64,
+                    output_preview: String,
+                    truncated: bool,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolBashFinished {
+                    call_id: r.call_id,
+                    command: r.command,
+                    status: r.status,
+                    exit_code: r.exit_code,
+                    duration_ms: r.duration_ms,
+                    output_preview: r.output_preview,
+                    truncated: r.truncated,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_activity_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    tool_name: String,
+                    summary: String,
+                    #[serde(default)]
+                    diff_preview: Option<String>,
+                    is_error: bool,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolActivityFinished {
+                    call_id: r.call_id,
+                    tool_name: r.tool_name,
+                    summary: r.summary,
+                    diff_preview: r.diff_preview,
+                    is_error: r.is_error,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    tool_name: String,
+                    summary: String,
+                    #[serde(default)]
+                    diff_preview: Option<String>,
+                    is_error: bool,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolActivityFinished {
+                    call_id: r.call_id,
+                    tool_name: r.tool_name,
+                    summary: r.summary,
+                    diff_preview: r.diff_preview,
+                    is_error: r.is_error,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_explore_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    mission: String,
+                    steps: usize,
+                    duration_ms: u64,
+                    #[serde(default)]
+                    context_tokens: Option<u64>,
+                    #[serde(default)]
+                    tokens_per_sec: Option<f64>,
+                    is_error: bool,
+                    preview: String,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolExploreFinished {
+                    call_id: r.call_id,
+                    mission: r.mission,
+                    steps: r.steps,
+                    duration_ms: r.duration_ms,
+                    context_tokens: r.context_tokens,
+                    tokens_per_sec: r.tokens_per_sec,
+                    is_error: r.is_error,
+                    preview: r.preview,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    mission: String,
+                    steps: usize,
+                    duration_ms: u64,
+                    #[serde(default)]
+                    context_tokens: Option<u64>,
+                    #[serde(default)]
+                    tokens_per_sec: Option<f64>,
+                    is_error: bool,
+                    preview: String,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolExploreFinished {
+                    call_id: r.call_id,
+                    mission: r.mission,
+                    steps: r.steps,
+                    duration_ms: r.duration_ms,
+                    context_tokens: r.context_tokens,
+                    tokens_per_sec: r.tokens_per_sec,
+                    is_error: r.is_error,
+                    preview: r.preview,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_question_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    answers: Vec<QuestionAnswer>,
+                    dismissed: bool,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolQuestionFinished {
+                    call_id: r.call_id,
+                    answers: r.answers,
+                    dismissed: r.dismissed,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    answers: Vec<QuestionAnswer>,
+                    dismissed: bool,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolQuestionFinished {
+                    call_id: r.call_id,
+                    answers: r.answers,
+                    dismissed: r.dismissed,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_skill_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    id: String,
+                    name: String,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolSkillFinished {
+                    call_id: r.call_id,
+                    id: r.id,
+                    name: r.name,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    id: String,
+                    name: String,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolSkillFinished {
+                    call_id: r.call_id,
+                    id: r.id,
+                    name: r.name,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_status_update_finished" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    status: StatusKind,
+                    message: String,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolStatusUpdateFinished {
+                    call_id: r.call_id,
+                    status: r.status,
+                    message: r.message,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    status: StatusKind,
+                    message: String,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolStatusUpdateFinished {
+                    call_id: r.call_id,
+                    status: r.status,
+                    message: r.message,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_result_synthetic" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    tool_name: String,
+                    reason: String,
+                    #[allow(dead_code)]
+                    llm_message: IgnoredAny,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolResultSynthetic {
+                    call_id: r.call_id,
+                    tool_name: r.tool_name,
+                    reason: r.reason,
+                    llm_message: dummy_tool_msg(),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    tool_name: String,
+                    reason: String,
+                    llm_message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolResultSynthetic {
+                    call_id: r.call_id,
+                    tool_name: r.tool_name,
+                    reason: r.reason,
+                    llm_message: r.llm_message,
+                })
+            }
+        }
+        "tool_batch_images" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    #[allow(dead_code)]
+                    message: IgnoredAny,
+                }
+                let _r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolBatchImages {
+                    message: ChatMessage::user(String::new()),
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    message: ChatMessage,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::ToolBatchImages { message: r.message })
+            }
+        }
+        "assistant_final" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                content: String,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::AssistantFinal { content: r.content })
+        }
+        "step_usage" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                prompt_tokens: u64,
+                completion_tokens: u64,
+                #[serde(default)]
+                tokens_per_sec: Option<f64>,
+                model: String,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::StepUsage {
+                prompt_tokens: r.prompt_tokens,
+                completion_tokens: r.completion_tokens,
+                tokens_per_sec: r.tokens_per_sec,
+                model: r.model,
+            })
+        }
+        "turn_usage" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                prompt_tokens: u64,
+                completion_tokens: u64,
+                elapsed_ms: u64,
+                tokens_per_sec: Option<f64>,
+                #[serde(default)]
+                step_tokens_per_sec: Option<f64>,
+                model: String,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::TurnUsage {
+                prompt_tokens: r.prompt_tokens,
+                completion_tokens: r.completion_tokens,
+                elapsed_ms: r.elapsed_ms,
+                tokens_per_sec: r.tokens_per_sec,
+                step_tokens_per_sec: r.step_tokens_per_sec,
+                model: r.model,
+            })
+        }
+        "compacted" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                compacted_messages: Vec<ChatMessage>,
+                before_messages: usize,
+                summary_chars: usize,
+                automatic: bool,
+                timestamp: u64,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::Compacted {
+                compacted_messages: r.compacted_messages,
+                before_messages: r.before_messages,
+                summary_chars: r.summary_chars,
+                automatic: r.automatic,
+                timestamp: r.timestamp,
+            })
+        }
+        "loop_guard_warning" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    message: String,
+                    #[serde(default)]
+                    #[allow(dead_code)]
+                    injected_user_message: Option<IgnoredAny>,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::LoopGuardWarning {
+                    message: r.message,
+                    injected_user_message: None,
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    message: String,
+                    #[serde(default)]
+                    injected_user_message: Option<ChatMessage>,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::LoopGuardWarning {
+                    message: r.message,
+                    injected_user_message: r.injected_user_message,
+                })
+            }
+        }
+        "notice" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                kind: SessionNoticeKind,
+                text: String,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::Notice {
+                kind: r.kind,
+                text: r.text,
+            })
+        }
+        "turn_ended" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                outcome: TurnOutcome,
+                timestamp: u64,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::TurnEnded {
+                outcome: r.outcome,
+                timestamp: r.timestamp,
+            })
+        }
+        "title_changed" => {
+            #[derive(Deserialize)]
+            struct Raw {
+                title: String,
+                #[serde(default = "default_title_manual_true")]
+                manual: bool,
+                timestamp: u64,
+            }
+            let r: Raw = serde_json::from_str(trimmed)?;
+            Ok(SessionRecord::TitleChanged {
+                title: r.title,
+                manual: r.manual,
+                timestamp: r.timestamp,
+            })
+        }
+        "user_shell_command" => {
+            if skip_llm {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    command: String,
+                    status: ToolRunStatus,
+                    exit_code: Option<i32>,
+                    duration_ms: u64,
+                    output_preview: String,
+                    truncated: bool,
+                    #[allow(dead_code)]
+                    llm_context: IgnoredAny,
+                    timestamp: u64,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::UserShellCommand {
+                    call_id: r.call_id,
+                    command: r.command,
+                    status: r.status,
+                    exit_code: r.exit_code,
+                    duration_ms: r.duration_ms,
+                    output_preview: r.output_preview,
+                    truncated: r.truncated,
+                    llm_context: String::new(),
+                    timestamp: r.timestamp,
+                })
+            } else {
+                #[derive(Deserialize)]
+                struct Raw {
+                    call_id: String,
+                    command: String,
+                    status: ToolRunStatus,
+                    exit_code: Option<i32>,
+                    duration_ms: u64,
+                    output_preview: String,
+                    truncated: bool,
+                    llm_context: String,
+                    timestamp: u64,
+                }
+                let r: Raw = serde_json::from_str(trimmed)?;
+                Ok(SessionRecord::UserShellCommand {
+                    call_id: r.call_id,
+                    command: r.command,
+                    status: r.status,
+                    exit_code: r.exit_code,
+                    duration_ms: r.duration_ms,
+                    output_preview: r.output_preview,
+                    truncated: r.truncated,
+                    llm_context: r.llm_context,
+                    timestamp: r.timestamp,
+                })
+            }
+        }
+        _ => serde_json::from_str::<SessionRecord>(trimmed),
+    }
+}
+
 fn load_and_repair_session(
     session_dir: &Path,
     expected_workspace: &Path,
@@ -1275,100 +1940,86 @@ fn load_and_repair_session(
     vision_enabled: bool,
 ) -> Result<LoadedSession, SessionError> {
     let events_path = session_dir.join(EVENTS_FILE);
+
+    // Pass 1: fast streaming byte scan (reusing one line buffer, zero per-line allocations)
+    // to locate the final non-empty line and the last valid `Compacted` checkpoint so Pass 2
+    // can skip heap-allocating superseded pre-compaction `llm_message` payloads.
+    let (last_non_empty_line_no, last_compacted_line_no) = {
+        let file = File::open(&events_path).map_err(|source| SessionError::Io {
+            path: events_path.clone(),
+            source,
+        })?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut line_no = 0usize;
+        let mut last_non_empty = 0usize;
+        let mut prev_compacted: Option<usize> = None;
+        let mut last_compacted: Option<usize> = None;
+        let mut last_compacted_raw: Option<Vec<u8>> = None;
+
+        loop {
+            line_buf.clear();
+            let n = reader.read_until(b'\n', &mut line_buf).map_err(|source| {
+                SessionError::Io {
+                    path: events_path.clone(),
+                    source,
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed_bytes = trim_ascii_whitespace(&line_buf);
+            if trimmed_bytes.is_empty() {
+                continue;
+            }
+            last_non_empty = line_no;
+            if let Ok(s) = std::str::from_utf8(trimmed_bytes)
+                && matches!(peek_record_type(s).as_deref(), Some("compacted"))
+            {
+                prev_compacted = last_compacted;
+                last_compacted = Some(line_no);
+                last_compacted_raw = Some(trimmed_bytes.to_vec());
+            }
+        }
+
+        if last_non_empty == 0 {
+            return Err(SessionError::Corrupt {
+                path: events_path,
+                line: 1,
+                reason: "session log is empty".to_string(),
+            });
+        }
+
+        // Guard against a crash-truncated `Compacted` record sitting on the final line:
+        // if it fails JSON validation, fall back to the previous compaction boundary so Pass 2
+        // still preserves full LLM messages from the preceding window.
+        let effective_compacted = if last_compacted == Some(last_non_empty) {
+            let valid = last_compacted_raw
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .is_some_and(|s| parse_session_record_fast(s, RecordParseMode::Full).is_ok());
+            if valid { last_compacted } else { prev_compacted }
+        } else {
+            last_compacted
+        };
+
+        (last_non_empty, effective_compacted)
+    };
+
+    // Pass 2: streaming single-pass replay with a reusable line buffer (no full-file `Vec<String>`
+    // or `Vec<SessionRecord>` retained in RAM).
     let file = File::open(&events_path).map_err(|source| SessionError::Io {
         path: events_path.clone(),
         source,
     })?;
-    let raw_lines: Vec<String> = BufReader::new(file)
-        .lines()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| SessionError::Io {
-            path: events_path.clone(),
-            source,
-        })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
 
-    let non_empty_lines: Vec<(usize, &str)> = raw_lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some((idx + 1, trimmed))
-            }
-        })
-        .collect();
-
-    if non_empty_lines.is_empty() {
-        return Err(SessionError::Corrupt {
-            path: events_path,
-            line: 1,
-            reason: "session log is empty".to_string(),
-        });
-    }
-
-    let mut records = Vec::with_capacity(non_empty_lines.len());
     let mut warnings = Vec::new();
     let mut truncated_tail = false;
 
-    for (pos, &(line_no, text)) in non_empty_lines.iter().enumerate() {
-        let is_last = pos + 1 == non_empty_lines.len();
-        match serde_json::from_str::<SessionRecord>(text) {
-            Ok(rec) => records.push(rec),
-            Err(_) if is_last && pos > 0 => {
-                truncated_tail = true;
-                warnings.push(
-                    "Ignored an incomplete trailing record from an interrupted write.".to_string(),
-                );
-            }
-            Err(err) => {
-                return Err(SessionError::Corrupt {
-                    path: events_path,
-                    line: line_no,
-                    reason: err.to_string(),
-                });
-            }
-        }
-    }
-
-    let (session_id, recorded_workspace, saved_model, created_at) = match records.first() {
-        Some(SessionRecord::Header {
-            schema_version,
-            session_id,
-            workspace,
-            model,
-            created_at,
-        }) => {
-            if *schema_version != SESSION_SCHEMA_VERSION {
-                return Err(SessionError::UnsupportedSchema {
-                    found: *schema_version,
-                    expected: SESSION_SCHEMA_VERSION,
-                });
-            }
-            if workspace != expected_workspace {
-                return Err(SessionError::WorkspaceMismatch {
-                    session_id: session_id.clone(),
-                    recorded: workspace.clone(),
-                    expected: expected_workspace.to_path_buf(),
-                });
-            }
-            (
-                session_id.clone(),
-                workspace.clone(),
-                model.clone(),
-                *created_at,
-            )
-        }
-        _ => {
-            return Err(SessionError::Corrupt {
-                path: events_path,
-                line: 1,
-                reason: "first record must be a session header".to_string(),
-            });
-        }
-    };
-
+    let mut header_info: Option<(String, PathBuf, String, u64)> = None;
     let mut messages = vec![ChatMessage::system(current_system_prompt)];
     let mut transcript: Vec<TranscriptSnapshot> = Vec::new();
     let mut pending_shell_context: Vec<String> = Vec::new();
@@ -1420,7 +2071,107 @@ fn load_and_repair_session(
             }
         };
 
-    for record in records.into_iter().skip(1) {
+    let mut line_no = 0usize;
+    let mut non_empty_seen = 0usize;
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).map_err(|source| {
+            SessionError::Io {
+                path: events_path.clone(),
+                source,
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed_bytes = trim_ascii_whitespace(&line_buf);
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let pos = non_empty_seen;
+        non_empty_seen += 1;
+        let is_last = line_no == last_non_empty_line_no;
+
+        let text = match std::str::from_utf8(trimmed_bytes) {
+            Ok(s) => s,
+            Err(_) if is_last && pos > 0 => {
+                truncated_tail = true;
+                warnings.push(
+                    "Ignored an incomplete trailing record from an interrupted write.".to_string(),
+                );
+                continue;
+            }
+            Err(err) => {
+                return Err(SessionError::Corrupt {
+                    path: events_path,
+                    line: line_no,
+                    reason: err.to_string(),
+                });
+            }
+        };
+
+        let parse_mode = if pos == 0
+            || last_compacted_line_no.is_none_or(|comp_line| line_no >= comp_line)
+        {
+            RecordParseMode::Full
+        } else {
+            RecordParseMode::PreCompactionReplay
+        };
+
+        let record = match parse_session_record_fast(text, parse_mode) {
+            Ok(rec) => rec,
+            Err(_) if is_last && pos > 0 => {
+                truncated_tail = true;
+                warnings.push(
+                    "Ignored an incomplete trailing record from an interrupted write.".to_string(),
+                );
+                continue;
+            }
+            Err(err) => {
+                return Err(SessionError::Corrupt {
+                    path: events_path,
+                    line: line_no,
+                    reason: err.to_string(),
+                });
+            }
+        };
+
+        if pos == 0 {
+            match record {
+                SessionRecord::Header {
+                    schema_version,
+                    session_id,
+                    workspace,
+                    model,
+                    created_at,
+                } => {
+                    if schema_version != SESSION_SCHEMA_VERSION {
+                        return Err(SessionError::UnsupportedSchema {
+                            found: schema_version,
+                            expected: SESSION_SCHEMA_VERSION,
+                        });
+                    }
+                    if workspace != expected_workspace {
+                        return Err(SessionError::WorkspaceMismatch {
+                            session_id,
+                            recorded: workspace,
+                            expected: expected_workspace.to_path_buf(),
+                        });
+                    }
+                    header_info = Some((session_id, workspace, model, created_at));
+                    continue;
+                }
+                _ => {
+                    return Err(SessionError::Corrupt {
+                        path: events_path,
+                        line: 1,
+                        reason: "first record must be a session header".to_string(),
+                    });
+                }
+            }
+        }
+
         match record {
             SessionRecord::Header { .. } => {}
             SessionRecord::UserPrompt {
@@ -1765,6 +2516,14 @@ fn load_and_repair_session(
         }
     }
 
+    let Some((session_id, recorded_workspace, saved_model, created_at)) = header_info else {
+        return Err(SessionError::Corrupt {
+            path: events_path,
+            line: 1,
+            reason: "first record must be a session header".to_string(),
+        });
+    };
+
     flush_incomplete_batch(
         &mut pending_batch,
         &mut messages,
@@ -1809,6 +2568,60 @@ fn load_and_repair_session(
     })
 }
 
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn parse_follow_line(
+    line_bytes: &[u8],
+    records: &mut Vec<SessionRecord>,
+    warnings: &mut Vec<String>,
+) {
+    let trimmed_bytes = trim_ascii_whitespace(line_bytes);
+    if trimmed_bytes.is_empty() {
+        return;
+    }
+    let line_str = String::from_utf8_lossy(trimmed_bytes);
+    let trimmed = line_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match parse_session_record_fast(trimmed, RecordParseMode::Follow) {
+        Ok(rec) => records.push(rec),
+        Err(err) => warnings.push(format!("Skipped malformed session record: {err}")),
+    }
+}
+
+/// Scan complete `\n`-terminated lines in `buf` in strict O(N) time without shifting elements,
+/// returning the byte offset immediately after the final `\n` consumed.
+fn parse_complete_follow_lines(
+    buf: &[u8],
+    records: &mut Vec<SessionRecord>,
+    warnings: &mut Vec<String>,
+) -> usize {
+    let mut consumed = 0usize;
+    while let Some(rel_nl) = buf[consumed..].iter().position(|&b| b == b'\n') {
+        let line_end = consumed + rel_nl;
+        parse_follow_line(&buf[consumed..line_end], records, warnings);
+        consumed = line_end + 1;
+    }
+    consumed
+}
+
 /// Result of a single incremental read-only poll against an active or idle session's `events.jsonl`.
 #[derive(Debug, Clone)]
 pub struct FollowBatch {
@@ -1817,21 +2630,56 @@ pub struct FollowBatch {
     pub active: bool,
     /// Non-fatal decode warnings for malformed complete lines.
     pub warnings: Vec<String>,
+    /// Remaining unloaded bytes of earlier history before the earliest loaded record (`0` = at start).
+    pub earlier_bytes: u64,
+}
+
+/// Result of loading one older chunk of history backwards in [`SessionLogFollower::load_older`].
+#[derive(Debug, Clone)]
+pub struct FollowOlderBatch {
+    pub records: Vec<SessionRecord>,
+    pub warnings: Vec<String>,
+    /// Remaining unloaded bytes before the newly updated head offset (`0` = reached beginning).
+    pub earlier_bytes: u64,
+    /// Exact byte span read for this chunk.
+    pub loaded_bytes: u64,
 }
 
 /// Incremental, lock-free read-only follower for `<session_dir>/events.jsonl`.
 ///
-/// Buffers incomplete trailing bytes until `\n` arrives so concurrent appends from an active
-/// headless or interactive `agent` process never trigger spurious parse errors.
+/// Opens large logs directly on the recent tail (`DEFAULT_FOLLOW_INITIAL_TAIL_BYTES`) for O(1)
+/// startup, streams live appends in O(new bytes) while buffering partial trailing writes until
+/// `\n` arrives, and supports lazy backwards pagination via [`Self::load_older`].
 pub struct SessionLogFollower {
     session_dir: PathBuf,
     events_path: PathBuf,
-    byte_offset: u64,
+    /// Byte offset immediately after line 1 (`Header`), or `0` when loaded from byte 0.
+    header_end_offset: u64,
+    /// Earliest loaded line-start byte offset in `events.jsonl`.
+    head_offset: u64,
+    /// Live tail read cursor (advances forward on `poll()`).
+    tail_offset: u64,
     pending_bytes: Vec<u8>,
+    initial_tail_bytes: u64,
+    page_chunk_bytes: u64,
+    initialized: bool,
 }
 
 impl SessionLogFollower {
     pub fn open(session_dir: PathBuf) -> Result<Self, SessionError> {
+        Self::open_with_window(
+            session_dir,
+            DEFAULT_FOLLOW_INITIAL_TAIL_BYTES,
+            DEFAULT_FOLLOW_PAGE_CHUNK_BYTES,
+        )
+    }
+
+    /// Open a follower with custom initial tail window and backward pagination chunk sizes.
+    pub fn open_with_window(
+        session_dir: PathBuf,
+        initial_tail_bytes: u64,
+        page_chunk_bytes: u64,
+    ) -> Result<Self, SessionError> {
         let events_path = session_dir.join(EVENTS_FILE);
         if !events_path.is_file() {
             let id = session_dir
@@ -1844,8 +2692,13 @@ impl SessionLogFollower {
         Ok(Self {
             session_dir,
             events_path,
-            byte_offset: 0,
+            header_end_offset: 0,
+            head_offset: 0,
+            tail_offset: 0,
             pending_bytes: Vec::new(),
+            initial_tail_bytes: initial_tail_bytes.max(1),
+            page_chunk_bytes: page_chunk_bytes.max(1),
+            initialized: false,
         })
     }
 
@@ -1857,7 +2710,21 @@ impl SessionLogFollower {
         SessionLock::is_locked(&self.session_dir)
     }
 
+    /// Remaining unloaded bytes of earlier history before the earliest loaded record.
+    pub fn earlier_bytes(&self) -> u64 {
+        self.head_offset.saturating_sub(self.header_end_offset)
+    }
+
+    /// Whether older history remains before the currently loaded tail window.
+    pub fn has_earlier_history(&self) -> bool {
+        self.earlier_bytes() > 0
+    }
+
     /// Read any newly flushed complete JSONL lines since the last poll without locking `.lock`.
+    ///
+    /// On the first call, files smaller than `initial_tail_bytes` are read from byte 0, while
+    /// larger files read line 1 (`Header`) + sidecar `meta.json` and seek directly to the recent
+    /// tail window so startup stays O(1) even on multi-GiB session logs.
     pub fn poll(&mut self) -> Result<FollowBatch, SessionError> {
         let mut file = File::open(&self.events_path).map_err(|source| SessionError::Io {
             path: self.events_path.clone(),
@@ -1874,40 +2741,235 @@ impl SessionLogFollower {
         let mut records = Vec::new();
         let mut warnings = Vec::new();
 
-        if file_len > self.byte_offset {
-            file.seek(SeekFrom::Start(self.byte_offset))
+        if !self.initialized {
+            self.initialized = true;
+            if file_len == 0 {
+                return Ok(FollowBatch {
+                    records,
+                    active: self.is_active(),
+                    warnings,
+                    earlier_bytes: 0,
+                });
+            }
+
+            if file_len <= self.initial_tail_bytes {
+                self.pending_bytes.reserve(file_len as usize);
+                let prev_len = self.pending_bytes.len();
+                file.read_to_end(&mut self.pending_bytes)
+                    .map_err(|source| SessionError::Io {
+                        path: self.events_path.clone(),
+                        source,
+                    })?;
+                let bytes_read = self.pending_bytes.len().saturating_sub(prev_len) as u64;
+                self.header_end_offset = 0;
+                self.head_offset = 0;
+                self.tail_offset = bytes_read;
+
+                let consumed =
+                    parse_complete_follow_lines(&self.pending_bytes, &mut records, &mut warnings);
+                self.compact_pending(consumed);
+            } else {
+                // Large session log: read line 1 (`Header`) + `meta.json` for accurate header/title,
+                // then seek backwards from EOF to load only the recent tail window.
+                let mut header_buf = Vec::with_capacity(512);
+                {
+                    let mut reader = BufReader::new(&mut file);
+                    reader
+                        .read_until(b'\n', &mut header_buf)
+                        .map_err(|source| SessionError::Io {
+                            path: self.events_path.clone(),
+                            source,
+                        })?;
+                }
+                self.header_end_offset = header_buf.len() as u64;
+                parse_follow_line(&header_buf, &mut records, &mut warnings);
+
+                if let Some(meta) = read_meta(&self.session_dir) {
+                    if let Some(SessionRecord::Header { model, .. }) = records.first_mut()
+                        && !meta.model.is_empty()
+                    {
+                        *model = meta.model.clone();
+                    }
+                    if !meta.title.trim().is_empty() {
+                        records.push(SessionRecord::TitleChanged {
+                            title: meta.title,
+                            manual: true,
+                            timestamp: meta.updated_at,
+                        });
+                    }
+                }
+
+                // Expand window backwards if a single record exceeds `initial_tail_bytes`.
+                let mut window = self.initial_tail_bytes;
+                let (tail_buf, start_in_buf, head_offset, actual_end) = loop {
+                    let seek_start = file_len
+                        .saturating_sub(window)
+                        .max(self.header_end_offset);
+                    file.seek(SeekFrom::Start(seek_start))
+                        .map_err(|source| SessionError::Io {
+                            path: self.events_path.clone(),
+                            source,
+                        })?;
+                    let mut buf = Vec::with_capacity(
+                        file_len.saturating_sub(seek_start).min(64 * 1024 * 1024) as usize,
+                    );
+                    file.read_to_end(&mut buf).map_err(|source| SessionError::Io {
+                        path: self.events_path.clone(),
+                        source,
+                    })?;
+                    let end_pos = seek_start.saturating_add(buf.len() as u64);
+
+                    if seek_start <= self.header_end_offset {
+                        break (buf, 0usize, self.header_end_offset, end_pos);
+                    }
+                    if let Some(first_nl) = buf.iter().position(|&b| b == b'\n')
+                        && buf[first_nl + 1..].contains(&b'\n')
+                    {
+                        let start = first_nl + 1;
+                        let head = seek_start.saturating_add(start as u64);
+                        break (buf, start, head, end_pos);
+                    }
+                    window = window.saturating_mul(2);
+                };
+
+                self.head_offset = head_offset;
+                self.tail_offset = actual_end;
+                let tail_slice = &tail_buf[start_in_buf..];
+                let consumed =
+                    parse_complete_follow_lines(tail_slice, &mut records, &mut warnings);
+                if consumed < tail_slice.len() {
+                    self.pending_bytes.extend_from_slice(&tail_slice[consumed..]);
+                }
+            }
+
+            return Ok(FollowBatch {
+                records,
+                active: self.is_active(),
+                warnings,
+                earlier_bytes: self.earlier_bytes(),
+            });
+        }
+
+        if file_len > self.tail_offset {
+            file.seek(SeekFrom::Start(self.tail_offset))
                 .map_err(|source| SessionError::Io {
                     path: self.events_path.clone(),
                     source,
                 })?;
-            let mut chunk = Vec::new();
-            file.read_to_end(&mut chunk).map_err(|source| SessionError::Io {
-                path: self.events_path.clone(),
-                source,
-            })?;
-            self.byte_offset = self.byte_offset.saturating_add(chunk.len() as u64);
-            self.pending_bytes.extend_from_slice(&chunk);
+            let prev_len = self.pending_bytes.len();
+            let to_reserve = file_len
+                .saturating_sub(self.tail_offset)
+                .min(64 * 1024 * 1024) as usize;
+            self.pending_bytes.reserve(to_reserve);
+            file.read_to_end(&mut self.pending_bytes)
+                .map_err(|source| SessionError::Io {
+                    path: self.events_path.clone(),
+                    source,
+                })?;
+            let bytes_read = self.pending_bytes.len().saturating_sub(prev_len) as u64;
+            self.tail_offset = self.tail_offset.saturating_add(bytes_read);
 
-            // Consume only complete `\n`-terminated lines; keep any partial trailing bytes buffered.
-            while let Some(nl_pos) = self.pending_bytes.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = self.pending_bytes.drain(..=nl_pos).collect();
-                let line_str = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line_str.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<SessionRecord>(trimmed) {
-                    Ok(rec) => records.push(rec),
-                    Err(err) => warnings.push(format!("Skipped malformed session record: {err}")),
-                }
-            }
+            // Consume all complete `\n`-terminated lines in O(N); shift remaining partial tail once.
+            let consumed =
+                parse_complete_follow_lines(&self.pending_bytes, &mut records, &mut warnings);
+            self.compact_pending(consumed);
         }
 
         Ok(FollowBatch {
             records,
             active: self.is_active(),
             warnings,
+            earlier_bytes: self.earlier_bytes(),
         })
+    }
+
+    /// Read the previous chunk of earlier history backwards from `head_offset` (stopping at
+    /// `header_end_offset` so line 1 is never duplicated).
+    pub fn load_older(&mut self) -> Result<FollowOlderBatch, SessionError> {
+        if !self.has_earlier_history() {
+            return Ok(FollowOlderBatch {
+                records: Vec::new(),
+                warnings: Vec::new(),
+                earlier_bytes: 0,
+                loaded_bytes: 0,
+            });
+        }
+
+        let mut file = File::open(&self.events_path).map_err(|source| SessionError::Io {
+            path: self.events_path.clone(),
+            source,
+        })?;
+        let chunk_end = self.head_offset;
+        let mut window = self.page_chunk_bytes;
+
+        let (buf, start_in_buf, new_head) = loop {
+            let raw_start = chunk_end
+                .saturating_sub(window)
+                .max(self.header_end_offset);
+            let to_read = chunk_end.saturating_sub(raw_start);
+            file.seek(SeekFrom::Start(raw_start))
+                .map_err(|source| SessionError::Io {
+                    path: self.events_path.clone(),
+                    source,
+                })?;
+            let mut buf = Vec::with_capacity(to_read.min(64 * 1024 * 1024) as usize);
+            Read::by_ref(&mut file)
+                .take(to_read)
+                .read_to_end(&mut buf)
+                .map_err(|source| SessionError::Io {
+                    path: self.events_path.clone(),
+                    source,
+                })?;
+
+            if raw_start <= self.header_end_offset {
+                break (buf, 0usize, self.header_end_offset);
+            }
+            if let Some(first_nl) = buf.iter().position(|&b| b == b'\n')
+                && first_nl + 1 < buf.len()
+            {
+                let start = first_nl + 1;
+                let head = raw_start.saturating_add(start as u64);
+                break (buf, start, head);
+            }
+            window = window.saturating_mul(2);
+        };
+
+        let mut records = Vec::new();
+        let mut warnings = Vec::new();
+        let slice = &buf[start_in_buf..];
+        let consumed = parse_complete_follow_lines(slice, &mut records, &mut warnings);
+        // If `chunk_end` had an edge-case line without trailing `\n` (not normally possible),
+        // parse any leftover bytes cleanly.
+        if consumed < slice.len() {
+            parse_follow_line(&slice[consumed..], &mut records, &mut warnings);
+        }
+
+        let loaded_bytes = chunk_end.saturating_sub(new_head);
+        self.head_offset = new_head;
+
+        Ok(FollowOlderBatch {
+            records,
+            warnings,
+            earlier_bytes: self.earlier_bytes(),
+            loaded_bytes,
+        })
+    }
+
+    fn compact_pending(&mut self, consumed: usize) {
+        if consumed == 0 {
+            return;
+        }
+        if consumed >= self.pending_bytes.len() {
+            self.pending_bytes.clear();
+            // Avoid retaining an oversized buffer after a large initial/burst read.
+            if self.pending_bytes.capacity() > 256 * 1024 {
+                self.pending_bytes.shrink_to(64 * 1024);
+            }
+        } else {
+            let remaining = self.pending_bytes.len() - consumed;
+            self.pending_bytes.copy_within(consumed.., 0);
+            self.pending_bytes.truncate(remaining);
+        }
     }
 }
 
@@ -3268,5 +4330,226 @@ mod tests {
         let (loaded_legacy, _w3) = store.open_session(&ws, &id, "sys", false).unwrap();
         assert_eq!(loaded_legacy.title.as_deref(), Some("Legacy Manual Rename"));
         assert!(loaded_legacy.title_manually_set);
+    }
+
+    #[test]
+    fn follower_tail_window_paginates_backwards_without_duplicates_gaps_or_oversized_line_failure() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        let mut writer = store.create_session(&ws, "qwen-tail").unwrap();
+        let id = writer.session_id().unwrap().to_string();
+
+        // Write 30 turns including one oversized bash output (> chunk size) so we exercise
+        // window expansion, multi-chunk backward pagination, and live tail appends.
+        let total_turns = 30usize;
+        for i in 0..total_turns {
+            writer
+                .append(&SessionRecord::UserPrompt {
+                    display_text: format!("turn-{i:02}"),
+                    llm_prompt: format!("full llm prompt for turn {i:02} {}", "x".repeat(120)),
+                    preloaded_skill: None,
+                    timestamp: 1_700_000_000 + i as u64,
+                })
+                .unwrap();
+            let preview = if i == 12 {
+                format!("oversized-line-{} ", "Z".repeat(4096))
+            } else {
+                format!("output-{i:02}")
+            };
+            writer
+                .append(&SessionRecord::ToolBashFinished {
+                    call_id: format!("c-{i}"),
+                    command: format!("echo {i}"),
+                    status: ToolRunStatus::Success,
+                    exit_code: Some(0),
+                    duration_ms: 10,
+                    output_preview: preview,
+                    truncated: false,
+                    llm_message: ChatMessage::tool_result(
+                        format!("c-{i}"),
+                        format!("huge llm_message {}", "M".repeat(512)),
+                    ),
+                })
+                .unwrap();
+            writer
+                .append(&SessionRecord::AssistantFinal {
+                    content: format!("reply-{i:02}"),
+                })
+                .unwrap();
+        }
+        writer
+            .append(&SessionRecord::TitleChanged {
+                title: "Long Running Investigation".into(),
+                manual: true,
+                timestamp: 1_700_001_000,
+            })
+            .unwrap();
+
+        let session_dir = store.session_dir(&ws, &id).unwrap();
+        // Tiny 1 KiB tail window & 1 KiB page chunks to force multiple backward pages and
+        // window-doubling across the 4 KiB oversized record.
+        let mut follower = SessionLogFollower::open_with_window(session_dir, 1024, 1024).unwrap();
+        let initial = follower.poll().unwrap();
+        assert!(initial.active);
+        assert!(initial.warnings.is_empty(), "{:?}", initial.warnings);
+        assert!(initial.earlier_bytes > 0);
+        assert!(follower.has_earlier_history());
+        // Header + TitleChanged (from meta.json) + tail records must be present.
+        assert!(matches!(initial.records.first(), Some(SessionRecord::Header { .. })));
+
+        // Collect all AssistantFinal replies from tail + backwards pages in exact chronological order.
+        let mut pages: Vec<Vec<SessionRecord>> = vec![initial.records];
+        let mut page_count = 0usize;
+        while follower.has_earlier_history() {
+            let older = follower.load_older().unwrap();
+            assert!(older.warnings.is_empty(), "{:?}", older.warnings);
+            assert!(older.loaded_bytes > 0);
+            // Header must never be duplicated in older pages.
+            assert!(
+                !older
+                    .records
+                    .iter()
+                    .any(|r| matches!(r, SessionRecord::Header { .. }))
+            );
+            pages.push(older.records);
+            page_count += 1;
+        }
+        assert!(page_count >= 3, "expected multiple backward pages, got {page_count}");
+        assert_eq!(follower.earlier_bytes(), 0);
+
+        pages.reverse();
+        let all_replies: Vec<String> = pages
+            .into_iter()
+            .flatten()
+            .filter_map(|r| match r {
+                SessionRecord::AssistantFinal { content } => Some(content),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = (0..total_turns).map(|i| format!("reply-{i:02}")).collect();
+        assert_eq!(all_replies, expected);
+
+        // Live tail appends continue seamlessly after backward pagination finishes.
+        writer
+            .append(&SessionRecord::AssistantFinal {
+                content: "reply-live".into(),
+            })
+            .unwrap();
+        let live = follower.poll().unwrap();
+        assert_eq!(live.earlier_bytes, 0);
+        assert!(live.records.iter().any(|r| matches!(
+            r,
+            SessionRecord::AssistantFinal { content } if content == "reply-live"
+        )));
+    }
+
+    #[test]
+    fn streaming_loader_skips_pre_compaction_llm_payloads_and_handles_truncated_compacted_tail() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let store = JsonlSessionStore::with_root(dir.path().join("sessions"), 50, Some(30));
+
+        let mut writer = store.create_session(&ws, "qwen").unwrap();
+        let id = writer.session_id().unwrap().to_string();
+
+        // Pre-compaction turn with a tool batch.
+        writer
+            .append(&SessionRecord::UserPrompt {
+                display_text: "pre-compact prompt".into(),
+                llm_prompt: "pre-compact llm prompt".into(),
+                preloaded_skill: None,
+                timestamp: 1_700_000_000,
+            })
+            .unwrap();
+        let tc = sample_tool_call("c1", "bash", r#"{"command":"ls"}"#);
+        writer
+            .append(&SessionRecord::AssistantToolBatch {
+                content: Some("checking files".into()),
+                tool_calls: vec![tc],
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::ToolBashFinished {
+                call_id: "c1".into(),
+                command: "ls".into(),
+                status: ToolRunStatus::Success,
+                exit_code: Some(0),
+                duration_ms: 5,
+                output_preview: "README.md".into(),
+                truncated: false,
+                llm_message: ChatMessage::tool_result("c1", "pre-compaction tool output"),
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::AssistantFinal {
+                content: "pre-compact reply".into(),
+            })
+            .unwrap();
+        // Compaction #1 resets LLM history.
+        writer
+            .append(&SessionRecord::Compacted {
+                compacted_messages: vec![
+                    ChatMessage::system("old sys"),
+                    ChatMessage::user("[Compacted #1] carry-over context"),
+                ],
+                before_messages: 5,
+                summary_chars: 34,
+                automatic: true,
+                timestamp: 1_700_000_010,
+            })
+            .unwrap();
+        // Post-compaction turn that must survive into LoadedSession::messages.
+        writer
+            .append(&SessionRecord::UserPrompt {
+                display_text: "post-compact prompt".into(),
+                llm_prompt: "post-compact llm prompt".into(),
+                preloaded_skill: None,
+                timestamp: 1_700_000_020,
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::AssistantFinal {
+                content: "post-compact reply".into(),
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::TurnEnded {
+                outcome: TurnOutcome::Completed,
+                timestamp: 1_700_000_025,
+            })
+            .unwrap();
+        drop(writer);
+
+        // Append a crash-truncated `compacted` line at EOF; Pass 1 must fall back to Compaction #1
+        // so post-compaction messages are still loaded in Full mode.
+        let events_path = store.session_dir(&ws, &id).unwrap().join(EVENTS_FILE);
+        {
+            let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
+            f.write_all(b"{\"type\":\"compacted\",\"compacted_messages\":[{\"role\":\"user\"")
+                .unwrap();
+        }
+
+        let (loaded, _w) = store.open_session(&ws, &id, "fresh sys", false).unwrap();
+        assert!(loaded.interrupted);
+        assert!(!loaded.warnings.is_empty());
+        // messages: [fresh sys, compacted #1 handoff, post-compact user, post-compact assistant]
+        assert_eq!(loaded.messages.len(), 4);
+        assert_eq!(loaded.messages[0].content_text(), Some("fresh sys"));
+        assert!(loaded.messages[1].content_text().unwrap().contains("[Compacted #1]"));
+        assert_eq!(loaded.messages[2].content_text(), Some("post-compact llm prompt"));
+        assert_eq!(loaded.messages[3].content_text(), Some("post-compact reply"));
+        // Visual transcript preserves ALL pre- and post-compaction blocks!
+        assert!(loaded.transcript.iter().any(|b| matches!(
+            b,
+            TranscriptSnapshot::ToolCall { output, .. } if output == "README.md"
+        )));
+        assert!(loaded.transcript.iter().any(|b| matches!(
+            b,
+            TranscriptSnapshot::Compacted { before_messages: 5, .. }
+        )));
     }
 }

@@ -9,11 +9,12 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::llm::ModelInfo;
 use crate::markdown::{pad_surface_line, render_markdown_on_surface, wrap_plain_text};
-use crate::session::{SessionSummary, format_utc_compact};
+use crate::session::{SessionSummary, format_bytes_compact, format_utc_compact};
 use crate::theme;
 use crate::tui::app::{
-    ActiveModal, AgentUiStatus, AppState, QuestionPromptState, SlashSuggestion,
-    filtered_model_indices, wrap_editable_text,
+    ActiveModal, AgentUiStatus, AppState, EXACT_MEASURE_BLOCK_THRESHOLD, QuestionPromptState,
+    SlashSuggestion, TranscriptAnchor, VisibleRowTarget, filtered_model_indices,
+    wrap_editable_text,
 };
 use crate::tui::layout::{
     self, CARD_PAD_Y, FrameLayout, PageGrid, TEXT_RAIL_OFFSET,
@@ -126,64 +127,182 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
         state.last_viewport_height = viewport_height.max(1);
         state.last_content_width = content_width;
         state.scroll_offset = 0;
+        state.viewport_anchor = None;
+        state.visible_start_line = 0;
+        state.visible_rows.clear();
         state.transcript_rect = text_area;
         draw_empty_state(frame, text_area, state);
         return;
     }
 
-    // Precompute semantic vertical gaps between adjacent blocks (shared with app.rs hit-testing).
-    let gaps: Vec<usize> = state
-        .blocks
-        .windows(2)
-        .map(|pair| layout::block_gap_lines(&pair[0], &pair[1]))
-        .collect();
-
-    // Gather total visual line count using fast layout-only measurement (skipping `syntect`
-    // highlighting on off-screen blocks), then syntax-highlight only blocks overlapping the
-    // visible viewport in Pass 2.
+    state.render_epoch = state.render_epoch.wrapping_add(1);
+    let epoch = state.render_epoch;
     let num_blocks = state.blocks.len();
-    let mut total_lines = 0usize;
-    let mut block_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_blocks);
-    for (idx, block) in state.blocks.iter_mut().enumerate() {
-        let len = block.render_lines_measured(content_width).len();
-        block_ranges.push((total_lines, len));
-        total_lines += len;
-        if let Some(&gap) = gaps.get(idx) {
-            total_lines += gap;
-        }
-    }
+    let earlier_bytes = state.follow_earlier_bytes();
+    let banner_lines = state.banner_line_count();
 
-    state.last_total_lines = total_lines;
     state.last_viewport_height = viewport_height.max(1);
     state.last_content_width = content_width;
 
-    let max_scroll = total_lines.saturating_sub(viewport_height);
-    if state.follow_bottom || state.scroll_offset > max_scroll {
-        state.scroll_offset = max_scroll;
-    }
-
-    let start = state.scroll_offset;
-    let end = (start + viewport_height).min(total_lines);
-    let mut visible: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(start));
-
-    for (idx, (block_start, block_len)) in block_ranges.iter().enumerate() {
-        let block_end = block_start + block_len;
-        if block_end > start && *block_start < end {
-            let lines = state.blocks[idx].render_lines(content_width);
-            let local_start = start.saturating_sub(*block_start).min(lines.len());
-            let local_end = (end - *block_start).min(lines.len());
-            visible.extend_from_slice(&lines[local_start..local_end]);
-        }
-        if let Some(&gap) = gaps.get(idx) {
-            for offset in 0..gap {
-                let sep_pos = block_end + offset;
-                if sep_pos >= start && sep_pos < end {
-                    visible.push(Line::default());
+    // Resolve the top viewport anchor in O(viewport_height), measuring only blocks near the
+    // visible window rather than wrapping the entire transcript on every resize or fold toggle.
+    let anchor = if state.follow_bottom {
+        state.compute_bottom_anchor(content_width, viewport_height)
+    } else {
+        let mut candidate = match state.viewport_anchor {
+            Some(TranscriptAnchor::Banner(r)) => {
+                if banner_lines > 0 {
+                    TranscriptAnchor::Banner(r.min(banner_lines - 1))
+                } else {
+                    TranscriptAnchor::Block {
+                        block_idx: 0,
+                        row_in_block: 0,
+                    }
                 }
             }
+            Some(TranscriptAnchor::Block {
+                block_idx,
+                row_in_block,
+            }) => {
+                let idx = block_idx.min(num_blocks - 1);
+                let len = state.blocks[idx].render_lines_measured(content_width).len();
+                state.blocks[idx].touch_cache(epoch);
+                let gap = if idx + 1 < num_blocks {
+                    layout::block_gap_lines(&state.blocks[idx], &state.blocks[idx + 1])
+                } else {
+                    0
+                };
+                let span = (len + gap).max(1);
+                TranscriptAnchor::Block {
+                    block_idx: idx,
+                    row_in_block: row_in_block.min(span - 1),
+                }
+            }
+            None => state.compute_bottom_anchor(content_width, viewport_height),
+        };
+        if !state.has_more_than_viewport_after(candidate, viewport_height, content_width) {
+            candidate = state.compute_bottom_anchor(content_width, viewport_height);
         }
+        candidate
+    };
+
+    // Materialize and syntax-highlight ONLY the blocks overlapping the visible viewport.
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport_height);
+    let mut visible_rows: Vec<VisibleRowTarget> = Vec::with_capacity(viewport_height);
+
+    let (mut cur_idx, mut cur_row) = match anchor {
+        TranscriptAnchor::Banner(start_row) => {
+            for r in start_row..banner_lines {
+                if visible.len() >= viewport_height {
+                    break;
+                }
+                if r == 0 {
+                    let banner_text = format!(
+                        "  ↑ {} earlier history — scroll up, press g/Home, or click to load more",
+                        format_bytes_compact(earlier_bytes)
+                    );
+                    visible.push(Line::from(Span::styled(
+                        truncate_display(&banner_text, content_width as usize),
+                        Style::default()
+                            .fg(theme::ACCENT_BLUE)
+                            .bg(theme::BG_SURFACE)
+                            .add_modifier(Modifier::ITALIC),
+                    )));
+                    visible_rows.push(VisibleRowTarget::LoadEarlierBanner);
+                } else {
+                    visible.push(Line::default());
+                    visible_rows.push(VisibleRowTarget::Gap);
+                }
+            }
+            (0usize, 0usize)
+        }
+        TranscriptAnchor::Block {
+            block_idx,
+            row_in_block,
+        } => (block_idx, row_in_block),
+    };
+
+    while visible.len() < viewport_height && cur_idx < num_blocks {
+        state.blocks[cur_idx].touch_cache(epoch);
+        let block_len = {
+            let lines = state.blocks[cur_idx].render_lines(content_width);
+            let block_len = lines.len();
+            if cur_row < block_len {
+                let take = (viewport_height - visible.len()).min(block_len - cur_row);
+                visible.extend_from_slice(&lines[cur_row..cur_row + take]);
+                for local_row in cur_row..cur_row + take {
+                    visible_rows.push(VisibleRowTarget::Block {
+                        block_idx: cur_idx,
+                        local_row,
+                    });
+                }
+            }
+            block_len
+        };
+
+        if visible.len() < viewport_height && cur_idx + 1 < num_blocks {
+            let gap = layout::block_gap_lines(&state.blocks[cur_idx], &state.blocks[cur_idx + 1]);
+            let gap_start = cur_row.saturating_sub(block_len);
+            for _ in gap_start..gap {
+                if visible.len() >= viewport_height {
+                    break;
+                }
+                visible.push(Line::default());
+                visible_rows.push(VisibleRowTarget::Gap);
+            }
+        }
+        cur_idx += 1;
+        cur_row = 0;
     }
 
+    // For small/medium transcripts (<= 256 blocks), measure off-screen blocks layout-only (skipping
+    // `syntect`) so `last_total_lines` stays 100% exact. For larger histories, sum cached heights
+    // and O(1) estimates in a tight integer loop with zero allocations.
+    let exact_measure_all = num_blocks <= EXACT_MEASURE_BLOCK_THRESHOLD;
+    let mut total_lines = banner_lines;
+    let mut anchor_global_line = match anchor {
+        TranscriptAnchor::Banner(r) => r,
+        TranscriptAnchor::Block { .. } => banner_lines,
+    };
+
+    for idx in 0..num_blocks {
+        let block_start = total_lines;
+        let len = if exact_measure_all {
+            state.blocks[idx].render_lines_measured(content_width).len()
+        } else {
+            state.blocks[idx].height_or_estimate(content_width)
+        };
+        let gap = if idx + 1 < num_blocks {
+            layout::block_gap_lines(&state.blocks[idx], &state.blocks[idx + 1])
+        } else {
+            0
+        };
+        if let TranscriptAnchor::Block {
+            block_idx,
+            row_in_block,
+        } = anchor
+            && idx == block_idx
+        {
+            anchor_global_line = block_start + row_in_block.min((len + gap).saturating_sub(1));
+        }
+        total_lines += len + gap;
+    }
+
+    let max_scroll = total_lines.saturating_sub(viewport_height);
+    state.last_total_lines = total_lines;
+    state.scroll_offset = if state.follow_bottom {
+        max_scroll
+    } else {
+        anchor_global_line.min(max_scroll)
+    };
+    state.viewport_anchor = Some(anchor);
+    state.visible_start_line = state.scroll_offset;
+    state.visible_rows = visible_rows;
+
+    // Keep materialized `Vec<Line<'static>>` cache memory strictly bounded across deep scrollback.
+    state.evict_render_caches_if_needed();
+
+    let start = state.scroll_offset;
     state.transcript_rect = text_area;
     let paragraph = Paragraph::new(visible).style(Style::default().bg(theme::BG_CANVAS));
     frame.render_widget(paragraph, text_area);
@@ -242,7 +361,11 @@ fn draw_transcript(frame: &mut Frame<'_>, grid: PageGrid, band: Rect, state: &mu
     }
 
     if !state.follow_bottom && max_scroll > 0 && band.height >= 2 {
-        let pill = " ↓ Ctrl+End to jump to bottom ";
+        let pill = if state.read_only_follow.is_some() {
+            " ↓ G / End to jump to bottom "
+        } else {
+            " ↓ Ctrl+End to jump to bottom "
+        };
         let pill_w = pill.len() as u16;
         if text_area.width > pill_w + 2 {
             let pill_area = Rect {

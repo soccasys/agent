@@ -3500,3 +3500,206 @@ Continue cleanly from this state without repeating already-completed work.";
     assert!(followed_expanded.contains("Followed compaction payload."));
     assert!(!followed_expanded.contains("sys prompt"));
 }
+
+#[test]
+fn follow_tail_window_shows_banner_supports_chunked_home_scroll_prefetch_and_banner_click() {
+    use agent::session::{JsonlSessionStore, SessionLogFollower, SessionRecord, SessionStore};
+    use agent::tui::follow::{
+        apply_follow_load_older, apply_follow_poll, handle_follow_key, new_follow_app_state,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = JsonlSessionStore::with_root(tmp.path().join("sessions"), 50, Some(30));
+
+    let mut writer = store.create_session(&ws, "qwen-tail").unwrap();
+    let sid = writer.session_id().unwrap().to_string();
+    for i in 0..40usize {
+        writer
+            .append(&SessionRecord::UserPrompt {
+                display_text: format!("Question #{i:02} {}", "q".repeat(80)),
+                llm_prompt: format!("Question #{i:02} {}", "q".repeat(80)),
+                preloaded_skill: None,
+                timestamp: 1_700_000_000 + i as u64,
+            })
+            .unwrap();
+        writer
+            .append(&SessionRecord::AssistantFinal {
+                content: format!("Answer #{i:02} {}", "a".repeat(120)),
+            })
+            .unwrap();
+    }
+
+    let session_dir = store.session_dir(&ws, &sid).unwrap();
+    let mut follower = SessionLogFollower::open_with_window(session_dir, 1500, 1500).unwrap();
+    let mut state = new_follow_app_state(sid, ws.display().to_string(), false, true);
+    apply_follow_poll(&mut state, &mut follower);
+
+    let initial_blocks = state.blocks.len();
+    let initial_earlier = state.follow_earlier_bytes();
+    assert!(initial_earlier > 0, "tail window should leave earlier history unloaded");
+    assert!(initial_blocks < 80, "should only load recent tail, got {initial_blocks} blocks");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let bottom_screen = buffer_text(&terminal);
+    assert!(bottom_screen.contains("Answer #39"), "{bottom_screen}");
+
+    // First `g` jumps to top of the loaded window WITHOUT loading earlier chunks yet.
+    assert!(!handle_follow_key(&mut state, key(KeyCode::Char('g'), KeyModifiers::NONE)));
+    assert!(
+        !apply_follow_load_older(&mut state, &mut follower),
+        "first g press must not eagerly load older history"
+    );
+    assert_eq!(state.blocks.len(), initial_blocks);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    let top_screen = buffer_text(&terminal);
+    assert!(top_screen.contains("earlier history"), "{top_screen}");
+    assert!(
+        top_screen.contains("G / End to jump to bottom"),
+        "follow mode jump-to-bottom pill should advertise G / End:\n{top_screen}"
+    );
+
+    // Second `g` while already at row 0 loads the next older chunk.
+    assert!(!handle_follow_key(&mut state, key(KeyCode::Char('g'), KeyModifiers::NONE)));
+    assert!(
+        apply_follow_load_older(&mut state, &mut follower),
+        "second g press at row 0 should load the next older chunk"
+    );
+    assert!(state.blocks.len() > initial_blocks);
+    assert!(state.follow_earlier_bytes() < initial_earlier);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Clicking the top banner loads another older chunk.
+    let before_click = state.blocks.len();
+    let banner_row = (0..24u16)
+        .find(|&y| {
+            let line: String = (0..100u16)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect();
+            line.contains("earlier history")
+        })
+        .expect("earlier history banner row must be visible");
+    let click_x = state.transcript_rect.x + 2;
+    state.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: click_x,
+        row: banner_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    state.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: click_x,
+        row: banner_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        apply_follow_load_older(&mut state, &mut follower),
+        "clicking top banner should load another older chunk"
+    );
+    assert!(state.blocks.len() > before_click);
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Scrolling up repeatedly near the top seamlessly prefetches until all history is loaded.
+    let mut safety = 0;
+    while follower.has_earlier_history() && safety < 200 {
+        handle_follow_key(&mut state, key(KeyCode::PageUp, KeyModifiers::NONE));
+        apply_follow_load_older(&mut state, &mut follower);
+        terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+        safety += 1;
+    }
+    assert_eq!(state.follow_earlier_bytes(), 0);
+    assert_eq!(state.blocks.len(), 80);
+
+    // `G` returns straight to the bottom with auto-follow re-enabled.
+    handle_follow_key(&mut state, key(KeyCode::Char('G'), KeyModifiers::SHIFT));
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+    assert!(state.follow_bottom);
+    assert!(buffer_text(&terminal).contains("Answer #39"));
+}
+
+#[test]
+fn large_transcript_virtualizes_viewport_rendering_and_caps_lru_render_caches() {
+    use agent::llm::ChatMessage;
+    use agent::sandbox::ToolRunStatus;
+    use agent::session::SessionRecord;
+    use agent::tui::app::MAX_CACHED_RENDER_BLOCKS;
+
+    let mut state = AppState::new(
+        "qwen3".into(),
+        "http://127.0.0.1:8000/v1".into(),
+        false,
+        "/tmp/ws".into(),
+        false,
+    );
+
+    // Populate 900 blocks (300 reasoning + 300 bash + 300 assistant markdown), well above
+    // `EXACT_MEASURE_BLOCK_THRESHOLD` (256) and `MAX_CACHED_RENDER_BLOCKS` (256).
+    for i in 0..300usize {
+        state.apply_session_record(SessionRecord::AssistantReasoning {
+            text: format!("Reasoning step {i}\nDetail line A\nDetail line B\nDetail line C"),
+            elapsed_ms: 250,
+        });
+        state.apply_session_record(SessionRecord::ToolBashFinished {
+            call_id: format!("call-{i}"),
+            command: format!("cargo check --step {i}"),
+            status: ToolRunStatus::Success,
+            exit_code: Some(0),
+            duration_ms: 42,
+            output_preview: format!("ok step {i}\nline 2\nline 3"),
+            truncated: false,
+            llm_message: ChatMessage::tool_result(format!("call-{i}"), "ok"),
+        });
+        state.apply_session_record(SessionRecord::AssistantFinal {
+            content: format!("Completed step **{i}**.\n\n```rust\nlet step = {i};\n```"),
+        });
+    }
+    assert_eq!(state.blocks.len(), 900);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut state)).unwrap();
+
+    // Only blocks near the visible bottom viewport should have materialized render caches.
+    let cached_initial = state
+        .blocks
+        .iter()
+        .filter(|b| b.has_materialized_cache())
+        .count();
+    assert!(
+        cached_initial < 40,
+        "initial bottom draw must only materialize visible blocks, got {cached_initial}"
+    );
+    assert!(buffer_text(&terminal).contains("Completed step 299"));
+
+    // Expanding all 300 reasoning blocks (`t`) and resizing must still only materialize visible blocks.
+    state.toggle_reasoning_blocks();
+    let mut resized = Terminal::new(TestBackend::new(72, 24)).unwrap();
+    resized.draw(|f| render::draw(f, &mut state)).unwrap();
+    let cached_after_toggle_and_resize = state
+        .blocks
+        .iter()
+        .filter(|b| b.has_materialized_cache())
+        .count();
+    assert!(
+        cached_after_toggle_and_resize < 60,
+        "global reasoning toggle + resize must stay O(viewport), materialized {cached_after_toggle_and_resize}"
+    );
+
+    // Scroll across the entire transcript to force hundreds of blocks to render; LRU eviction
+    // must keep materialized cache count strictly <= MAX_CACHED_RENDER_BLOCKS.
+    state.scroll_to_top();
+    for _ in 0..80 {
+        resized.draw(|f| render::draw(f, &mut state)).unwrap();
+        let cached_now = state
+            .blocks
+            .iter()
+            .filter(|b| b.has_materialized_cache())
+            .count();
+        assert!(
+            cached_now <= MAX_CACHED_RENDER_BLOCKS,
+            "LRU render cache exceeded cap: {cached_now} > {MAX_CACHED_RENDER_BLOCKS}"
+        );
+        state.scroll_down(22);
+    }
+}

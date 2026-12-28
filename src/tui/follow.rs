@@ -11,8 +11,10 @@ use futures_util::{FutureExt, StreamExt};
 
 use ratatui::layout::Size;
 
-use crate::session::SessionLogFollower;
-use crate::tui::app::{AppAction, AppState, FollowHeaderState, NoticeKind};
+use crate::session::{SessionLogFollower, format_bytes_compact};
+use crate::tui::app::{
+    AppAction, AppState, FollowHeaderState, LoadEarlierRequest, NoticeKind,
+};
 use crate::tui::{
     TerminalGuard, draw_frame, install_panic_hook, terminal_size_changed, write_osc52_clipboard,
     write_terminal_title,
@@ -29,17 +31,31 @@ pub fn handle_follow_key(state: &mut AppState, key: KeyEvent) -> bool {
         (KeyCode::Char('q'), KeyModifiers::NONE)
         | (KeyCode::Esc, _)
         | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return true,
-        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => state.scroll_up(1),
+        (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+            state.scroll_up(1);
+            if state.is_near_top_for_prefetch() {
+                state
+                    .pending_load_earlier
+                    .get_or_insert(LoadEarlierRequest::PrefetchKeepPosition);
+            }
+        }
         (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => state.scroll_down(1),
         (KeyCode::PageUp, _) => {
             let page = state.last_viewport_height.saturating_sub(2).max(1);
             state.scroll_up(page);
+            if state.is_near_top_for_prefetch() {
+                state
+                    .pending_load_earlier
+                    .get_or_insert(LoadEarlierRequest::PrefetchKeepPosition);
+            }
         }
         (KeyCode::PageDown, _) => {
             let page = state.last_viewport_height.saturating_sub(2).max(1);
             state.scroll_down(page);
         }
-        (KeyCode::Home, _) | (KeyCode::Char('g'), KeyModifiers::NONE) => state.scroll_to_top(),
+        (KeyCode::Home, _) | (KeyCode::Char('g'), KeyModifiers::NONE) => {
+            state.scroll_to_top_or_request_older();
+        }
         (KeyCode::End, _) | (KeyCode::Char('G'), _) => state.scroll_to_bottom(),
         (KeyCode::Char('t'), KeyModifiers::NONE) | (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
             state.toggle_reasoning_blocks();
@@ -56,14 +72,15 @@ pub fn handle_follow_key(state: &mut AppState, key: KeyEvent) -> bool {
 pub fn apply_follow_poll(state: &mut AppState, follower: &mut SessionLogFollower) {
     match follower.poll() {
         Ok(batch) => {
-            let active_changed = state
+            let header_changed = state
                 .read_only_follow
                 .as_ref()
-                .map(|f| f.active != batch.active)
+                .map(|f| f.active != batch.active || f.earlier_bytes != batch.earlier_bytes)
                 .unwrap_or(true);
-            if active_changed {
+            if header_changed {
                 state.read_only_follow = Some(FollowHeaderState {
                     active: batch.active,
+                    earlier_bytes: batch.earlier_bytes,
                 });
                 state.dirty = true;
             }
@@ -76,6 +93,44 @@ pub fn apply_follow_poll(state: &mut AppState, follower: &mut SessionLogFollower
         }
         Err(err) => {
             state.set_toast(format!("Follow read error: {err}"));
+        }
+    }
+}
+
+/// Service any pending backward history pagination request (from scroll-up near the top,
+/// second `g`/`Home` press at row 0, or clicking the top "earlier history" banner).
+pub fn apply_follow_load_older(state: &mut AppState, follower: &mut SessionLogFollower) -> bool {
+    let Some(mode) = state.take_pending_load_earlier() else {
+        return false;
+    };
+    if !follower.has_earlier_history() {
+        if let Some(follow) = &mut state.read_only_follow {
+            follow.earlier_bytes = 0;
+        }
+        return false;
+    }
+    match follower.load_older() {
+        Ok(older) => {
+            state.prepend_session_records(older.records, older.earlier_bytes, mode);
+            for warn in older.warnings {
+                state.push_notice(NoticeKind::Warning, warn);
+            }
+            if mode != LoadEarlierRequest::PrefetchKeepPosition {
+                if older.earlier_bytes == 0 {
+                    state.set_toast("Loaded all remaining session history");
+                } else {
+                    state.set_toast(format!(
+                        "Loaded {} earlier ({} remaining)",
+                        format_bytes_compact(older.loaded_bytes),
+                        format_bytes_compact(older.earlier_bytes),
+                    ));
+                }
+            }
+            true
+        }
+        Err(err) => {
+            state.set_toast(format!("Follow history read error: {err}"));
+            false
         }
     }
 }
@@ -95,7 +150,10 @@ pub fn new_follow_app_state(
         reasoning_expanded_default,
     );
     state.current_session_id = Some(session_id);
-    state.read_only_follow = Some(FollowHeaderState { active });
+    state.read_only_follow = Some(FollowHeaderState {
+        active,
+        earlier_bytes: 0,
+    });
     state
 }
 
@@ -155,6 +213,7 @@ pub async fn run_follow_tui(
                         if handle_follow_key(&mut state, key) {
                             break;
                         }
+                        apply_follow_load_older(&mut state, &mut follower);
                         if state.dirty {
                             draw_frame(&mut guard, &mut state, &mut last_drawn_size)?;
                             state.dirty = false;
@@ -164,6 +223,7 @@ pub async fn run_follow_tui(
                         if let AppAction::CopyClipboard(copied) = state.handle_mouse_event(mouse) {
                             let _ = write_osc52_clipboard(&copied);
                         }
+                        apply_follow_load_older(&mut state, &mut follower);
                         let mut quit_requested = false;
                         for _ in 0..64 {
                             match term_events.next().now_or_never() {
@@ -173,11 +233,13 @@ pub async fn run_follow_tui(
                                     {
                                         let _ = write_osc52_clipboard(&copied);
                                     }
+                                    apply_follow_load_older(&mut state, &mut follower);
                                 }
                                 Some(Some(Ok(Event::Key(key)))) => {
                                     if handle_follow_key(&mut state, key) {
                                         quit_requested = true;
                                     }
+                                    apply_follow_load_older(&mut state, &mut follower);
                                     break;
                                 }
                                 Some(Some(Ok(Event::Resize(_, _)))) => {

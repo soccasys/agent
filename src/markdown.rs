@@ -33,18 +33,24 @@ fn highlight_assets() -> &'static HighlightAssets {
 
 /// Width- and state-keyed render cache for a single transcript block.
 ///
-/// Supports two tiers:
+/// Supports two tiers plus bounded-memory line eviction:
 /// - **Measured (`highlighted = false`):** Fast layout-only render (exact line counts and text,
 ///   skipping `syntect` regex highlighting for off-screen code blocks).
 /// - **Highlighted (`highlighted = true`):** Full syntax-highlighted render used for blocks
 ///   overlapping the visible viewport. Once highlighted at a given `(width, collapsed, version)`,
 ///   subsequent measured queries reuse the highlighted lines without downgrading.
+/// - **Height-only evicted (`has_lines = false`, `width != 0`):** Rendered `Vec<Line<'static>>`
+///   dropped by LRU cache eviction while preserving the exact `line_count` for `(width, collapsed,
+///   version)` so scrollbar math and height lookups stay exact with zero heap retention.
 #[derive(Debug, Default, Clone)]
 pub struct BlockRenderCache {
     width: u16,
     collapsed: bool,
     version: u64,
     highlighted: bool,
+    line_count: usize,
+    has_lines: bool,
+    last_used_epoch: u64,
     lines: Vec<Line<'static>>,
 }
 
@@ -60,7 +66,8 @@ impl BlockRenderCache {
     where
         F: FnOnce(u16, bool) -> Vec<Line<'static>>,
     {
-        if self.width != width
+        if !self.has_lines
+            || self.width != width
             || self.collapsed != collapsed
             || self.version != version
             || !self.highlighted
@@ -70,6 +77,8 @@ impl BlockRenderCache {
             self.collapsed = collapsed;
             self.version = version;
             self.highlighted = true;
+            self.line_count = self.lines.len();
+            self.has_lines = true;
         }
         &self.lines
     }
@@ -86,12 +95,18 @@ impl BlockRenderCache {
     where
         F: FnOnce(u16, bool) -> Vec<Line<'static>>,
     {
-        if self.width != width || self.collapsed != collapsed || self.version != version {
+        if !self.has_lines
+            || self.width != width
+            || self.collapsed != collapsed
+            || self.version != version
+        {
             self.lines = render_fn(width, collapsed);
             self.width = width;
             self.collapsed = collapsed;
             self.version = version;
             self.highlighted = false;
+            self.line_count = self.lines.len();
+            self.has_lines = true;
         }
         &self.lines
     }
@@ -117,14 +132,58 @@ impl BlockRenderCache {
         }
     }
 
+    /// Return the exact previously measured line count for `(width, collapsed, version)` if known,
+    /// even after `evict_lines` has freed the materialized `Vec<Line<'static>>`.
+    pub fn measured_height(&self, width: u16, collapsed: bool, version: u64) -> Option<usize> {
+        if self.width != 0
+            && self.width == width
+            && self.collapsed == collapsed
+            && self.version == version
+        {
+            Some(self.line_count)
+        } else {
+            None
+        }
+    }
+
+    /// Whether rendered `Line` buffers are currently materialized in RAM.
+    pub fn has_materialized_lines(&self) -> bool {
+        self.has_lines
+    }
+
+    /// Drop materialized `Line` allocations to cap memory while preserving `measured_height`.
+    pub fn evict_lines(&mut self) -> bool {
+        if self.has_lines {
+            self.lines = Vec::new();
+            self.has_lines = false;
+            self.highlighted = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record the frame epoch in which this block was last rendered/inspected (for LRU eviction).
+    pub fn touch(&mut self, epoch: u64) {
+        self.last_used_epoch = epoch;
+    }
+
+    /// Last frame epoch in which this block was touched.
+    pub fn last_used_epoch(&self) -> u64 {
+        self.last_used_epoch
+    }
+
     /// Whether the currently cached lines were rendered with full syntax highlighting.
     pub fn is_highlighted(&self) -> bool {
-        self.width != 0 && self.highlighted
+        self.width != 0 && self.has_lines && self.highlighted
     }
 
     pub fn invalidate(&mut self) {
         self.width = 0;
         self.highlighted = false;
+        self.line_count = 0;
+        self.has_lines = false;
+        self.lines.clear();
     }
 }
 
@@ -1363,5 +1422,41 @@ mod tests {
         });
         assert!(cache.is_highlighted());
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn block_cache_eviction_drops_lines_while_preserving_measured_height() {
+        let mut cache = BlockRenderCache::default();
+        let len = cache
+            .get_or_render(80, false, 1, |w, _| {
+                render_markdown("Line one.\n\nLine two with **bold**.", w, false)
+            })
+            .len();
+        assert!(len >= 3);
+        assert!(cache.has_materialized_lines());
+        assert!(cache.is_highlighted());
+        assert_eq!(cache.measured_height(80, false, 1), Some(len));
+
+        cache.touch(42);
+        assert_eq!(cache.last_used_epoch(), 42);
+        assert!(cache.evict_lines());
+        assert!(!cache.has_materialized_lines());
+        assert!(!cache.is_highlighted());
+        assert!(!cache.evict_lines());
+        // Exact measured height survives eviction for the same key, misses on changed key.
+        assert_eq!(cache.measured_height(80, false, 1), Some(len));
+        assert_eq!(cache.measured_height(60, false, 1), None);
+        assert_eq!(cache.measured_height(80, true, 1), None);
+        assert_eq!(cache.measured_height(80, false, 2), None);
+
+        // Re-rendering after eviction re-materializes lines cleanly.
+        let len2 = cache
+            .get_or_render(80, false, 1, |w, _| {
+                render_markdown("Line one.\n\nLine two with **bold**.", w, false)
+            })
+            .len();
+        assert_eq!(len2, len);
+        assert!(cache.has_materialized_lines());
+        assert!(cache.is_highlighted());
     }
 }
