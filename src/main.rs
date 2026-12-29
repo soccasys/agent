@@ -420,6 +420,7 @@ fn main() -> anyhow::Result<()> {
             auto_title,
             title_model: cfg.session.title_model.clone(),
             learn_mode: false,
+            retry_policy: agent::llm::RetryPolicy::default(),
         };
 
         // Resolve and lock any requested `--resume` session before entering the alternate screen
@@ -708,6 +709,7 @@ async fn run_learn_mode(
         auto_title: false,
         title_model: None,
         learn_mode: true,
+        retry_policy: agent::llm::RetryPolicy::default(),
     };
 
     let workspace_display = format!("learn:{}", digest.session_id);

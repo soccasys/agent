@@ -6224,6 +6224,7 @@ impl AppState {
                 }
             }
             AgentEvent::SessionWarning(msg) => {
+                self.finalize_active_streaming_blocks();
                 self.push_notice(NoticeKind::Warning, msg);
             }
         }

@@ -365,3 +365,126 @@ async fn tokenize_probe_detects_vllm_vision_and_text_only_models() {
     let info = resolve_model_info(&client, None, &base_no_tok).await.unwrap();
     assert_eq!(info.supports_vision, None);
 }
+
+#[tokio::test]
+async fn explore_survives_mid_stream_tcp_drop_via_real_openai_client() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agent::explore::{ExploreArgs, ExploreOptions, ExploreRunner, ExploreUpdate};
+    use agent::fs_tools::WorkspaceFsTools;
+    use agent::llm::RetryPolicy;
+    use agent::sandbox::{BashToolArgs, SandboxError, ToolExecutionOutput, ToolExecutor, ToolRunStatus};
+    use agent::skills::SkillRegistry;
+
+    struct NoopBash;
+    #[async_trait::async_trait]
+    impl ToolExecutor for NoopBash {
+        async fn execute_bash(
+            &self,
+            args: BashToolArgs,
+            _cancel: CancellationToken,
+        ) -> Result<ToolExecutionOutput, SandboxError> {
+            Ok(ToolExecutionOutput {
+                command: args.command,
+                status: ToolRunStatus::Success,
+                exit_code: Some(0),
+                duration: Duration::from_millis(1),
+                llm_output: String::new(),
+                display_output: String::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let server_counter = Arc::clone(&attempt_counter);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let attempt = server_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                if attempt == 0 {
+                    // Send valid HTTP 200 chunked SSE headers + incomplete chunk, then drop TCP socket.
+                    let truncated = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "\r\n",
+                        "50\r\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"checking\"}}]}\n\n"
+                    );
+                    let _ = sock.write_all(truncated.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    drop(sock);
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"report_findings\",\"arguments\":\"{\\\"findings\\\":\\\"Recovered over TCP!\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(OpenAiClient::new(format!("http://{addr}/v1"), None).unwrap());
+    let runner = ExploreRunner::new(
+        client,
+        Arc::new(WorkspaceFsTools::new(
+            dir.path().to_path_buf(),
+            Arc::new(SkillRegistry::default()),
+        )),
+        Arc::new(NoopBash),
+        ExploreOptions {
+            model: "test-model".into(),
+            temperature: None,
+            max_tokens: None,
+            max_turns: Some(3),
+            allow_network: false,
+            max_context_tokens: None,
+            compact_threshold_ratio: 0.75,
+            vision_enabled: false,
+            image_limits: ImageLimits::default(),
+            max_images_in_context: 4,
+            retry_policy: RetryPolicy {
+                max_retries: 2,
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+        },
+    );
+
+    let mut statuses = Vec::new();
+    let outcome = runner
+        .run(
+            ExploreArgs {
+                mission: "Verify mid-stream drop recovery".into(),
+                files: vec![],
+            },
+            CancellationToken::new(),
+            |u| {
+                if let ExploreUpdate::Status(s) = u {
+                    statuses.push(s);
+                }
+            },
+        )
+        .await;
+
+    assert!(!outcome.is_error, "explore failed: {}", outcome.findings);
+    assert_eq!(outcome.findings, "Recovered over TCP!");
+    assert_eq!(attempt_counter.load(Ordering::SeqCst), 2);
+    assert!(
+        statuses.iter().any(|s| s.contains("retrying (1/2)")),
+        "expected retry status update, got: {statuses:?}"
+    );
+}

@@ -28,8 +28,9 @@ use crate::images::{
 };
 use crate::learn::{LessonWriter, SaveLessonArgs, save_lesson_tool_definition};
 use crate::llm::{
-    ChatMessage, ChatRequest, LlmClient, LlmError, ModelInfo, Role, StreamDelta, ToolCall,
-    ToolCallAssembler, ToolDefinition, Usage, finalize_model_info, lookup_model_info,
+    ChatMessage, ChatRequest, LlmClient, LlmError, ModelInfo, RetryPolicy, Role, StreamDelta,
+    ToolCall, ToolCallAssembler, ToolDefinition, Usage, finalize_model_info, format_backoff,
+    format_exhausted_error, lookup_model_info, sleep_with_cancel,
 };
 use crate::question::{
     QuestionAnswer, QuestionArgs, QuestionPrompter, QuestionResponse, format_answers_for_llm,
@@ -250,6 +251,8 @@ pub struct AgentOptions {
     pub title_model: Option<String>,
     /// Read-only session retrospective mode (`agent learn`): exposes only `save_lesson`, `question`, and `skill`.
     pub learn_mode: bool,
+    /// Bounded retry/backoff policy for transient LLM transport and gateway errors.
+    pub retry_policy: RetryPolicy,
 }
 
 impl AgentOptions {
@@ -279,6 +282,7 @@ impl AgentOptions {
             auto_title: false,
             title_model: None,
             learn_mode: false,
+            retry_policy: RetryPolicy::default(),
         }
     }
 }
@@ -1009,60 +1013,112 @@ impl Agent {
             max_tokens: self.options.max_tokens,
         };
 
-        let mut stream = self.llm.chat_stream(req, cancel).await?;
-        let mut summary = String::new();
-        let mut reasoning = String::new();
-        let mut tool_asm = ToolCallAssembler::default();
-        let mut finish_reason: Option<String> = None;
-        let mut completion_tokens: Option<u64> = None;
-        while let Some(item) = stream.next().await {
-            match item? {
-                StreamDelta::Content(c) => {
-                    summary.push_str(&c);
-                    if detect_streaming_repetition(&summary) {
-                        return Err(LlmError::CompactionFailed(
-                            "compaction stream entered a repetition loop before completing summary"
-                                .into(),
-                        ));
+        let mut retry_attempt = 0usize;
+        let summary = loop {
+            let mut stream = match self.llm.chat_stream(req.clone(), cancel.clone()).await {
+                Ok(s) => s,
+                Err(err) => {
+                    if err.is_transient()
+                        && let Some(delay) =
+                            self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                    {
+                        retry_attempt += 1;
+                        let warn = format!(
+                            "Transient compaction error ({err}); retrying ({retry_attempt}/{}) in {}...",
+                            self.options.retry_policy.max_retries,
+                            format_backoff(delay),
+                        );
+                        let _ = events.send(AgentEvent::SessionWarning(warn)).await;
+                        if !sleep_with_cancel(delay, &cancel).await {
+                            return Err(LlmError::Cancelled);
+                        }
+                        continue;
                     }
+                    return Err(err);
                 }
-                StreamDelta::Reasoning(r) => {
-                    reasoning.push_str(&r);
-                    if detect_streaming_repetition(&reasoning) {
-                        return Err(LlmError::CompactionFailed(
-                            "compaction stream entered a reasoning repetition loop before emitting summary"
-                                .into(),
-                        ));
+            };
+
+            let mut summary = String::new();
+            let mut reasoning = String::new();
+            let mut tool_asm = ToolCallAssembler::default();
+            let mut finish_reason: Option<String> = None;
+            let mut completion_tokens: Option<u64> = None;
+            let mut stream_err: Option<LlmError> = None;
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamDelta::Content(c)) => {
+                        summary.push_str(&c);
+                        if detect_streaming_repetition(&summary) {
+                            return Err(LlmError::CompactionFailed(
+                                "compaction stream entered a repetition loop before completing summary"
+                                    .into(),
+                            ));
+                        }
                     }
-                }
-                StreamDelta::ToolCallDelta {
-                    index,
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    tool_asm.push(index, id, name, arguments);
-                }
-                StreamDelta::FinishReason(reason) => {
-                    finish_reason = Some(reason);
-                }
-                StreamDelta::Usage(u) => {
-                    completion_tokens = Some(u.completion_tokens);
+                    Ok(StreamDelta::Reasoning(r)) => {
+                        reasoning.push_str(&r);
+                        if detect_streaming_repetition(&reasoning) {
+                            return Err(LlmError::CompactionFailed(
+                                "compaction stream entered a reasoning repetition loop before emitting summary"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Ok(StreamDelta::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    }) => {
+                        tool_asm.push(index, id, name, arguments);
+                    }
+                    Ok(StreamDelta::FinishReason(reason)) => {
+                        finish_reason = Some(reason);
+                    }
+                    Ok(StreamDelta::Usage(u)) => {
+                        completion_tokens = Some(u.completion_tokens);
+                    }
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
+                    }
                 }
             }
-        }
 
-        if summary.trim().is_empty() {
-            let tool_call_count = tool_asm.finish().len();
-            return Err(LlmError::CompactionFailed(
-                diagnose_empty_compaction_summary(
-                    finish_reason.as_deref(),
-                    reasoning.chars().count(),
-                    tool_call_count,
-                    completion_tokens,
-                ),
-            ));
-        }
+            if let Some(err) = stream_err {
+                if err.is_transient()
+                    && let Some(delay) =
+                        self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                {
+                    retry_attempt += 1;
+                    let warn = format!(
+                        "Transient compaction stream error ({err}); retrying ({retry_attempt}/{}) in {}...",
+                        self.options.retry_policy.max_retries,
+                        format_backoff(delay),
+                    );
+                    let _ = events.send(AgentEvent::SessionWarning(warn)).await;
+                    if !sleep_with_cancel(delay, &cancel).await {
+                        return Err(LlmError::Cancelled);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+
+            if summary.trim().is_empty() {
+                let tool_call_count = tool_asm.finish().len();
+                return Err(LlmError::CompactionFailed(
+                    diagnose_empty_compaction_summary(
+                        finish_reason.as_deref(),
+                        reasoning.chars().count(),
+                        tool_call_count,
+                        completion_tokens,
+                    ),
+                ));
+            }
+            break summary;
+        };
 
         let summary_chars = summary.chars().count();
         let loaded_skills: Vec<LoadedSkillRef> = extract_loaded_skill_ids(&self.messages)
@@ -1412,7 +1468,6 @@ impl Agent {
                 }
             }
 
-            let _ = events.send(AgentEvent::AssistantStepStarted).await;
             let req = ChatRequest {
                 model: self.options.model.clone(),
                 messages: self.messages.clone(),
@@ -1421,123 +1476,216 @@ impl Agent {
                 max_tokens: self.options.max_tokens,
             };
 
-            let stream_started = Instant::now();
-            let mut first_token_at: Option<Instant> = None;
+            let mut retry_attempt = 0usize;
+            let (
+                reasoning,
+                reasoning_started,
+                reasoning_elapsed,
+                content,
+                tool_asm,
+                step_usage,
+                stream_err,
+                repetition_detected,
+                step_elapsed,
+            ) = loop {
+                let _ = events.send(AgentEvent::AssistantStepStarted).await;
+                let stream_started = Instant::now();
+                let mut first_token_at: Option<Instant> = None;
 
-            let mut stream = match self.llm.chat_stream(req, cancel.clone()).await {
-                Ok(s) => s,
-                Err(LlmError::Cancelled) => {
-                    self.persist_record(
-                        &SessionRecord::Notice {
-                            kind: SessionNoticeKind::Warning,
-                            text: "Turn cancelled by user.".into(),
-                        },
-                        Some(events),
-                    );
-                    self.persist_record(
-                        &SessionRecord::TurnEnded {
-                            outcome: TurnOutcome::Cancelled,
-                            timestamp: unix_now_secs(),
-                        },
-                        Some(events),
-                    );
-                    let _ = events.send(AgentEvent::TurnCancelled).await;
-                    let _ = events.send(AgentEvent::TurnFinished).await;
-                    return;
+                let mut stream = match self.llm.chat_stream(req.clone(), cancel.clone()).await {
+                    Ok(s) => s,
+                    Err(LlmError::Cancelled) => {
+                        self.persist_record(
+                            &SessionRecord::Notice {
+                                kind: SessionNoticeKind::Warning,
+                                text: "Turn cancelled by user.".into(),
+                            },
+                            Some(events),
+                        );
+                        self.persist_record(
+                            &SessionRecord::TurnEnded {
+                                outcome: TurnOutcome::Cancelled,
+                                timestamp: unix_now_secs(),
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::TurnCancelled).await;
+                        let _ = events.send(AgentEvent::TurnFinished).await;
+                        return;
+                    }
+                    Err(err) => {
+                        if err.is_transient()
+                            && let Some(delay) =
+                                self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                        {
+                            retry_attempt += 1;
+                            let warn = format!(
+                                "Transient LLM error ({err}); retrying ({retry_attempt}/{}) in {}...",
+                                self.options.retry_policy.max_retries,
+                                format_backoff(delay),
+                            );
+                            let _ = events.send(AgentEvent::SessionWarning(warn)).await;
+                            if !sleep_with_cancel(delay, &cancel).await {
+                                self.persist_record(
+                                    &SessionRecord::Notice {
+                                        kind: SessionNoticeKind::Warning,
+                                        text: "Turn cancelled by user.".into(),
+                                    },
+                                    Some(events),
+                                );
+                                self.persist_record(
+                                    &SessionRecord::TurnEnded {
+                                        outcome: TurnOutcome::Cancelled,
+                                        timestamp: unix_now_secs(),
+                                    },
+                                    Some(events),
+                                );
+                                let _ = events.send(AgentEvent::TurnCancelled).await;
+                                let _ = events.send(AgentEvent::TurnFinished).await;
+                                return;
+                            }
+                            continue;
+                        }
+                        let msg = format_exhausted_error(&err, retry_attempt);
+                        self.persist_record(
+                            &SessionRecord::Notice {
+                                kind: SessionNoticeKind::Error,
+                                text: msg.clone(),
+                            },
+                            Some(events),
+                        );
+                        self.persist_record(
+                            &SessionRecord::TurnEnded {
+                                outcome: TurnOutcome::Error,
+                                timestamp: unix_now_secs(),
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::TurnError(msg)).await;
+                        let _ = events.send(AgentEvent::TurnFinished).await;
+                        return;
+                    }
+                };
+
+                let mut reasoning = String::new();
+                let mut reasoning_started: Option<Instant> = None;
+                let mut reasoning_elapsed: Option<Duration> = None;
+                let mut content = String::new();
+                let mut tool_asm = ToolCallAssembler::default();
+                let mut last_announced_tool_prep: Option<(usize, Option<String>)> = None;
+                let mut step_usage: Option<Usage> = None;
+                let mut stream_err: Option<LlmError> = None;
+                let mut repetition_detected = false;
+
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(StreamDelta::Reasoning(chunk)) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            reasoning_started.get_or_insert_with(Instant::now);
+                            reasoning.push_str(&chunk);
+                            let _ = events.send(AgentEvent::ReasoningDelta(chunk)).await;
+                            if detect_streaming_repetition(&reasoning) {
+                                repetition_detected = true;
+                                break;
+                            }
+                        }
+                        Ok(StreamDelta::Content(chunk)) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            if let Some(started) = reasoning_started {
+                                reasoning_elapsed.get_or_insert_with(|| started.elapsed());
+                            }
+                            content.push_str(&chunk);
+                            let _ = events.send(AgentEvent::ContentDelta(chunk)).await;
+                            if detect_streaming_repetition(&content) {
+                                repetition_detected = true;
+                                break;
+                            }
+                        }
+                        Ok(StreamDelta::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        }) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            if let Some(started) = reasoning_started {
+                                reasoning_elapsed.get_or_insert_with(|| started.elapsed());
+                            }
+                            tool_asm.push(index, id, name, arguments);
+                            let current_name = tool_asm.current_name(index).map(str::to_string);
+                            let next_prep = (index, current_name);
+                            if last_announced_tool_prep.as_ref() != Some(&next_prep) {
+                                let _ = events
+                                    .send(AgentEvent::ToolCallPreparing {
+                                        tool_name: next_prep.1.clone(),
+                                    })
+                                    .await;
+                                last_announced_tool_prep = Some(next_prep);
+                            }
+                        }
+                        Ok(StreamDelta::Usage(u)) => {
+                            step_usage = Some(u);
+                        }
+                        Ok(StreamDelta::FinishReason(_)) => {}
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.persist_record(
-                        &SessionRecord::Notice {
-                            kind: SessionNoticeKind::Error,
-                            text: msg.clone(),
-                        },
-                        Some(events),
+
+                if let Some(ref err) = stream_err
+                    && !matches!(err, LlmError::Cancelled)
+                    && err.is_transient()
+                    && let Some(delay) =
+                        self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                {
+                    retry_attempt += 1;
+                    let warn = format!(
+                        "Transient LLM stream error ({err}); retrying ({retry_attempt}/{}) in {}...",
+                        self.options.retry_policy.max_retries,
+                        format_backoff(delay),
                     );
-                    self.persist_record(
-                        &SessionRecord::TurnEnded {
-                            outcome: TurnOutcome::Error,
-                            timestamp: unix_now_secs(),
-                        },
-                        Some(events),
-                    );
-                    let _ = events.send(AgentEvent::TurnError(msg)).await;
-                    let _ = events.send(AgentEvent::TurnFinished).await;
-                    return;
+                    let _ = events.send(AgentEvent::SessionWarning(warn)).await;
+                    if !sleep_with_cancel(delay, &cancel).await {
+                        self.persist_record(
+                            &SessionRecord::Notice {
+                                kind: SessionNoticeKind::Warning,
+                                text: "Turn cancelled by user.".into(),
+                            },
+                            Some(events),
+                        );
+                        self.persist_record(
+                            &SessionRecord::TurnEnded {
+                                outcome: TurnOutcome::Cancelled,
+                                timestamp: unix_now_secs(),
+                            },
+                            Some(events),
+                        );
+                        let _ = events.send(AgentEvent::TurnCancelled).await;
+                        let _ = events.send(AgentEvent::TurnFinished).await;
+                        return;
+                    }
+                    continue;
                 }
+
+                let step_elapsed = first_token_at
+                    .map(|t| t.elapsed())
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or_else(|| stream_started.elapsed());
+
+                break (
+                    reasoning,
+                    reasoning_started,
+                    reasoning_elapsed,
+                    content,
+                    tool_asm,
+                    step_usage,
+                    stream_err,
+                    repetition_detected,
+                    step_elapsed,
+                );
             };
-
-            let mut reasoning = String::new();
-            let mut reasoning_started: Option<Instant> = None;
-            let mut reasoning_elapsed: Option<Duration> = None;
-            let mut content = String::new();
-            let mut tool_asm = ToolCallAssembler::default();
-            let mut last_announced_tool_prep: Option<(usize, Option<String>)> = None;
-            let mut step_usage: Option<Usage> = None;
-            let mut stream_err: Option<LlmError> = None;
-            let mut repetition_detected = false;
-
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(StreamDelta::Reasoning(chunk)) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        reasoning_started.get_or_insert_with(Instant::now);
-                        reasoning.push_str(&chunk);
-                        let _ = events.send(AgentEvent::ReasoningDelta(chunk)).await;
-                        if detect_streaming_repetition(&reasoning) {
-                            repetition_detected = true;
-                            break;
-                        }
-                    }
-                    Ok(StreamDelta::Content(chunk)) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        if let Some(started) = reasoning_started {
-                            reasoning_elapsed.get_or_insert_with(|| started.elapsed());
-                        }
-                        content.push_str(&chunk);
-                        let _ = events.send(AgentEvent::ContentDelta(chunk)).await;
-                        if detect_streaming_repetition(&content) {
-                            repetition_detected = true;
-                            break;
-                        }
-                    }
-                    Ok(StreamDelta::ToolCallDelta {
-                        index,
-                        id,
-                        name,
-                        arguments,
-                    }) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        if let Some(started) = reasoning_started {
-                            reasoning_elapsed.get_or_insert_with(|| started.elapsed());
-                        }
-                        tool_asm.push(index, id, name, arguments);
-                        let current_name = tool_asm.current_name(index).map(str::to_string);
-                        let next_prep = (index, current_name);
-                        if last_announced_tool_prep.as_ref() != Some(&next_prep) {
-                            let _ = events
-                                .send(AgentEvent::ToolCallPreparing {
-                                    tool_name: next_prep.1.clone(),
-                                })
-                                .await;
-                            last_announced_tool_prep = Some(next_prep);
-                        }
-                    }
-                    Ok(StreamDelta::Usage(u)) => {
-                        step_usage = Some(u);
-                    }
-                    Ok(StreamDelta::FinishReason(_)) => {}
-                    Err(e) => {
-                        stream_err = Some(e);
-                        break;
-                    }
-                }
-            }
-
-            let step_elapsed = first_token_at
-                .map(|t| t.elapsed())
-                .filter(|d| !d.is_zero())
-                .unwrap_or_else(|| stream_started.elapsed());
             total_stream_time += step_elapsed;
 
             if let Some(u) = step_usage {
@@ -1639,7 +1787,7 @@ impl Agent {
                         let _ = events.send(AgentEvent::TurnCancelled).await;
                     }
                     other => {
-                        let msg = other.to_string();
+                        let msg = format_exhausted_error(&other, retry_attempt);
                         self.persist_record(
                             &SessionRecord::Notice {
                                 kind: SessionNoticeKind::Error,
@@ -2536,6 +2684,7 @@ impl Agent {
                 vision_enabled: self.options.vision_enabled,
                 image_limits: self.options.image_limits,
                 max_images_in_context: self.options.max_images_in_context,
+                retry_policy: self.options.retry_policy,
             },
         );
 
@@ -5837,5 +5986,129 @@ mod tests {
             !resumed_handoff.contains("<skill_content"),
             "active_goal on /continue must not re-embed raw <skill_content>"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_retries_transient_mid_stream_error_without_corrupting_history() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![
+                Ok(StreamDelta::Content("partial broken output".into())),
+                Err(LlmError::ApiStatus {
+                    status: 503,
+                    body: "upstream hiccup".into(),
+                }),
+            ],
+            vec![
+                Ok(StreamDelta::Content("Recovered final answer.".into())),
+                Ok(StreamDelta::Usage(Usage {
+                    prompt_tokens: 40,
+                    completion_tokens: 10,
+                    total_tokens: 50,
+                })),
+            ],
+        ]));
+        let mut opts = test_opts(4);
+        opts.retry_policy = RetryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(4),
+        };
+        let mut agent = Agent::new(
+            llm,
+            Arc::new(MockExecutor {
+                cancel_during_run: false,
+            }),
+            opts,
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("hello".into(), CancellationToken::new(), &tx)
+            .await;
+        drop(tx);
+
+        let mut saw_retry_warning = false;
+        let mut saw_turn_error = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::SessionWarning(w) if w.contains("retrying (1/2)") => {
+                    saw_retry_warning = true;
+                }
+                AgentEvent::TurnError(_) => saw_turn_error = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_retry_warning, "expected transient retry warning event");
+        assert!(!saw_turn_error, "transient error should recover without TurnError");
+        let last_assistant = agent
+            .messages()
+            .last()
+            .and_then(|m| m.content_text())
+            .unwrap_or_default();
+        assert_eq!(last_assistant, "Recovered final answer.");
+        assert!(
+            !agent
+                .messages()
+                .iter()
+                .any(|m| m.content_text().is_some_and(|t| t.contains("partial broken output"))),
+            "failed attempt partial content must not be committed to history"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_compaction_retries_transient_stream_error() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            // Turn 1: establishes conversation history
+            vec![Ok(StreamDelta::Content("Initial reply.".into()))],
+            // Compaction attempt 1: fails with transient 503
+            vec![Err(LlmError::ApiStatus {
+                status: 503,
+                body: "busy".into(),
+            })],
+            // Compaction attempt 2: succeeds
+            vec![Ok(StreamDelta::Content(
+                "## Summary\nRecovered compacted summary.".into(),
+            ))],
+        ]));
+        let mut opts = test_opts(4);
+        opts.retry_policy = RetryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(4),
+        };
+        let mut agent = Agent::new(
+            llm,
+            Arc::new(MockExecutor {
+                cancel_during_run: false,
+            }),
+            opts,
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent
+            .run_turn("first prompt".into(), CancellationToken::new(), &tx)
+            .await;
+        agent
+            .compact_now(CancellationToken::new(), &tx)
+            .await;
+        drop(tx);
+
+        let mut saw_retry_warning = false;
+        let mut saw_compacted = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::SessionWarning(w)
+                    if w.contains("Transient compaction") && w.contains("retrying (1/2)") =>
+                {
+                    saw_retry_warning = true;
+                }
+                AgentEvent::ContextCompacted { .. } => saw_compacted = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_retry_warning, "expected compaction retry warning");
+        assert!(saw_compacted, "compaction should succeed on retry");
     }
 }

@@ -37,6 +37,113 @@ pub enum LlmError {
     Cancelled,
 }
 
+impl LlmError {
+    /// Returns `true` for transient transport/stream failures (e.g. TCP timeout, reset,
+    /// dropped mid-stream body) and retryable gateway/overload HTTP statuses (`408`, `429`,
+    /// `502`, `503`, `504`). Deterministic client/decode errors and cancellation return `false`.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            LlmError::Http { url, source, .. } => {
+                url != "client_init" && !source.is_builder() && !source.is_status()
+            }
+            LlmError::ApiStatus { status, .. } => matches!(status, 408 | 429 | 502 | 503 | 504),
+            LlmError::Decode(_)
+            | LlmError::CompactionFailed(_)
+            | LlmError::NoModels { .. }
+            | LlmError::MultipleModels { .. }
+            | LlmError::Cancelled => false,
+        }
+    }
+}
+
+/// Default retry count after the initial attempt for transient LLM transport/stream errors.
+pub const DEFAULT_LLM_MAX_RETRIES: usize = 3;
+/// Default initial backoff before retry #1 (doubles each retry up to `DEFAULT_LLM_MAX_BACKOFF`).
+pub const DEFAULT_LLM_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+/// Default upper bound on backoff delay between retries.
+pub const DEFAULT_LLM_MAX_BACKOFF: Duration = Duration::from_secs(16);
+
+/// Bounded exponential backoff policy for transient LLM transport and gateway errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of retry attempts after the initial try (`0` disables retries).
+    pub max_retries: usize,
+    /// Delay before the first retry; doubles on each subsequent retry up to `max_backoff`.
+    pub initial_backoff: Duration,
+    /// Upper bound on backoff delay between retries.
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_LLM_MAX_RETRIES,
+            initial_backoff: DEFAULT_LLM_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_LLM_MAX_BACKOFF,
+        }
+    }
+}
+
+impl RetryPolicy {
+    pub fn disabled() -> Self {
+        Self {
+            max_retries: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        }
+    }
+
+    /// Returns the backoff delay before 1-based `retry_attempt` (`1..=max_retries`),
+    /// or `None` once retries are exhausted.
+    pub fn delay_for_retry(&self, retry_attempt: usize) -> Option<Duration> {
+        if retry_attempt == 0 || retry_attempt > self.max_retries {
+            return None;
+        }
+        let shift = (retry_attempt - 1).min(16) as u32;
+        let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let scaled = self.initial_backoff.saturating_mul(multiplier);
+        Some(scaled.min(self.max_backoff))
+    }
+}
+
+/// Sleep for `delay` unless `cancel` triggers first. Returns `true` when the sleep completes
+/// normally and `false` if cancelled.
+pub async fn sleep_with_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
+/// Human-friendly duration label for retry notices (e.g. `"2s"`, `"1.5s"`, `"50ms"`).
+pub fn format_backoff(delay: Duration) -> String {
+    if delay >= Duration::from_secs(1) {
+        if delay.subsec_millis() == 0 {
+            format!("{}s", delay.as_secs())
+        } else {
+            format!("{:.1}s", delay.as_secs_f64())
+        }
+    } else {
+        format!("{}ms", delay.as_millis())
+    }
+}
+
+/// Format a terminal LLM error, appending the retry count when automatic retries were attempted.
+pub fn format_exhausted_error(err: &LlmError, retries_attempted: usize) -> String {
+    match retries_attempted {
+        0 => err.to_string(),
+        1 => format!("{err} (after 1 retry)"),
+        n => format!("{err} (after {n} retries)"),
+    }
+}
+
 fn format_payload_hint(payload_bytes: Option<usize>) -> String {
     match payload_bytes {
         Some(n) if n > 0 => format!(" (payload {})", crate::images::format_human_bytes(n)),
@@ -1495,5 +1602,120 @@ mod tests {
                 supports_vision: None,
             })
         );
+    }
+
+    #[test]
+    fn retry_policy_backoff_and_bounds() {
+        let default = RetryPolicy::default();
+        assert_eq!(default.delay_for_retry(0), None);
+        assert_eq!(default.delay_for_retry(1), Some(Duration::from_secs(2)));
+        assert_eq!(default.delay_for_retry(2), Some(Duration::from_secs(4)));
+        assert_eq!(default.delay_for_retry(3), Some(Duration::from_secs(8)));
+        assert_eq!(default.delay_for_retry(4), None);
+
+        let capped = RetryPolicy {
+            max_retries: 5,
+            initial_backoff: Duration::from_secs(3),
+            max_backoff: Duration::from_secs(10),
+        };
+        assert_eq!(capped.delay_for_retry(1), Some(Duration::from_secs(3)));
+        assert_eq!(capped.delay_for_retry(2), Some(Duration::from_secs(6)));
+        assert_eq!(capped.delay_for_retry(3), Some(Duration::from_secs(10)));
+        assert_eq!(capped.delay_for_retry(5), Some(Duration::from_secs(10)));
+        assert_eq!(capped.delay_for_retry(6), None);
+
+        assert_eq!(RetryPolicy::disabled().delay_for_retry(1), None);
+        assert_eq!(format_backoff(Duration::from_secs(2)), "2s");
+        assert_eq!(format_backoff(Duration::from_millis(1500)), "1.5s");
+        assert_eq!(format_backoff(Duration::from_millis(50)), "50ms");
+    }
+
+    #[tokio::test]
+    async fn llm_error_is_transient_classifies_statuses_and_mid_stream_body_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for status in [408, 429, 502, 503, 504] {
+            let err = LlmError::ApiStatus {
+                status,
+                body: "retryable".into(),
+            };
+            assert!(err.is_transient(), "HTTP {status} should be transient");
+        }
+        for status in [400, 401, 403, 404, 422, 500] {
+            let err = LlmError::ApiStatus {
+                status,
+                body: "non-retryable".into(),
+            };
+            assert!(!err.is_transient(), "HTTP {status} must not be transient");
+        }
+        assert!(!LlmError::Decode("bad json".into()).is_transient());
+        assert!(!LlmError::CompactionFailed("empty".into()).is_transient());
+        assert!(!LlmError::Cancelled.is_transient());
+
+        // Real TCP server that sends HTTP 200 chunked headers and drops mid-body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let partial = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "\r\n",
+                    "50\r\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
+                );
+                let _ = sock.write_all(partial.as_bytes()).await;
+                let _ = sock.flush().await;
+                drop(sock);
+            }
+        });
+
+        let client = OpenAiClient::new(format!("http://{addr}/v1"), None).unwrap();
+        let req = ChatRequest {
+            model: "test-model".into(),
+            messages: vec![ChatMessage::user("hello")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        };
+        let mut stream = client
+            .chat_stream(req, CancellationToken::new())
+            .await
+            .expect("200 headers should establish stream");
+
+        let mut seen_err = None;
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                seen_err = Some(err);
+                break;
+            }
+        }
+        let err = seen_err.expect("truncated chunked body must yield stream error");
+        assert!(
+            err.is_transient(),
+            "mid-stream HTTP body read error must be classified as transient: {err}"
+        );
+        assert!(
+            err.to_string().contains("error decoding response body"),
+            "unexpected error string: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_with_cancel_exits_immediately_on_cancellation() {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_clone.cancel();
+        });
+        let started = std::time::Instant::now();
+        let completed = sleep_with_cancel(Duration::from_secs(30), &cancel).await;
+        assert!(!completed);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

@@ -18,8 +18,9 @@ use crate::fs_tools::{
 };
 use crate::images::{ImageAttachment, ImageLimits, ReadImageArgs, read_image_tool_definition};
 use crate::llm::{
-    ChatMessage, ChatRequest, LlmClient, LlmError, StreamDelta, ToolCall, ToolCallAssembler,
-    ToolDefinition, ToolFunctionDef, Usage,
+    ChatMessage, ChatRequest, LlmClient, LlmError, RetryPolicy, StreamDelta, ToolCall,
+    ToolCallAssembler, ToolDefinition, ToolFunctionDef, Usage, format_backoff,
+    format_exhausted_error, sleep_with_cancel,
 };
 use crate::sandbox::{BashToolArgs, ToolExecutor, ToolRunStatus, bash_tool_definition_with_mode};
 
@@ -72,6 +73,7 @@ pub struct ExploreOptions {
     pub vision_enabled: bool,
     pub image_limits: ImageLimits,
     pub max_images_in_context: usize,
+    pub retry_policy: RetryPolicy,
 }
 
 pub struct ExploreRunner {
@@ -181,7 +183,7 @@ impl ExploreRunner {
                     "{step_tag}: compacting subagent context..."
                 )));
                 match self
-                    .summarize_for_compaction(&messages, cancel.clone())
+                    .summarize_for_compaction(&messages, cancel.clone(), &step_tag, &mut on_update)
                     .await
                 {
                     Ok(summary) => {
@@ -229,80 +231,13 @@ impl ExploreRunner {
                 max_tokens: self.options.max_tokens,
             };
 
-            let stream_started = Instant::now();
-            let mut first_token_at: Option<Instant> = None;
+            let mut retry_attempt = 0usize;
+            let (content, tool_asm, step_usage, step_elapsed, repetition_hit) = loop {
+                let stream_started = Instant::now();
+                let mut first_token_at: Option<Instant> = None;
 
-            let mut stream = match self.llm.chat_stream(req, cancel.clone()).await {
-                Ok(s) => s,
-                Err(LlmError::Cancelled) => {
-                    return ExploreOutcome {
-                        findings: "Exploration cancelled by user.".into(),
-                        steps_taken,
-                        duration: started.elapsed(),
-                        context_tokens: last_context_tokens,
-                        tokens_per_sec: final_tps(
-                            last_step_tps,
-                            total_completion_tokens,
-                            total_stream_time,
-                        ),
-                        cancelled: true,
-                        is_error: true,
-                    };
-                }
-                Err(err) => {
-                    return ExploreOutcome {
-                        findings: format!("Explore subagent LLM error: {err}"),
-                        steps_taken,
-                        duration: started.elapsed(),
-                        context_tokens: last_context_tokens,
-                        tokens_per_sec: final_tps(
-                            last_step_tps,
-                            total_completion_tokens,
-                            total_stream_time,
-                        ),
-                        cancelled: false,
-                        is_error: true,
-                    };
-                }
-            };
-
-            let mut reasoning = String::new();
-            let mut content = String::new();
-            let mut tool_asm = ToolCallAssembler::default();
-            let mut step_usage: Option<Usage> = None;
-            let mut repetition_hit = false;
-
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(StreamDelta::Reasoning(chunk)) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        reasoning.push_str(&chunk);
-                        if detect_streaming_repetition(&reasoning) {
-                            repetition_hit = true;
-                            break;
-                        }
-                    }
-                    Ok(StreamDelta::Content(chunk)) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        content.push_str(&chunk);
-                        if detect_streaming_repetition(&content) {
-                            repetition_hit = true;
-                            break;
-                        }
-                    }
-                    Ok(StreamDelta::ToolCallDelta {
-                        index,
-                        id,
-                        name,
-                        arguments,
-                    }) => {
-                        first_token_at.get_or_insert_with(Instant::now);
-                        tool_asm.push(index, id, name, arguments);
-                    }
-                    Ok(StreamDelta::Usage(u)) => {
-                        step_usage = Some(u);
-                    }
-                    Ok(StreamDelta::FinishReason(_)) => {}
+                let mut stream = match self.llm.chat_stream(req.clone(), cancel.clone()).await {
+                    Ok(s) => s,
                     Err(LlmError::Cancelled) => {
                         return ExploreOutcome {
                             findings: "Exploration cancelled by user.".into(),
@@ -319,8 +254,38 @@ impl ExploreRunner {
                         };
                     }
                     Err(err) => {
+                        if err.is_transient()
+                            && let Some(delay) =
+                                self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                        {
+                            retry_attempt += 1;
+                            on_update(ExploreUpdate::Status(format!(
+                                "{step_tag}: transient error, retrying ({retry_attempt}/{}) in {}...",
+                                self.options.retry_policy.max_retries,
+                                format_backoff(delay),
+                            )));
+                            if !sleep_with_cancel(delay, &cancel).await {
+                                return ExploreOutcome {
+                                    findings: "Exploration cancelled by user.".into(),
+                                    steps_taken,
+                                    duration: started.elapsed(),
+                                    context_tokens: last_context_tokens,
+                                    tokens_per_sec: final_tps(
+                                        last_step_tps,
+                                        total_completion_tokens,
+                                        total_stream_time,
+                                    ),
+                                    cancelled: true,
+                                    is_error: true,
+                                };
+                            }
+                            continue;
+                        }
                         return ExploreOutcome {
-                            findings: format!("Explore subagent stream error: {err}"),
+                            findings: format!(
+                                "Explore subagent LLM error: {}",
+                                format_exhausted_error(&err, retry_attempt)
+                            ),
                             steps_taken,
                             duration: started.elapsed(),
                             context_tokens: last_context_tokens,
@@ -333,13 +298,120 @@ impl ExploreRunner {
                             is_error: true,
                         };
                     }
-                }
-            }
+                };
 
-            let step_elapsed = first_token_at
-                .map(|t| t.elapsed())
-                .filter(|d| !d.is_zero())
-                .unwrap_or_else(|| stream_started.elapsed());
+                let mut reasoning = String::new();
+                let mut content = String::new();
+                let mut tool_asm = ToolCallAssembler::default();
+                let mut step_usage: Option<Usage> = None;
+                let mut repetition_hit = false;
+                let mut stream_err: Option<LlmError> = None;
+
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(StreamDelta::Reasoning(chunk)) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            reasoning.push_str(&chunk);
+                            if detect_streaming_repetition(&reasoning) {
+                                repetition_hit = true;
+                                break;
+                            }
+                        }
+                        Ok(StreamDelta::Content(chunk)) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            content.push_str(&chunk);
+                            if detect_streaming_repetition(&content) {
+                                repetition_hit = true;
+                                break;
+                            }
+                        }
+                        Ok(StreamDelta::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        }) => {
+                            first_token_at.get_or_insert_with(Instant::now);
+                            tool_asm.push(index, id, name, arguments);
+                        }
+                        Ok(StreamDelta::Usage(u)) => {
+                            step_usage = Some(u);
+                        }
+                        Ok(StreamDelta::FinishReason(_)) => {}
+                        Err(err) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = stream_err {
+                    if matches!(err, LlmError::Cancelled) {
+                        return ExploreOutcome {
+                            findings: "Exploration cancelled by user.".into(),
+                            steps_taken,
+                            duration: started.elapsed(),
+                            context_tokens: last_context_tokens,
+                            tokens_per_sec: final_tps(
+                                last_step_tps,
+                                total_completion_tokens,
+                                total_stream_time,
+                            ),
+                            cancelled: true,
+                            is_error: true,
+                        };
+                    }
+                    if err.is_transient()
+                        && let Some(delay) =
+                            self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                    {
+                        retry_attempt += 1;
+                        on_update(ExploreUpdate::Status(format!(
+                            "{step_tag}: transient stream error, retrying ({retry_attempt}/{}) in {}...",
+                            self.options.retry_policy.max_retries,
+                            format_backoff(delay),
+                        )));
+                        if !sleep_with_cancel(delay, &cancel).await {
+                            return ExploreOutcome {
+                                findings: "Exploration cancelled by user.".into(),
+                                steps_taken,
+                                duration: started.elapsed(),
+                                context_tokens: last_context_tokens,
+                                tokens_per_sec: final_tps(
+                                    last_step_tps,
+                                    total_completion_tokens,
+                                    total_stream_time,
+                                ),
+                                cancelled: true,
+                                is_error: true,
+                            };
+                        }
+                        continue;
+                    }
+                    return ExploreOutcome {
+                        findings: format!(
+                            "Explore subagent stream error: {}",
+                            format_exhausted_error(&err, retry_attempt)
+                        ),
+                        steps_taken,
+                        duration: started.elapsed(),
+                        context_tokens: last_context_tokens,
+                        tokens_per_sec: final_tps(
+                            last_step_tps,
+                            total_completion_tokens,
+                            total_stream_time,
+                        ),
+                        cancelled: false,
+                        is_error: true,
+                    };
+                }
+
+                let step_elapsed = first_token_at
+                    .map(|t| t.elapsed())
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or_else(|| stream_started.elapsed());
+                break (content, tool_asm, step_usage, step_elapsed, repetition_hit);
+            };
             total_stream_time += step_elapsed;
 
             if let Some(u) = step_usage {
@@ -702,11 +774,16 @@ impl ExploreRunner {
         }
     }
 
-    async fn summarize_for_compaction(
+    async fn summarize_for_compaction<F>(
         &self,
         messages: &[ChatMessage],
         cancel: CancellationToken,
-    ) -> Result<String, LlmError> {
+        step_tag: &str,
+        on_update: &mut F,
+    ) -> Result<String, LlmError>
+    where
+        F: FnMut(ExploreUpdate),
+    {
         let mut req_msgs = messages.to_vec();
         strip_images_for_compaction(&mut req_msgs);
         append_compaction_instruction(&mut req_msgs, COMPACTION_SYSTEM_INSTRUCTION);
@@ -717,60 +794,110 @@ impl ExploreRunner {
             temperature: self.options.temperature,
             max_tokens: self.options.max_tokens,
         };
-        let mut stream = self.llm.chat_stream(req, cancel).await?;
-        let mut out = String::new();
-        let mut reasoning = String::new();
-        let mut tool_asm = ToolCallAssembler::default();
-        let mut finish_reason: Option<String> = None;
-        let mut completion_tokens: Option<u64> = None;
-        while let Some(item) = stream.next().await {
-            match item? {
-                StreamDelta::Content(c) => {
-                    out.push_str(&c);
-                    if detect_streaming_repetition(&out) {
-                        return Err(LlmError::CompactionFailed(
-                            "compaction stream entered a repetition loop before completing summary"
-                                .into(),
-                        ));
+        let mut retry_attempt = 0usize;
+        loop {
+            let mut stream = match self.llm.chat_stream(req.clone(), cancel.clone()).await {
+                Ok(s) => s,
+                Err(err) => {
+                    if err.is_transient()
+                        && let Some(delay) =
+                            self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                    {
+                        retry_attempt += 1;
+                        on_update(ExploreUpdate::Status(format!(
+                            "{step_tag}: compaction transient error, retrying ({retry_attempt}/{}) in {}...",
+                            self.options.retry_policy.max_retries,
+                            format_backoff(delay),
+                        )));
+                        if !sleep_with_cancel(delay, &cancel).await {
+                            return Err(LlmError::Cancelled);
+                        }
+                        continue;
                     }
+                    return Err(err);
                 }
-                StreamDelta::Reasoning(r) => {
-                    reasoning.push_str(&r);
-                    if detect_streaming_repetition(&reasoning) {
-                        return Err(LlmError::CompactionFailed(
-                            "compaction stream entered a reasoning repetition loop before emitting summary"
-                                .into(),
-                        ));
+            };
+
+            let mut out = String::new();
+            let mut reasoning = String::new();
+            let mut tool_asm = ToolCallAssembler::default();
+            let mut finish_reason: Option<String> = None;
+            let mut completion_tokens: Option<u64> = None;
+            let mut stream_err: Option<LlmError> = None;
+
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(StreamDelta::Content(c)) => {
+                        out.push_str(&c);
+                        if detect_streaming_repetition(&out) {
+                            return Err(LlmError::CompactionFailed(
+                                "compaction stream entered a repetition loop before completing summary"
+                                    .into(),
+                            ));
+                        }
                     }
-                }
-                StreamDelta::ToolCallDelta {
-                    index,
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    tool_asm.push(index, id, name, arguments);
-                }
-                StreamDelta::FinishReason(reason) => {
-                    finish_reason = Some(reason);
-                }
-                StreamDelta::Usage(u) => {
-                    completion_tokens = Some(u.completion_tokens);
+                    Ok(StreamDelta::Reasoning(r)) => {
+                        reasoning.push_str(&r);
+                        if detect_streaming_repetition(&reasoning) {
+                            return Err(LlmError::CompactionFailed(
+                                "compaction stream entered a reasoning repetition loop before emitting summary"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Ok(StreamDelta::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    }) => {
+                        tool_asm.push(index, id, name, arguments);
+                    }
+                    Ok(StreamDelta::FinishReason(reason)) => {
+                        finish_reason = Some(reason);
+                    }
+                    Ok(StreamDelta::Usage(u)) => {
+                        completion_tokens = Some(u.completion_tokens);
+                    }
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
+                    }
                 }
             }
+
+            if let Some(err) = stream_err {
+                if err.is_transient()
+                    && let Some(delay) =
+                        self.options.retry_policy.delay_for_retry(retry_attempt + 1)
+                {
+                    retry_attempt += 1;
+                    on_update(ExploreUpdate::Status(format!(
+                        "{step_tag}: compaction transient stream error, retrying ({retry_attempt}/{}) in {}...",
+                        self.options.retry_policy.max_retries,
+                        format_backoff(delay),
+                    )));
+                    if !sleep_with_cancel(delay, &cancel).await {
+                        return Err(LlmError::Cancelled);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+
+            if out.trim().is_empty() {
+                let tool_call_count = tool_asm.finish().len();
+                return Err(LlmError::CompactionFailed(
+                    diagnose_empty_compaction_summary(
+                        finish_reason.as_deref(),
+                        reasoning.chars().count(),
+                        tool_call_count,
+                        completion_tokens,
+                    ),
+                ));
+            }
+            return Ok(out);
         }
-        if out.trim().is_empty() {
-            let tool_call_count = tool_asm.finish().len();
-            return Err(LlmError::CompactionFailed(
-                diagnose_empty_compaction_summary(
-                    finish_reason.as_deref(),
-                    reasoning.chars().count(),
-                    tool_call_count,
-                    completion_tokens,
-                ),
-            ));
-        }
-        Ok(out)
     }
 }
 
@@ -852,5 +979,321 @@ fn report_findings_tool_definition() -> ToolDefinition {
                 "additionalProperties": false
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use crate::llm::DeltaStream;
+    use crate::sandbox::{SandboxError, ToolExecutionOutput};
+    use crate::skills::SkillRegistry;
+
+    struct NoopExecutor;
+
+    #[async_trait]
+    impl ToolExecutor for NoopExecutor {
+        async fn execute_bash(
+            &self,
+            args: BashToolArgs,
+            _cancel: CancellationToken,
+        ) -> Result<ToolExecutionOutput, SandboxError> {
+            Ok(ToolExecutionOutput {
+                command: args.command,
+                status: ToolRunStatus::Success,
+                exit_code: Some(0),
+                duration: Duration::from_millis(1),
+                llm_output: "ok".into(),
+                display_output: "ok".into(),
+                truncated: false,
+            })
+        }
+    }
+
+    enum ScriptedCall {
+        ImmediateErr(LlmError),
+        Stream(Vec<Result<StreamDelta, LlmError>>),
+    }
+
+    struct ScriptedLlm {
+        calls: Mutex<VecDeque<ScriptedCall>>,
+        seen_calls: Mutex<usize>,
+    }
+
+    impl ScriptedLlm {
+        fn new(calls: Vec<ScriptedCall>) -> Self {
+            Self {
+                calls: Mutex::new(calls.into()),
+                seen_calls: Mutex::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.seen_calls.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for ScriptedLlm {
+        async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+            Ok(vec!["test-model".into()])
+        }
+
+        async fn chat_stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<DeltaStream, LlmError> {
+            *self.seen_calls.lock().unwrap() += 1;
+            let next = self
+                .calls
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra chat_stream call");
+            match next {
+                ScriptedCall::ImmediateErr(err) => Err(err),
+                ScriptedCall::Stream(items) => Ok(Box::pin(futures_util::stream::iter(items))),
+            }
+        }
+    }
+
+    fn fast_explore_options(retry_policy: RetryPolicy) -> ExploreOptions {
+        ExploreOptions {
+            model: "test-model".into(),
+            temperature: None,
+            max_tokens: None,
+            max_turns: Some(5),
+            allow_network: false,
+            max_context_tokens: None,
+            compact_threshold_ratio: 0.75,
+            vision_enabled: false,
+            image_limits: ImageLimits::default(),
+            max_images_in_context: 4,
+            retry_policy,
+        }
+    }
+
+    #[tokio::test]
+    async fn explore_retries_transient_stream_error_and_preserves_prior_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world\n").unwrap();
+
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            // Step 1: read hello.txt
+            ScriptedCall::Stream(vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("tc_1".into()),
+                name: Some("read_file".into()),
+                arguments: Some(r#"{"path":"hello.txt"}"#.into()),
+            })]),
+            // Step 2, attempt 1: partial reasoning then transient mid-stream 503
+            ScriptedCall::Stream(vec![
+                Ok(StreamDelta::Reasoning("halfway thinking...".into())),
+                Err(LlmError::ApiStatus {
+                    status: 503,
+                    body: "temporarily unavailable".into(),
+                }),
+            ]),
+            // Step 2, attempt 2: succeeds cleanly with report_findings
+            ScriptedCall::Stream(vec![Ok(StreamDelta::ToolCallDelta {
+                index: 0,
+                id: Some("tc_2".into()),
+                name: Some("report_findings".into()),
+                arguments: Some(r#"{"findings":"hello.txt contains world"}"#.into()),
+            })]),
+        ]));
+
+        let runner = ExploreRunner::new(
+            llm.clone(),
+            Arc::new(WorkspaceFsTools::new(
+                dir.path().to_path_buf(),
+                Arc::new(SkillRegistry::default()),
+            )),
+            Arc::new(NoopExecutor),
+            fast_explore_options(RetryPolicy {
+                max_retries: 2,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(4),
+            }),
+        );
+
+        let mut statuses = Vec::new();
+        let outcome = runner
+            .run(
+                ExploreArgs {
+                    mission: "Inspect hello.txt".into(),
+                    files: vec![],
+                },
+                CancellationToken::new(),
+                |u| {
+                    if let ExploreUpdate::Status(s) = u {
+                        statuses.push(s);
+                    }
+                },
+            )
+            .await;
+
+        assert!(!outcome.is_error, "expected recovery, got: {}", outcome.findings);
+        assert_eq!(outcome.findings, "hello.txt contains world");
+        assert_eq!(
+            outcome.steps_taken, 2,
+            "retrying a transient error must not consume an extra step"
+        );
+        assert_eq!(llm.call_count(), 3);
+        assert!(
+            statuses.iter().any(|s| s.contains("retrying (1/2)")),
+            "expected retry status update, got: {statuses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_does_not_retry_non_transient_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![ScriptedCall::ImmediateErr(
+            LlmError::ApiStatus {
+                status: 400,
+                body: "bad request".into(),
+            },
+        )]));
+
+        let runner = ExploreRunner::new(
+            llm.clone(),
+            Arc::new(WorkspaceFsTools::new(
+                dir.path().to_path_buf(),
+                Arc::new(SkillRegistry::default()),
+            )),
+            Arc::new(NoopExecutor),
+            fast_explore_options(RetryPolicy {
+                max_retries: 3,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(4),
+            }),
+        );
+
+        let outcome = runner
+            .run(
+                ExploreArgs {
+                    mission: "Check".into(),
+                    files: vec![],
+                },
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+
+        assert!(outcome.is_error);
+        assert_eq!(llm.call_count(), 1, "HTTP 400 must fail immediately without retries");
+        assert!(outcome.findings.contains("HTTP 400"));
+        assert!(!outcome.findings.contains("after "));
+    }
+
+    #[tokio::test]
+    async fn explore_reports_retry_count_when_transient_errors_exhaust_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            ScriptedCall::Stream(vec![Err(LlmError::ApiStatus {
+                status: 503,
+                body: "overloaded".into(),
+            })]),
+            ScriptedCall::Stream(vec![Err(LlmError::ApiStatus {
+                status: 503,
+                body: "overloaded".into(),
+            })]),
+            ScriptedCall::Stream(vec![Err(LlmError::ApiStatus {
+                status: 503,
+                body: "overloaded".into(),
+            })]),
+        ]));
+
+        let runner = ExploreRunner::new(
+            llm.clone(),
+            Arc::new(WorkspaceFsTools::new(
+                dir.path().to_path_buf(),
+                Arc::new(SkillRegistry::default()),
+            )),
+            Arc::new(NoopExecutor),
+            fast_explore_options(RetryPolicy {
+                max_retries: 2,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(4),
+            }),
+        );
+
+        let outcome = runner
+            .run(
+                ExploreArgs {
+                    mission: "Check".into(),
+                    files: vec![],
+                },
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+
+        assert!(outcome.is_error);
+        assert_eq!(llm.call_count(), 3);
+        assert!(
+            outcome.findings.contains("(after 2 retries)"),
+            "expected retry count in findings: {}",
+            outcome.findings
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_cancels_immediately_during_retry_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![ScriptedCall::ImmediateErr(
+            LlmError::ApiStatus {
+                status: 503,
+                body: "overloaded".into(),
+            },
+        )]));
+
+        let runner = ExploreRunner::new(
+            llm.clone(),
+            Arc::new(WorkspaceFsTools::new(
+                dir.path().to_path_buf(),
+                Arc::new(SkillRegistry::default()),
+            )),
+            Arc::new(NoopExecutor),
+            fast_explore_options(RetryPolicy {
+                max_retries: 2,
+                initial_backoff: Duration::from_secs(30),
+                max_backoff: Duration::from_secs(30),
+            }),
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_clone.cancel();
+        });
+
+        let started = Instant::now();
+        let outcome = runner
+            .run(
+                ExploreArgs {
+                    mission: "Check".into(),
+                    files: vec![],
+                },
+                cancel,
+                |_| {},
+            )
+            .await;
+
+        assert!(outcome.cancelled);
+        assert!(outcome.is_error);
+        assert_eq!(llm.call_count(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation during backoff should abort immediately"
+        );
     }
 }
