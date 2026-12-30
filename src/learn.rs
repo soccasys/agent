@@ -598,6 +598,7 @@ pub fn build_learn_system_prompt(
          flags, invariants, or failure modes backed by evidence from the session digest. Skip generic platitudes.\n\
          - **Trigger-first `description`:** Write each draft's `description` to clearly specify *when* \
          future sessions should load it (symptoms, tools, file types, error patterns).\n\
+         - **Plain English with technical precision:** Write proposals, questions, and lesson drafts in clear, plain English assuming the reader is not mid-thought—lead with the point, explain non-obvious terms or code symbols in context, and avoid internal shorthand without dumbing down exact commands, flags, or invariants.\n\
          - **Read-only workspace boundary:** You do not have `bash` or workspace editing tools in learn mode; \
          `save_lesson` writes staged Markdown drafts only to `{}`.\n",
         lessons_dir.display()

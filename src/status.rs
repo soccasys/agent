@@ -31,7 +31,7 @@ pub fn status_update_tool_definition() -> ToolDefinition {
         function: ToolFunctionDef {
             name: "status_update".to_string(),
             description: concat!(
-                "Report your final turn status and concise Markdown summary to the caller or broker, ",
+                "Report your final turn status and clear, plain-English Markdown summary to the caller or broker, ",
                 "ending the current turn. Always call this tool when you have finished the task ",
                 "(`completed`), hit an unrecoverable error (`failed`), or cannot proceed without ",
                 "handing control back (`blocked`). ",
@@ -50,7 +50,7 @@ pub fn status_update_tool_definition() -> ToolDefinition {
                     },
                     "message": {
                         "type": "string",
-                        "description": "Concise, self-contained Markdown summary of what was accomplished, what is blocking progress, or why the task failed."
+                        "description": "Clear, self-contained, plain-English Markdown summary for a reader who did not see your tool calls or reasoning: lead with what was accomplished, what is blocking progress, or why it failed, followed by key technical details (files, commands, trade-offs, or next steps) without internal shorthand."
                     }
                 },
                 "additionalProperties": false

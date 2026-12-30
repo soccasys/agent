@@ -46,6 +46,9 @@ pub fn question_tool_definition() -> ToolDefinition {
                 "them in separate prose before the tool call (`context` is rendered as scrollable ",
                 "Markdown and may be as detailed or multi-paragraph as needed, while `header` and ",
                 "`question` stay concise). ",
+                "Write for a reader who has not seen your internal reasoning or tool calls: use plain, ",
+                "direct English without sacrificing technical accuracy—explain what referenced files, ",
+                "symbols, or mechanisms do in context, and avoid internal shorthand. ",
                 "When `options` is provided, a 'Type your own answer' free-form choice is added ",
                 "automatically—do not include one manually. Set `multiple: true` to allow selecting ",
                 "more than one choice, and put a recommended option first with '(Recommended)'."
@@ -69,11 +72,11 @@ pub fn question_tool_definition() -> ToolDefinition {
                                 },
                                 "context": {
                                     "type": "string",
-                                    "description": "Optional self-contained rich Markdown context shown directly above the question (rendered with headings, lists, tables, and fenced code blocks in a scrollable panel—may be as detailed or multi-paragraph as needed). Put all framing, findings, comparisons, and snippets here rather than in prose before the tool call."
+                                    "description": "Optional self-contained rich Markdown context shown directly above the question (rendered with headings, lists, tables, and fenced code blocks in a scrollable panel—may be as detailed or multi-paragraph as needed). Put all framing, findings, comparisons, and snippets here rather than in prose before the tool call, written in plain English that explains any non-obvious technical terms or code references in context."
                                 },
                                 "question": {
                                     "type": "string",
-                                    "description": "The concise, concrete question being asked."
+                                    "description": "The clear, concrete question being asked, phrased in plain English without internal shorthand so the decision needed is immediately obvious."
                                 },
                                 "multiple": {
                                     "type": "boolean",
@@ -96,7 +99,7 @@ pub fn question_tool_definition() -> ToolDefinition {
                                             },
                                             "description": {
                                                 "type": "string",
-                                                "description": "Explanation of this choice."
+                                                "description": "Plain-English explanation of this choice, focusing on its practical effect and trade-offs (not just an internal implementation label)."
                                             }
                                         }
                                     }

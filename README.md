@@ -4,7 +4,7 @@ A lightweight, single-binary Linux terminal agent written in Rust that connects 
 
 ## Highlights
 
-- **Local vLLM / Ollama / LiteLLM Ready:** Connects to any OpenAI-compatible Chat Completions endpoint (e.g., `http://192.168.1.8:8000/v1`) with automatic single-model discovery, interactive startup model selection when multiple models are offered, and mid-conversation `/model` switching.
+- **Local vLLM / Ollama / LiteLLM Ready:** Connects to any OpenAI-compatible Chat Completions endpoint (e.g., `http://192.168.1.8:8000/v1`) with automatic single-model discovery, interactive startup model selection when multiple models are offered, mid-conversation `/model` switching, and bounded automatic retries with exponential backoff for transient stream/transport drops and gateway errors (`408`/`429`/`502`/`503`/`504`).
 - **Rich Streaming Markdown TUI:** Built with `ratatui`, `pulldown-cmark`, and `syntect` for responsive, flicker-free rendering of headings, lists, tables, and syntax-highlighted fenced code blocks as tokens stream in.
 - **Collapsible Reasoning Traces:** Streams model thinking (`reasoning`, `reasoning_content`, or `<think>...</think>`) into a distinct dimmed, collapsible block separate from the final Markdown answer.
 - **Zero-Dependency Native Linux Sandbox:** Runs each `bash` tool call in a fresh unprivileged Linux namespace container (`pivot_root` + minimal `/dev` via `nix`, no Docker/Podman/bwrap required) with only the project directory writable at `/work`, system directories and container root read-only, `$HOME` hidden, and network isolated by default.
@@ -249,7 +249,7 @@ Supported environment variables: `AGENT_CONFIG`, `AGENT_BASE_URL`, `AGENT_API_KE
 │   ├── main.rs                  # Pre-Tokio __sandbox_worker dispatch & CLI/TUI bootstrap
 │   ├── lib.rs                   # Library module exports
 │   ├── config.rs                # Layered config (CLI > env > TOML > defaults) & validation
-│   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter
+│   ├── llm.rs                   # OpenAI-compatible HTTP/SSE client, model discovery, <think> splitter, RetryPolicy
 │   ├── agent.rs                 # Agentic turn loop, tool dispatch, compaction, loop guards
 │   ├── headless.rs              # Non-interactive runner (one-shot & control-plane broker worker)
 │   ├── status.rs                # Non-interactive turn-ending `status_update` tool schema & validation

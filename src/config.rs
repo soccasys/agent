@@ -1029,7 +1029,7 @@ pub fn default_system_prompt(allow_network: bool) -> String {
          - Host packages & toolchains: the human owns the host environment. You cannot install system packages or modify host toolchains inside the read-only sandbox—never waste turns trying `apt`, `sudo`, `pip install`, or network installers. Use your built-in tools first; if a task genuinely requires a missing binary, compiler, library, or unmounted host toolchain, stop and ask the human cleanly what needs to be installed or mounted.\n\
          - Code style & quality: fit naturally into the codebase's existing structure, naming, and style, while improving clarity or fixing obvious local fragility when warranted without unrelated churn.\n\
          - Testing: when test infrastructure is present, write and run tests covering your changes; when no test setup exists for a non-trivial change, ask the human how they want it verified.\n\
-         - Communication: keep responses direct, professional, and to the point—no filler, cheerleading, or unnecessary repetition—formatted in clean Markdown."
+         - Communication: assume the user has not followed your internal reasoning, debugging trail, or tool outputs. Write every user-facing message, question, and status update in clear, plain English without dumbing down the technical substance: lead with the bottom line or decision needed, use direct active sentences and scannable Markdown, avoid internal shorthand or thinking-stream jargon, and briefly explain any non-obvious code symbols, mechanisms, or trade-offs in context while keeping exact file paths, identifiers, and technical details intact. No filler or cheerleading."
     )
 }
 

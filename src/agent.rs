@@ -3354,13 +3354,13 @@ fn build_tools_and_prompt(
         let non_interactive_guidance = if toolbox.prompter.is_some() {
             "Non-interactive mode (broker attached):\n\
              - The end user CANNOT see your intermediate assistant prose, reasoning, or tool outputs—the ONLY content relayed to the user is what you pass to `question` and `status_update`.\n\
-             - Make every `question` (using `context` for all relevant findings, code snippets, options, and trade-offs) and every `status_update` `message` completely self-contained and understandable on its own; never refer to 'above', 'earlier output', or unshared prose.\n\
-             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, self-contained Markdown `message`.\n\
+             - Make every `question` (using `context` for all relevant findings, code snippets, options, and trade-offs) and every `status_update` `message` completely self-contained and written in clear, plain English (keeping exact technical details explained in context, without internal shorthand); never refer to 'above', 'earlier output', or unshared prose.\n\
+             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, plain-English, self-contained Markdown `message`.\n\
              - When you need user input or a decision mid-turn to continue working, call `question` (it suspends and relays through the broker). Reserve `status_update` with `status: \"blocked\"` for situations where you cannot proceed and must hand control back to the caller."
         } else {
             "Non-interactive mode (one-shot, no broker):\n\
-             - The caller CANNOT see your intermediate assistant prose, reasoning, or tool outputs—only your final `status_update` `message` is emitted, so make it completely self-contained and understandable on its own.\n\
-             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, self-contained Markdown `message`.\n\
+             - The caller CANNOT see your intermediate assistant prose, reasoning, or tool outputs—only your final `status_update` `message` is emitted, so make it completely self-contained and written in clear, plain English (keeping exact technical details explained in context, without internal shorthand).\n\
+             - Never end a turn with plain text alone. Always conclude by calling `status_update` with `status` (`completed`, `blocked`, or `failed`) and a clear, plain-English, self-contained Markdown `message`.\n\
              - No interactive user or broker is attached, so `question` is unavailable. Proceed with reasonable defaults when safe, or call `status_update` with `status: \"blocked\"` if critical input or host prerequisites are missing."
         };
         effective_system_prompt.push_str("\n\n");
